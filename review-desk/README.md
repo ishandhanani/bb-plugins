@@ -90,7 +90,7 @@ flowchart TD
 ```
 
 - **Per repository.** `factory-skills.json` gives each repository a `babysit` list (its CI skills) and a `ci` entry: `guide`, a file in `ci/` with that repository's rules, and `act`, whose PRs the factory may push to for CI: `mine` (your own) or `any` (every PR of that repository on the board). To add a repository, add its entry and a guide file.
-- **SGLang** (`ci/sgl-project__sglang.md`, `act: any`): only `lint` and the base tier must be green, plus tests the PR description names; extra tiers and opt-in gates are expected failures. The factory merges main in and makes small CI fixes on teammates' PRs, because you maintain the repository.
+- **SGLang** (`ci/sgl-project__sglang.md`, `act: any`): only `lint` and the base tier must be green, plus tests the PR description names; extra tiers and opt-in gates are expected failures. The factory merges main in and makes small CI fixes on teammates' PRs, because you maintain the repository. Failures are re-run with `/rerun-failed-ci` before main is merged in; main is merged only when a re-run cannot pass (the rebase gate, or a named fix on main). The babysitter approves CI itself (`/approve-ci`, and GitHub's fork approval), after checking that the new commits do not change workflows or CI scripts.
 - **Dynamo** (`ci/ai-dynamo__dynamo.md`, `act: mine`): a conflict is always merged in, in any column, without a ping.
 - **Pings.** You are told once per cause: when a fix exists on the base repository and is not merged, when only a person can decide, or when the pass budget runs out. The same cause is never pinged twice, and a head pings at most once in three hours. In Slack, babysit actions repaint one message in the PR's thread instead of adding replies.
 
