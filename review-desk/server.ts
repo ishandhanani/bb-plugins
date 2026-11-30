@@ -762,7 +762,7 @@ const MIGRATIONS = [
   `ALTER TABLE fix_runs ADD COLUMN phase TEXT`,
   `ALTER TABLE fix_runs ADD COLUMN checks INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE fix_runs ADD COLUMN check_json TEXT`,
-  // reviewed_head: the head the last posted round saw. loop_rounds: rounds since the PR was last ready. want_full: the next round is a whole-PR pass. was_ready: it has been handed to you once.
+  // reviewed_head: the head the last posted round saw. loop_rounds: rounds in the factory's own loop, counted from the last time the PR was ready, a person pushed, or you moved the card. want_full: the next round is a whole-PR pass. was_ready: it has been handed to you once.
   `ALTER TABLE pipeline ADD COLUMN reviewed_head TEXT`,
   `ALTER TABLE pipeline ADD COLUMN loop_rounds INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE pipeline ADD COLUMN want_full INTEGER NOT NULL DEFAULT 0`,
@@ -1618,6 +1618,8 @@ export default async function plugin(bb: BbPluginApi) {
       void stopForMove(row, stage).catch((cause: unknown) => bb.log.warn(`stopping work on ${prLabel(row)}: ${errorMessage(cause)}`));
       if (stage === "unreviewed") q.deletePipeline.run(reviewId);
       else setStage(row, stage);
+      // You sent it round again: the round cap counts from here.
+      if (stage === "ai_review" || stage === "fixing") q.setLoopRounds.run(0, reviewId);
       if (stage === "ai_review") void advanceFactory(reviewId, true);
       // A drag into Babysit starts watching CI now (on your PR, a conflict gets merged).
       if (stage === "babysit") void advanceFactory(reviewId).catch(() => undefined);
@@ -3538,12 +3540,27 @@ export default async function plugin(bb: BbPluginApi) {
    * pushed. It goes back to review once the head has settled. A PR no round has
    * ever reviewed (you dragged it straight to Babysit) is left alone.
    */
+  /**
+   * The current head is one no factory run pushed: a person did. The round cap
+   * is for the factory's own loop (review, fix, review), so on your own PR
+   * such a head starts the count again.
+   */
+  function personPushed(row: ReviewRow): boolean {
+    if (!isMine(row)) return false;
+    const same = (a: string, b: string) => a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
+    const seen = q.pipeline.get(row.id)?.head_seen_at ?? 0;
+    // The factory's: a run says it pushed this head, or the head appeared while a run was at work (the run's own word for its head can be wrong).
+    return !q.fixRuns.all(row.id).some((r) =>
+      (r.head_after !== null && !same(r.head_after, r.head_before) && same(r.head_after, row.head_sha))
+      || (seen >= r.started_at && seen <= (r.finished_at ?? Date.now()) + 60_000));
+  }
+
   function needsReview(row: ReviewRow, p: PipelineRow, mine: boolean, approved: boolean): boolean {
     if (p.reviewed_head === null || p.reviewed_head === row.head_sha) return false;
     const waiting = mine ? p.stage === "babysit" || p.stage === "human_review" : !approved && (p.stage === "human_review" || p.stage === "changes_requested");
     if (!waiting || q.fixRuns.all(row.id).at(-1)?.status === "running") return false;
     // A loop that hit its cap, or a round that already ran (or failed) at this head, waits for you: sending it back would only bounce it.
-    if (p.loop_rounds >= maxRounds || q.lastRound.get(row.id)?.head_sha === row.head_sha) return false;
+    if ((p.loop_rounds >= maxRounds && !personPushed(row)) || q.lastRound.get(row.id)?.head_sha === row.head_sha) return false;
     return Date.now() - (p.head_seen_at ?? 0) >= settleMs;
   }
 
@@ -3559,6 +3576,11 @@ export default async function plugin(bb: BbPluginApi) {
       if (last.head_sha !== row.head_sha && Date.now() - (p.head_seen_at ?? 0) < settleMs) return;
     }
     const posted = q.rounds.all(row.id).filter((r) => r.status === "posted");
+    // A head a person pushed starts the count again.
+    if (last !== undefined && last.head_sha !== row.head_sha && p.loop_rounds > 0 && personPushed(row)) {
+      q.setLoopRounds.run(0, row.id);
+      p = { ...p, loop_rounds: 0 };
+    }
     if (!force && p.loop_rounds >= maxRounds) {
       const why = `${p.loop_rounds} AI rounds without converging`;
       setStage(row, "human_review", why);
@@ -3960,9 +3982,11 @@ export default async function plugin(bb: BbPluginApi) {
         const tried = q.fixRuns.all(row.id).some((r) => r.trigger === "threads" && r.head_before === row.head_sha);
         // Each push makes the bots review again, so the loop's cap applies here too.
         if (!tried && p.loop_rounds < maxRounds) return startFixRun(row, "fix", "threads");
-        // The agent answered at this head and a bot's thread is still open: it is not ready, and it is yours.
+        // A bot's thread is still open and the agent will not run at this head (it answered already, or the loop hit its cap): it is not ready, and it is yours.
         if (open.bots > 0) {
-          const stuck = `${open.bots} bot review thread${open.bots === 1 ? " is" : "s are"} still open after the author's agent answered them`;
+          const stuck = tried
+            ? `${open.bots} bot review thread${open.bots === 1 ? " is" : "s are"} still open after the author's agent answered them`
+            : `${why}; ${open.bots} bot review thread${open.bots === 1 ? "" : "s"} not answered`;
           setStage(row, "human_review", stuck);
           await letYouKnow(row, q.fixer.get(row.id)?.thread_id, "needs_you", stuck);
           return;
