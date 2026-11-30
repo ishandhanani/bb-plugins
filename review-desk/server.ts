@@ -5524,14 +5524,36 @@ export default async function plugin(bb: BbPluginApi) {
     } catch (cause) {
       bb.log.warn(`comment commits of ${prLabel(row)}: ${errorMessage(cause)}`);
     }
-    const timing = (url: string | null, at: string | null): { commit: string | null; timing: "reviewed" | "unreviewed_head" | "before_review" } => {
+    // A file's text at a commit, read once; null when the commit is gone from the worktree (a rebase) or the file is not there.
+    const shown = new Map<string, Promise<string | null>>();
+    const fileAt = (sha: string, path: string): Promise<string | null> => {
+      const key = `${sha}:${path}`;
+      let hit = shown.get(key);
+      if (hit === undefined) {
+        hit = host.call("git_show", { worktree: row.worktree, sha, path }, hostOptions(row)).then((r) => r.content).catch(() => null);
+        shown.set(key, hit);
+      }
+      return hit;
+    };
+    type Timing = { commit: string | null; timing: "reviewed" | "unreviewed_head" | "before_review"; timingBy?: "content" };
+    const timing = async (url: string | null, at: string | null, path: string | null): Promise<Timing> => {
       const commit = url === null ? null : commitOf.get(url) ?? null;
       const when = at === null ? Date.now() : Date.parse(at);
       const before = rounds.filter((r) => (r.finished_at ?? Infinity) <= when);
       if (before.length === 0) return { commit, timing: "before_review" };
       // With no commit recorded (a conversation comment), the newest round before it stands for what the reviewer saw.
-      const seen = commit === null ? true : before.some((r) => r.head_sha === commit);
-      return { commit, timing: seen ? "reviewed" : "unreviewed_head" };
+      if (commit === null || before.some((r) => r.head_sha === commit)) return { commit, timing: "reviewed" };
+      // A merge from the base branch gives the PR a new head without touching the commented file. The reviewer was then
+      // looking at code a round had reviewed, so the comment measures the review, not the factory's timing.
+      if (path !== null) {
+        const text = await fileAt(commit, path);
+        if (text !== null) {
+          for (const head of new Set(before.map((r) => r.head_sha).reverse())) {
+            if ((await fileAt(head, path)) === text) return { commit, timing: "reviewed", timingBy: "content" };
+          }
+        }
+      }
+      return { commit, timing: "unreviewed_head" };
     };
     // What people said: the first comment of each thread a person opened, and review bodies and conversation comments with text.
     // The author's agent replies under your login, but only inside threads, so its replies are never a thread's first comment.
@@ -5540,17 +5562,17 @@ export default async function plugin(bb: BbPluginApi) {
       const first = t.comments[0];
       if (first === undefined || factoryPosted(first.body) || isBot(first.author)) continue;
       humans.push({
-        url: first.url, author: first.author, path: t.path, line: t.line ?? t.originalLine, createdAt: first.createdAt, ...timing(first.url, first.createdAt), resolved: t.isResolved, body: clip(first.body, 4_000),
+        url: first.url, author: first.author, path: t.path, line: t.line ?? t.originalLine, createdAt: first.createdAt, ...(await timing(first.url, first.createdAt, t.path)), resolved: t.isResolved, body: clip(first.body, 4_000),
         replies: t.comments.slice(1, 6).map((c) => ({ author: c.author, body: clip(c.body, 500) })),
       });
     }
     for (const r of conversation.reviews) {
       if (r.body.trim() === "" || factoryPosted(r.body) || isBot(r.author) || (r.author === login && isMine(row))) continue;
-      humans.push({ url: r.url, author: r.author, path: null, line: null, createdAt: r.submittedAt, ...timing(r.url, r.submittedAt), state: r.state, body: clip(r.body, 4_000) });
+      humans.push({ url: r.url, author: r.author, path: null, line: null, createdAt: r.submittedAt, ...(await timing(r.url, r.submittedAt, null)), state: r.state, body: clip(r.body, 4_000) });
     }
     for (const c of conversation.comments) {
       if (factoryPosted(c.body) || isBot(c.author) || (c.author === login && isMine(row))) continue;
-      humans.push({ url: c.url, author: c.author, path: null, line: null, createdAt: c.createdAt, ...timing(c.url, c.createdAt), body: clip(c.body, 4_000) });
+      humans.push({ url: c.url, author: c.author, path: null, line: null, createdAt: c.createdAt, ...(await timing(c.url, c.createdAt, null)), body: clip(c.body, 4_000) });
     }
     const all = q.findings.all(row.id);
     const modelOf = new Map(rounds.map((r) => [r.round, r.model]));
