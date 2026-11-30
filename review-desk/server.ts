@@ -5142,12 +5142,13 @@ export default async function plugin(bb: BbPluginApi) {
 
   // -- waiting on the author: a section at the bottom of your own PR's description --
 
+  const needsYouOn = needsYouInDescription && authorPipeline;
   const needsYouTimers = new Map<string, ReturnType<typeof setTimeout>>();
   /** What the factory last wrote, so a burst of changes does not ask GitHub again before the next sync refreshes the cached description. */
   const needsYouWritten = new Map<string, { block: string | null; at: number }>();
 
   function needsYouSoon(reviewId: string): void {
-    if (!needsYouInDescription || needsYouTimers.has(reviewId)) return;
+    if (!needsYouOn || needsYouTimers.has(reviewId)) return;
     needsYouTimers.set(reviewId, setTimeout(() => {
       needsYouTimers.delete(reviewId);
       void syncNeedsYou(reviewId).catch((cause: unknown) => bb.log.warn(`the waiting-on-the-author section of ${reviewId}: ${errorMessage(cause)}`));
@@ -5173,24 +5174,31 @@ export default async function plugin(bb: BbPluginApi) {
       const said = latest.get(t.id);
       const first = t.comments[0];
       if (said === undefined || first === undefined) continue;
-      const firstLine = first.body.split("\n").find((l) => l.trim() !== "") ?? "";
+      // The comment's first line of text: bots open with HTML comments and badges; a bold line, when there is one, is the title.
+      const lines = first.body.split("\n").map((l) => l.replace(/<!--.*?-->/g, "").replace(/<[^>]+>/g, "").trim()).filter((l) => l !== "");
+      const firstLine = lines[0] ?? "";
       const finding = FACTORY_THREAD.test(firstLine) ? /^\*\*\[(\w+)\] (.+?)\*\*/.exec(firstLine) : null;
-      // A question for you: on an AI finding it stays until the thread is resolved; on anyone else's thread the agent may have
-      // resolved the thread and still need your answer. Or a bot's thread that is still open after the agent answered it.
-      const asked = said.verdict === "ASK" && (!t.isResolved || finding === null);
-      if (!asked && !(isBot(first.author) && !t.isResolved)) continue;
+      const bot = isBot(first.author);
+      // A question for you. The agent resolves a bot's thread and an AI NIT once it has replied, so those still wait on you
+      // when resolved; any other thread is resolved by a person, and that settles it.
+      const asked = said.verdict === "ASK" && (!t.isResolved || bot || finding?.[1] === "NIT");
+      // Or a bot's thread that is still open after the agent answered it.
+      if (!asked && !(bot && !t.isResolved)) continue;
+      const bold = lines.slice(0, 6).map((l) => /^\*\*(.+?)\*\*/.exec(l)?.[1]).find((l) => l !== undefined);
       items.push({
-        title: finding !== null ? `${finding[1]}: ${finding[2]}` : `${first.author}: ${firstLine}`,
+        title: finding !== null ? `${finding[1]}: ${finding[2]}` : `${first.author}: ${bold ?? firstLine}`,
         url: first.url ?? "",
         note: said.verdict === "ASK" ? said.reason : `still open after the author's agent answered: ${said.reason}`,
       });
     }
-    // Questions on what is not a thread (a review's summary, a conversation comment): the ones in the agent's last run.
-    for (const i of runs.filter((run) => run.length > 0).at(-1) ?? []) {
-      if (i.verdict === "ASK" && !threadOf.has(i.url)) items.push({ title: "Outside the diff", url: i.url, note: i.reason });
-    }
+    // Questions on what is not a thread (a review's summary, a conversation comment): the agent's latest word on each.
+    const outside = new Map<string, { verdict: string; reason: string }>();
+    for (const run of runs) for (const i of run) if (!threadOf.has(i.url)) outside.set(i.url, { verdict: i.verdict, reason: i.reason });
+    for (const [url, said] of outside) if (said.verdict === "ASK") items.push({ title: "Outside the diff", url, note: said.reason });
     if (p.babysit_head === row.head_sha && p.babysit_outcome === "needs_human") items.push({ title: "CI", url: `${row.url}/checks`, note: ciState(p)?.note || "still failing, and the factory cannot fix it" });
-    return { why: p.stage === "human_review" ? p.needs_you : null, items };
+    // The card's reason was written for you. A stopped job's reason is an error message, which stays on the card.
+    const why = p.stage !== "human_review" || p.needs_you === null ? null : p.needs_you.startsWith("the agent stopped:") ? "the author's agent stopped before it finished" : p.needs_you;
+    return { why, items };
   }
 
   /** Make the section in the PR's description say what waits on you now; remove it when nothing does, or when the PR is closed or off the factory. */
@@ -5202,10 +5210,19 @@ export default async function plugin(bb: BbPluginApi) {
     const wrote = needsYouWritten.get(reviewId);
     const have = wrote !== undefined && Date.now() - wrote.at < 20 * 60_000 ? wrote.block : needsYouIn((row.body ?? "").replace(/\r\n/g, "\n"));
     if (have === want) return;
-    const done = await host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: want }, hostOptions(row));
+    // Recorded first: a write GitHub refuses (a description at its size limit) is not tried again on every change.
     needsYouWritten.set(reviewId, { block: want, at: Date.now() });
+    const done = await host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: want }, hostOptions(row));
     if (done.changed) bb.log.info(`${prLabel(row)}: the waiting-on-the-author section ${want === null ? "was removed" : "was updated"}`);
   }
+
+  /** Take the section out of a PR's description: the PR is leaving the desk, or the setting is off. */
+  async function dropNeedsYou(row: ReviewRow): Promise<void> {
+    if (!isMine(row) || needsYouIn((row.body ?? "").replace(/\r\n/g, "\n")) === null) return;
+    await host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: null }, hostOptions(row));
+  }
+  // The setting was turned off: sections written while it was on go, once.
+  if (!needsYouOn) setTimeout(() => { for (const row of q.reviews.all()) void dropNeedsYou(row).catch(() => undefined); }, 60_000);
 
   async function tidyThreads(reviewId: string): Promise<void> {
     const row = q.review.get(reviewId);
@@ -6200,6 +6217,8 @@ export default async function plugin(bb: BbPluginApi) {
     reviews_sync: ({ reviewId }) => syncReview(reviewId),
     reviews_remove: async ({ reviewId }) => {
       const row = q.review.get(reviewId);
+      // The PR leaves the desk: so does the section in its description.
+      if (row !== undefined) await dropNeedsYou(row).catch((cause: unknown) => bb.log.warn(`the waiting-on-the-author section of ${prLabel(row)}: ${errorMessage(cause)}`));
       for (const seat of q.seats.all(reviewId)) await chatReset(reviewId, seat.provider_id);
       q.deleteSimplifier.run(reviewId);
       q.deleteSimple.run(reviewId);
