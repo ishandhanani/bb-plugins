@@ -1618,8 +1618,8 @@ export default async function plugin(bb: BbPluginApi) {
       void stopForMove(row, stage).catch((cause: unknown) => bb.log.warn(`stopping work on ${prLabel(row)}: ${errorMessage(cause)}`));
       if (stage === "unreviewed") q.deletePipeline.run(reviewId);
       else setStage(row, stage);
-      // You sent it round again: the round cap counts from here.
-      if (stage === "ai_review" || stage === "fixing") q.setLoopRounds.run(0, reviewId);
+      // You sent it round again: the round cap counts from here (a move to Fix and check does the same when its run starts).
+      if (stage === "ai_review") q.setLoopRounds.run(0, reviewId);
       if (stage === "ai_review") void advanceFactory(reviewId, true);
       // A drag into Babysit starts watching CI now (on your PR, a conflict gets merged).
       if (stage === "babysit") void advanceFactory(reviewId).catch(() => undefined);
@@ -4671,6 +4671,8 @@ export default async function plugin(bb: BbPluginApi) {
     const run = (q.fixRuns.all(row.id).at(-1)?.run ?? 0) + 1;
     // A sync pushes its merge itself; every other run commits first and pushes after the check.
     q.insertFixRun.run(row.id, run, kind, trigger, row.head_sha, Date.now(), kind === "sync" ? null : "work");
+    // You asked for this run (the board, the CLI, or Slack): the round cap counts from here.
+    if (trigger === "manual") q.setLoopRounds.run(0, row.id);
     // A merge of the base and a CI fix are babysitting: the card stays in its column.
     if (kind !== "sync" && !trigger.startsWith("ci:")) setStage(row, "fixing");
     try {
