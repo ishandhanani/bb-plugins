@@ -1,6 +1,6 @@
 {{pr}} has merged. Compare what human reviewers said on it with what the AI review found, so the review skills and prompts can be improved.
 
-Human review comments (JSON). `commit` is the commit the comment was made on. `timing` was worked out from that and is not yours to change: `reviewed` means an AI round had already reviewed that commit when the person commented, `unreviewed_head` means AI rounds had run but not on that commit, `before_review` means no AI round had finished yet.
+Human review comments (JSON). `commit` is the commit the comment was made on. `timing` was worked out from that and is not yours to change: `reviewed` means an AI round had already reviewed that commit when the person commented, or (`timingBy: content`) the commented file was unchanged since a commit a round had reviewed, `unreviewed_head` means AI rounds had run but not on that commit, `before_review` means no AI round had finished yet.
 
 {{humans}}
 
