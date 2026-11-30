@@ -109,7 +109,7 @@ The factory's agents and your own sessions work in the same branch worktree, so 
 On your own PRs the factory keeps a section at the bottom of the PR description, between two hidden comment markers, that lists what only you can settle. It is there so you do not have to hunt through threads for where you are needed.
 
 - **Why the factory stopped**, when the card is in Needs you (the same reason the card shows).
-- **Questions the author's agent left for you** (its `ASK` verdicts), one line each: the finding's title, a link to its thread, and what you need to decide. A question goes when you answer it: reply on the thread or on the PR, and the agent judges it again. Resolving the thread also settles a question on a reviewer's thread or on an AI finding above a NIT; the agent itself resolves bots' threads and NITs after it replies, so a question there waits for your reply.
+- **Questions the author's agent left for you** (its `ASK` verdicts), one line each: the finding's title, a link to its thread, and what you need to decide. Only questions on review threads are listed; one the agent raised on a review's summary or a conversation comment is not, since it mostly repeats a thread's question. A question goes when you answer it: reply on the thread or on the PR, and the agent judges it again. Resolving the thread also settles a question on a reviewer's thread or on an AI finding above a NIT; the agent itself resolves bots' threads and NITs after it replies, so a question there waits for your reply.
 - **A bot's thread still open** after the agent answered it.
 - **CI** the babysitter handed to you.
 
