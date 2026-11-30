@@ -12,7 +12,7 @@
   {
     "id": "review-follow-a-move",
     "file": "prompts/review.md",
-    "anchor": "4. Follow a move.",
+    "anchor": "2. Follow a move.",
     "added": "2026-11-25",
     "status": "candidate",
     "reviewBy": "2026-12-23",
