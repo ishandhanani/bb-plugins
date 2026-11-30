@@ -171,6 +171,11 @@ export const hostContract = defineRpcContract({
     }),
     output: z.object({ url: z.string().nullable(), id: z.number().nullable() }),
   },
+  /** Put the waiting-on-the-author block at the bottom of the PR's description, replace the one there, or (block null) remove it. Reads the description fresh and writes only when it would change. */
+  gh_pr_needs_you: {
+    input: z.object({ owner: z.string(), repo: z.string(), number: z.number(), block: z.string().nullable() }),
+    output: z.object({ changed: z.boolean() }),
+  },
   /** A conversation comment on the PR (an issue comment). */
   gh_comment: {
     input: z.object({ owner: z.string(), repo: z.string(), number: z.number(), body: z.string() }),

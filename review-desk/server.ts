@@ -46,6 +46,7 @@ import {
   type CheckVerdict,
   type PostedFinding,
 } from "./factory-spec";
+import { needsYouBlock, needsYouIn, withNeedsYou, type NeedsYouItem } from "./needs-you";
 import {
   babysitPrompt,
   checkPrompt,
@@ -1218,6 +1219,7 @@ export default async function plugin(bb: BbPluginApi) {
     checkCommits: { type: "boolean", label: "PR factory: on your own PRs, a fresh-context check argues against each commit the author's agent made before it is pushed; what it rejects goes back to the agent once, then to you", default: true },
     checkModel: { type: "string", label: "PR factory: model for the check of the author's agent's commits; a different model than the agent's catches more", default: "claude-fable-5-2" },
     deslopModel: { type: "string", label: "PR factory: model for the author's agent's deslop turns; empty uses fixerModel", default: "" },
+    needsYouInDescription: { type: "boolean", label: "PR factory: on your own PRs, keep a 'Waiting on the author' section at the bottom of the PR description: the questions the author's agent left for you, bot threads it could not close, CI it cannot fix, and why the factory stopped. It is rewritten when the list changes and removed when nothing is waiting", default: true },
     deslopStage: { type: "boolean", label: "PR factory: on your own PRs, deslop the diff once (the bundled deslop skill) when the review rounds first converge; its commits are checked and reviewed like any fix", default: true },
     slackWebhookUrl: { type: "string", secret: true, label: "PR factory: Slack incoming webhook URL; when set, you are pinged there whenever a PR needs you", default: "" },
     slackMention: { type: "string", label: "PR factory: optional mention at the start of each Slack ping, for example <@U0123ABCD>", default: "" },
@@ -1235,7 +1237,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   const {
     defaultProvider, hideSeatThreads, autoMap, helperModel, simpleEnglishMode, simpleEnglishProvider, simpleEnglishModel, simpleEnglishSkill, boardRefresh, worktreesDir, threadSection,
-    startDelaySeconds, autoAiReview, aiReviewProvider, aiReviewModel, aiReviewMaxRounds, aiReviewConcurrency, aiReviewSettleMinutes, aiReviewSkills, aiReviewEmpirical, babysitProvider, babysitModel, babysitMaxPasses, authorPipeline, fixerProvider, fixerModel, deslopModel, deslopStage, checkCommits, checkModel, perfReview, reviewBots,
+    startDelaySeconds, autoAiReview, aiReviewProvider, aiReviewModel, aiReviewMaxRounds, aiReviewConcurrency, aiReviewSettleMinutes, aiReviewSkills, aiReviewEmpirical, babysitProvider, babysitModel, babysitMaxPasses, authorPipeline, fixerProvider, fixerModel, deslopModel, deslopStage, needsYouInDescription, checkCommits, checkModel, perfReview, reviewBots,
     factoryReasoning, finalPassProvider, finalPassModel, finalPassReasoning, botSettleMinutes, takeoverIdleMinutes, babysitReasoning, slackWebhookUrl, slackMention, eventWebhookUrl, eventWebhookSecret,
   } = await settings.get();
   const simpleMode: SimpleMode = simpleEnglishMode === "eager" || simpleEnglishMode === "off" ? simpleEnglishMode : "lazy";
@@ -1299,6 +1301,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (what !== "simple" && what !== "viewed" && what !== "map") {
       slackDirty(reviewId);
       tidySoon(reviewId);
+      needsYouSoon(reviewId);
     }
   };
 
@@ -3819,7 +3822,7 @@ export default async function plugin(bb: BbPluginApi) {
       recordJob({
         jobId: `${reviewId}:round:${round}`, stage: "ai_review", row, lane: usedLane(r), threadId: q.aiReviewer.get(reviewId)?.thread_id ?? null, startedAt: r.started_at,
         status: "ok", reply: text, round,
-        result: { kind: roundKind(r), findings: findings.length, high, counts, inline: inline.length, resolved: resolved.length, stillOpen: stillOpen.length, reviewUrl, read: reply.read, perf: reply.perf ?? null, prBody: clipText(row.body, 6_000) },
+        result: { kind: roundKind(r), findings: findings.length, high, counts, inline: inline.length, resolved: resolved.length, stillOpen: stillOpen.length, reviewUrl, read: reply.read, perf: reply.perf ?? null, prBody: clipText(withNeedsYou(row.body ?? "", null), 6_000) },
       });
       emitOutcome(`${reviewId}:round:${round}`, "high_value_findings", high);
       await resolveFindingThreads(row, r.head_sha).catch((cause: unknown) => bb.log.warn(`resolving threads on ${prLabel(row)}: ${errorMessage(cause)}`));
@@ -5137,6 +5140,73 @@ export default async function plugin(bb: BbPluginApi) {
     }, 2_000));
   }
 
+  // -- waiting on the author: a section at the bottom of your own PR's description --
+
+  const needsYouTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  /** What the factory last wrote, so a burst of changes does not ask GitHub again before the next sync refreshes the cached description. */
+  const needsYouWritten = new Map<string, { block: string | null; at: number }>();
+
+  function needsYouSoon(reviewId: string): void {
+    if (!needsYouInDescription || needsYouTimers.has(reviewId)) return;
+    needsYouTimers.set(reviewId, setTimeout(() => {
+      needsYouTimers.delete(reviewId);
+      void syncNeedsYou(reviewId).catch((cause: unknown) => bb.log.warn(`the waiting-on-the-author section of ${reviewId}: ${errorMessage(cause)}`));
+    }, 30_000));
+  }
+
+  /** What only you can settle on your PR: why the factory stopped (when it did), and one item per open question. */
+  function needsYou(row: ReviewRow, p: PipelineRow): { why: string | null; items: NeedsYouItem[] } {
+    const threads = cachedThreads(row);
+    const threadOf = new Map<string, GhThread>();
+    for (const t of threads) for (const c of t.comments) if (c.url !== null) threadOf.set(c.url, t);
+    // As in ready(): what the agent asked before you last answered (a run your comment started) is settled.
+    const finished = q.fixRuns.all(row.id).filter((r) => r.status !== "running");
+    const runs = finished.slice(Math.max(0, finished.map((r) => r.trigger).lastIndexOf("human"))).map((r) => parseJson<FixRun["items"]>(r.items_json, []));
+    // The author's agent's latest word on each thread.
+    const latest = new Map<string, { verdict: string; reason: string }>();
+    for (const run of runs) for (const i of run) {
+      const t = threadOf.get(i.url);
+      if (t !== undefined) latest.set(t.id, { verdict: i.verdict, reason: i.reason });
+    }
+    const items: NeedsYouItem[] = [];
+    for (const t of threads) {
+      const said = latest.get(t.id);
+      const first = t.comments[0];
+      if (said === undefined || first === undefined) continue;
+      const firstLine = first.body.split("\n").find((l) => l.trim() !== "") ?? "";
+      const finding = FACTORY_THREAD.test(firstLine) ? /^\*\*\[(\w+)\] (.+?)\*\*/.exec(firstLine) : null;
+      // A question for you: on an AI finding it stays until the thread is resolved; on anyone else's thread the agent may have
+      // resolved the thread and still need your answer. Or a bot's thread that is still open after the agent answered it.
+      const asked = said.verdict === "ASK" && (!t.isResolved || finding === null);
+      if (!asked && !(isBot(first.author) && !t.isResolved)) continue;
+      items.push({
+        title: finding !== null ? `${finding[1]}: ${finding[2]}` : `${first.author}: ${firstLine}`,
+        url: first.url ?? "",
+        note: said.verdict === "ASK" ? said.reason : `still open after the author's agent answered: ${said.reason}`,
+      });
+    }
+    // Questions on what is not a thread (a review's summary, a conversation comment): the ones in the agent's last run.
+    for (const i of runs.filter((run) => run.length > 0).at(-1) ?? []) {
+      if (i.verdict === "ASK" && !threadOf.has(i.url)) items.push({ title: "Outside the diff", url: i.url, note: i.reason });
+    }
+    if (p.babysit_head === row.head_sha && p.babysit_outcome === "needs_human") items.push({ title: "CI", url: `${row.url}/checks`, note: ciState(p)?.note || "still failing, and the factory cannot fix it" });
+    return { why: p.stage === "human_review" ? p.needs_you : null, items };
+  }
+
+  /** Make the section in the PR's description say what waits on you now; remove it when nothing does, or when the PR is closed or off the factory. */
+  async function syncNeedsYou(reviewId: string): Promise<void> {
+    const row = q.review.get(reviewId);
+    if (row === undefined || !isMine(row)) return;
+    const p = q.pipeline.get(reviewId);
+    const want = row.state === "OPEN" && p !== undefined ? needsYouBlock({ ...needsYou(row, p), head: row.head_sha }) : null;
+    const wrote = needsYouWritten.get(reviewId);
+    const have = wrote !== undefined && Date.now() - wrote.at < 20 * 60_000 ? wrote.block : needsYouIn((row.body ?? "").replace(/\r\n/g, "\n"));
+    if (have === want) return;
+    const done = await host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: want }, hostOptions(row));
+    needsYouWritten.set(reviewId, { block: want, at: Date.now() });
+    if (done.changed) bb.log.info(`${prLabel(row)}: the waiting-on-the-author section ${want === null ? "was removed" : "was updated"}`);
+  }
+
   async function tidyThreads(reviewId: string): Promise<void> {
     const row = q.review.get(reviewId);
     const p = q.pipeline.get(reviewId);
@@ -5479,7 +5549,7 @@ export default async function plugin(bb: BbPluginApi) {
       perf: r.perf, reviewUrl: r.review_url, jobId: `${row.id}:round:${r.round}`,
     }));
     const fixItems = q.fixRuns.all(row.id).map((r) => ({ run: r.run, kind: r.kind, trigger: r.trigger, status: r.status, headBefore: r.head_before, headAfter: r.head_after, items: toFixRun(r).items, check: toFixRun(r).check }));
-    emitTelemetry({ type: "pr_closed", reviewId: row.id, pr: prLabel(row), url: row.url, mine: isMine(row), state: row.state, headSha: row.head_sha, baseRef: row.base_ref, prBody: clip(row.body, 6_000), humans, findings, rounds: roundRows, fixRuns: fixItems });
+    emitTelemetry({ type: "pr_closed", reviewId: row.id, pr: prLabel(row), url: row.url, mine: isMine(row), state: row.state, headSha: row.head_sha, baseRef: row.base_ref, prBody: clip(withNeedsYou(row.body ?? "", null), 6_000), humans, findings, rounds: roundRows, fixRuns: fixItems });
     const now = Date.now();
     if (humans.length === 0 && open.length === 0) {
       const result = { total: 0, found: 0, demoted: 0, missed: 0, items: [], reviewedFirst: { total: 0, found: 0, demoted: 0, missed: 0 }, addressed: addressedRate(findings, []) };
@@ -6502,7 +6572,12 @@ export default async function plugin(bb: BbPluginApi) {
             else if (action === "stop") {
               q.deletePipeline.run(row.id);
               publish(row.id, "board");
-            } else if (action !== "show") return { exitCode: 1, stderr: "usage: bb review-desk factory <start|stop|show|hold|release|ping|resolve|fix|deslop|report|learn|prompt> <reviewId> [--head <sha>] [--base <sha>] [--force]" };
+            } else if (action === "needs-you") {
+              // What the section in the PR's description would say now; nothing is written.
+              const p = q.pipeline.get(row.id);
+              const block = p === undefined || !isMine(row) ? null : needsYouBlock({ ...needsYou(row, p), head: row.head_sha });
+              return ok({ block, inDescription: needsYouIn(row.body ?? "") !== null }, block ?? "nothing is waiting on you");
+            } else if (action !== "show") return { exitCode: 1, stderr: "usage: bb review-desk factory <start|stop|show|hold|release|ping|resolve|fix|deslop|report|learn|prompt|needs-you> <reviewId> [--head <sha>] [--base <sha>] [--force]" };
             const card = summarize(requireReview(row.id));
             const rounds = q.rounds.all(row.id);
             const findings = q.findings.all(row.id);
