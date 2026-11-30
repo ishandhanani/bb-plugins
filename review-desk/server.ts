@@ -5191,10 +5191,7 @@ export default async function plugin(bb: BbPluginApi) {
         note: said.verdict === "ASK" ? said.reason : `still open after the author's agent answered: ${said.reason}`,
       });
     }
-    // Questions on what is not a thread (a review's summary, a conversation comment): the agent's latest word on each.
-    const outside = new Map<string, { verdict: string; reason: string }>();
-    for (const run of runs) for (const i of run) if (!threadOf.has(i.url)) outside.set(i.url, { verdict: i.verdict, reason: i.reason });
-    for (const [url, said] of outside) if (said.verdict === "ASK") items.push({ title: "Outside the diff", url, note: said.reason });
+    // Questions on what is not a thread (a review's summary, a conversation comment) are left out: they mostly repeat a thread's question.
     if (p.babysit_head === row.head_sha && p.babysit_outcome === "needs_human") items.push({ title: "CI", url: `${row.url}/checks`, note: ciState(p)?.note || "still failing, and the factory cannot fix it" });
     // The card's reason was written for you. A stopped job's reason is an error message, which stays on the card.
     const why = p.stage !== "human_review" || p.needs_you === null ? null : p.needs_you.startsWith("the agent stopped:") ? "the author's agent stopped before it finished" : p.needs_you;
