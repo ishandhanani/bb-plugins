@@ -5206,6 +5206,8 @@ export default async function plugin(bb: BbPluginApi) {
     const row = q.review.get(reviewId);
     if (row === undefined || !isMine(row)) return;
     const p = q.pipeline.get(reviewId);
+    // The PR's threads are not loaded yet (just added, or just after a reload): the list would come out empty, so wait for them.
+    if (row.state === "OPEN" && p !== undefined && q.threadsCache.get(reviewId) === undefined) return;
     const want = row.state === "OPEN" && p !== undefined ? needsYouBlock({ ...needsYou(row, p), head: row.head_sha }) : null;
     const wrote = needsYouWritten.get(reviewId);
     const have = wrote !== undefined && Date.now() - wrote.at < 20 * 60_000 ? wrote.block : needsYouIn((row.body ?? "").replace(/\r\n/g, "\n"));
