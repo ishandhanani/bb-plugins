@@ -109,11 +109,11 @@ The factory's agents and your own sessions work in the same branch worktree, so 
 On your own PRs the factory keeps a section at the bottom of the PR description, between two hidden comment markers, that lists what only you can settle. It is there so you do not have to hunt through threads for where you are needed.
 
 - **Why the factory stopped**, when the card is in Needs you (the same reason the card shows).
-- **Questions the author's agent left for you** (its `ASK` verdicts), one line each: the finding's title, a link to its thread, and what you need to decide. A question on an AI finding goes when the thread is resolved; any question goes when the agent judges that thread again after you reply.
+- **Questions the author's agent left for you** (its `ASK` verdicts), one line each: the finding's title, a link to its thread, and what you need to decide. A question goes when you answer it: reply on the thread or on the PR, and the agent judges it again. Resolving the thread also settles a question on a reviewer's thread or on an AI finding above a NIT; the agent itself resolves bots' threads and NITs after it replies, so a question there waits for your reply.
 - **A bot's thread still open** after the agent answered it.
 - **CI** the babysitter handed to you.
 
-The factory rewrites the section when the list changes (at most once every 30 seconds per PR) and removes it when the list is empty, when the PR leaves the factory, and when it closes or merges, so a PR you hand to reviewers no longer has it. Nothing else in the description is touched, and paths on your machine are taken out of the text. `bb review-desk factory needs-you <reviewId>` prints what the section would say without writing it. `needsYouInDescription` turns it off.
+The factory rewrites the section when the list changes (at most once every 30 seconds per PR) and removes it when the list is empty, when the PR leaves the factory, and when it closes or merges, so a PR you hand to reviewers no longer has it. Nothing else in the description is touched. The description is public, so paths on your machine, local addresses, and HTML are taken out of the text, and a job that stopped with an error says only that it stopped. `bb review-desk factory needs-you <reviewId>` prints what the section would say without writing it. `needsYouInDescription` turns it off.
 
 ### The board
 
