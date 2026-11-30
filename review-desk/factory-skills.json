@@ -1,7 +1,6 @@
 {
   "personal": {
     "review": [
-      "rust-code-review",
       "deep-code-review",
       "general-review"
     ],
