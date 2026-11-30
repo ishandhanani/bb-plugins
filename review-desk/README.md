@@ -104,6 +104,17 @@ The factory's agents and your own sessions work in the same branch worktree, so 
 - **What happens next.** The factory reads the head you left. If you pushed, that head is reviewed (at once, when the loop was mid-flight; after the usual settling when the PR was in Babysit). If the head is the same, an agent that was interrupted starts its job again, and a round that finished meanwhile gets its next step.
 - **The gap.** If the factory's agent is already mid-job when you start editing without saying so, the factory cannot tell your edits from its own until that job ends. The explicit `hold` closes that gap, which is why your sessions should run it.
 
+### Waiting on the author
+
+On your own PRs the factory keeps a section at the bottom of the PR description, between two hidden comment markers, that lists what only you can settle. It is there so you do not have to hunt through threads for where you are needed.
+
+- **Why the factory stopped**, when the card is in Needs you (the same reason the card shows).
+- **Questions the author's agent left for you** (its `ASK` verdicts), one line each: the finding's title, a link to its thread, and what you need to decide. A question on an AI finding goes when the thread is resolved; any question goes when the agent judges that thread again after you reply.
+- **A bot's thread still open** after the agent answered it.
+- **CI** the babysitter handed to you.
+
+The factory rewrites the section when the list changes (at most once every 30 seconds per PR) and removes it when the list is empty, when the PR leaves the factory, and when it closes or merges, so a PR you hand to reviewers no longer has it. Nothing else in the description is touched, and paths on your machine are taken out of the text. `bb review-desk factory needs-you <reviewId>` prints what the section would say without writing it. `needsYouInDescription` turns it off.
+
 ### The board
 
 | Column | My PRs | Reviewing |
@@ -155,6 +166,7 @@ A turn that ends without its reply block (the agent stopped to wait on a backgro
 - `ci/*.md` — one CI guide per repository, shown to the babysitter.
 - `factory-skills.json` — which skills each stage reads, per repository, and the request paths that trigger a perf review.
 - `factory-prompts.ts` — loads the prompt files and the skills map, and builds each stage's prompt (server only).
+- `needs-you.ts` — the Waiting on the author section of a PR description: its text, and adding, replacing, and removing it without touching the rest. Used by the server and the host.
 - `factory-skills-host.ts` — on the repository's machine: finds your skills, and exports the repository's skills and `AGENTS.md` files from its latest default branch.
 - `slack-client.ts` — Slack Web API calls and the Socket Mode connection, with no SDK.
 - `slack-blocks.ts` — the Slack bridge's Block Kit: PR cards and the factory's replies.
@@ -209,6 +221,7 @@ bb review-desk slack <reviewId> [on|off|show]
 - `aiReviewProvider` / `aiReviewModel` (default `claude-code` / `claude-fable-5-2`): the AI reviewer. `factoryReasoning` (default `xhigh`): the reasoning level for the reviewer, the author's agent, and the check.
 - `finalPassProvider` / `finalPassModel` / `finalPassReasoning` (default `codex` / `gpt-6-astra` / empty): the whole-PR pass with fresh eyes before a PR is first called ready. Empty provider uses the reviewer's. If that provider cannot start, the pass runs on the reviewer's model.
 - `takeoverIdleMinutes` (default 5): how long a worktree must have had nothing uncommitted and nothing unpushed before a takeover the factory noticed is handed back.
+- `needsYouInDescription` (default on): on your own PRs, keep the [Waiting on the author](#waiting-on-the-author) section at the bottom of the PR description.
 - `botSettleMinutes` (default 10): how long a head must have been up before your PR is called ready, so bot reviewers have posted; 0 turns the wait off.
 - `aiReviewMaxRounds` (default 6): safety cap on AI rounds in the factory's own loop of review and fix. The count starts again when the PR reaches Babysit, when a person pushes to your own PR (the factory's pushes do not count), and when you send it round yourself (the card moved to Review or Fix and check, `bb review-desk factory fix`, or `fix` in its Slack thread). At the cap the PR comes to you in Needs you, and the card says so; the loop normally ends sooner, when a round leaves only nits or makes no progress.
 - `perfReview` (default true): run the perf review when a round's files touch a request path.
