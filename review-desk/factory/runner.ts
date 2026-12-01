@@ -43,7 +43,7 @@ import type {
   ReviewRow,
   SlotSpec,
 } from "./types.ts";
-import { WORKFLOWS, defaultWorkflowId, isBabysitOnly, manualFixRefusal, sameCause } from "./workflows.ts";
+import { WORKFLOWS, defaultWorkflowId, isBabysitOnly, isLocalReason, manualFixRefusal, sameCause } from "./workflows.ts";
 
 const EVENT_HEADLINE: Record<FactoryEventKind, string> = {
   ready_for_you: "Ready for you",
@@ -868,7 +868,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     const executor = executors[executorName];
     if (executor === undefined) {
       deps.bb.log.warn(`unknown node executor "${executorName}" for ${prLabel(row)}`);
-      void dispatchForReview(row.id, { type: "node_failed", nodeRunId: run.id, error: `unknown executor ${executorName}` });
+      void dispatchForReview(row.id, { type: "node_failed", nodeRunId: run.id, error: `unknown executor ${executorName}`, atStart: true });
       return;
     }
     const execCtx = makeExecContext(row, run);
@@ -884,7 +884,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       } catch (cause) {
         const msg = deps.errorMessage(cause);
         deps.bb.log.warn(`start node ${run.nodeId} on ${prLabel(row)}: ${msg}`);
-        await dispatchForReview(row.id, { type: "node_failed", nodeRunId: run.id, error: msg });
+        await dispatchForReview(row.id, { type: "node_failed", nodeRunId: run.id, error: msg, atStart: true });
       }
     })();
   }
@@ -1129,7 +1129,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       items.push({ title: "CI", url: `${row.url}/checks`, note: st.ci.note || "still failing, and the factory cannot fix it" });
     }
     const why =
-      st.currentNode !== "needs_you" || st.needsYou === null
+      st.currentNode !== "needs_you" || st.needsYou === null || isLocalReason(st.needsYou)
         ? null
         : st.needsYou.startsWith("the agent stopped:")
           ? "the author's agent stopped before it finished"

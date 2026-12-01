@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRunState, dispatch, pinForDrop, projectColumn } from "../engine.ts";
 import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
-import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, manualFixRefusal, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
+import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, isLocalReason, manualFixRefusal, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
   maxRounds: 6,
@@ -888,5 +888,178 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
     const resting = dispatch(WORKFLOWS, dragged(pr, t).state, { type: "hold", by: "worktree", note: "dirty" }, pr, CONFIG, t + 1000);
     const released = dispatch(WORKFLOWS, resting.state, { type: "release", headMoved: false }, { ...pr, failingChecks: [{ name: "ci/test", url: null }] }, CONFIG, t + 2000);
     assert.deepEqual(started(released.effects).map((r) => r.nodeId), ["ci_babysit"]);
+  });
+});
+
+describe("an agent node that cannot start", () => {
+  const SETTLED = CONFIG.settleMs + CONFIG.botSettleMs + 60_000;
+  const NOW = { ...CONFIG, startDelayMs: 0 };
+  const ERROR = "HTTP 400: Personal project threads must use a personal workspace";
+  const cannotStart = (nodeRunId: string) => ({ type: "node_failed" as const, nodeRunId, error: ERROR, atStart: true });
+  const count = (effects: FactoryEffect[], type: FactoryEffect["type"]) => effects.filter((e) => e.type === type).length;
+  const theirs = (overrides: Partial<PrSnapshot> = {}) => makePr({ mine: false, canAct: false, ...overrides });
+  /** What the runner's snapshot says after the review executor closed its round: the failed round is at this head. */
+  const failedRound = (pr: PrSnapshot): PrSnapshot => ({ ...pr, lastRound: { round: 1, headSha: pr.headSha, status: "failed", kind: "full", highValue: null } });
+
+  it("sends a round that cannot start to the needs-you node with the reason, tells you once, and does not try again on a tick", () => {
+    const t = 1_000_000;
+    for (const [workflow, pr, restsAt] of [["author_loop", makePr(), "needs_you"], ["review_loop", theirs(), "human_review"]] as const) {
+      const s0 = createRunState(WORKFLOWS, workflow, pr, NOW, t);
+      const round = started(s0.effects)[0];
+      assert.equal(round.nodeId, "review");
+
+      const s1 = dispatch(WORKFLOWS, s0.state, cannotStart(round.id), pr, NOW, t + 100);
+      assert.equal(s1.state.currentNode, restsAt, workflow);
+      assert.equal(s1.state.needsYou, `could not start the AI review: ${ERROR}`);
+      assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "human_review");
+      assert.deepEqual(s1.state.active, {});
+      // The run is aborted like a stopped node (the review executor's onAbort closes the round), with the error as the reason.
+      assert.deepEqual(s1.effects.filter((e) => e.type === "stop_node"), [{ type: "stop_node", nodeRunId: round.id, slot: "reviewer", reason: ERROR }]);
+      assert.deepEqual(s1.effects.flatMap((e) => (e.type === "notify" ? [[e.event, e.why]] : [])), [["needs_you", `could not start the AI review: ${ERROR}`]]);
+
+      // Ticks, right away and long after: no retry, no second notify, the reason stays.
+      for (const later of [t + 1000, t + SETTLED]) {
+        const tick = dispatch(WORKFLOWS, s1.state, { type: "tick" }, failedRound(pr), NOW, later);
+        assert.equal(started(tick.effects).length, 0, `${workflow}: a tick does not retry`);
+        assert.equal(count(tick.effects, "notify"), 0);
+        assert.deepEqual([tick.state.currentNode, tick.state.needsYou], [restsAt, `could not start the AI review: ${ERROR}`]);
+      }
+
+      // A push is a new head: it is reviewed once it settles, as from any resting node.
+      const pushed = { ...failedRound(pr), headSha: "head_2222222" };
+      const moved = dispatch(WORKFLOWS, s1.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, NOW, t + 5000);
+      assert.equal(started(moved.effects).length, 0, "not before the push settles");
+      const settledPush = dispatch(WORKFLOWS, moved.state, { type: "tick" }, pushed, NOW, t + 5000 + CONFIG.settleMs);
+      assert.deepEqual(started(settledPush.effects).map((r) => [r.nodeId, r.headSha]), [["review", "head_2222222"]], `${workflow}: a push is reviewed`);
+
+      // By hand it is tried again, and the reason is gone: `factory start`, and a drag into Review.
+      const restarts = [
+        dispatch(WORKFLOWS, s1.state, { type: "manual_node", nodeId: "review_gate", params: { force: true } }, failedRound(pr), NOW, t + 2000),
+        dispatch(WORKFLOWS, s1.state, { type: "card_moved", to: "ai_review" }, failedRound(pr), NOW, t + 2000),
+      ];
+      for (const again of restarts) {
+        assert.deepEqual(started(again.effects).map((r) => [r.nodeId, r.params.round]), [["review", 1]], `${workflow}: a manual restart tries again`);
+        assert.equal(again.state.needsYou, null);
+      }
+    }
+
+    // On your own PR, `factory fix` and a drag into Fix and check start the author's agent the same way.
+    const mine = makePr();
+    const s0 = createRunState(WORKFLOWS, "author_loop", mine, NOW, t);
+    const s1 = dispatch(WORKFLOWS, s0.state, cannotStart(started(s0.effects)[0].id), mine, NOW, t + 100);
+    const fixes = [
+      dispatch(WORKFLOWS, s1.state, { type: "manual_node", nodeId: "fix_work", params: { kind: "fix", trigger: "manual" }, resetLoop: true }, failedRound(mine), NOW, t + 2000),
+      dispatch(WORKFLOWS, s1.state, { type: "card_moved", to: "fixing" }, failedRound(mine), NOW, t + 2000),
+    ];
+    for (const fix of fixes) {
+      assert.deepEqual(started(fix.effects).map((r) => r.nodeId), ["fix_work"]);
+      assert.equal(fix.state.needsYou, null);
+    }
+
+    // A round that started and then failed keeps its own rule, and is not aborted.
+    const ran = dispatch(WORKFLOWS, s0.state, { type: "node_failed", nodeRunId: started(s0.effects)[0].id, error: "the reviewer returned nothing" }, mine, NOW, t + 100);
+    assert.equal(ran.state.currentNode, "review_idle");
+    assert.equal(count(ran.effects, "stop_node"), 0);
+  });
+
+  it("does the same for every foreground job, and names the job that could not start", () => {
+    const t = 2_000_000;
+    const jobs: [string, string, Record<string, unknown>, string][] = [
+      ["author_loop", "review", { kind: "full", round: 1 }, "the AI review"],
+      ["author_loop", "perf", { kind: "full", round: 1 }, "the performance review"],
+      ["author_loop", "fix_work", { kind: "fix", trigger: "round:1" }, "the author's agent"],
+      ["author_loop", "fix_check", { run: 1, checkAttempt: 1 }, "the check of the agent's commits"],
+      ["author_loop", "fix_revise", { run: 1 }, "the author's agent"],
+      ["author_loop", "fix_publish", { run: 1 }, "the author's agent"],
+      ["review_loop", "perf", { kind: "full", round: 1 }, "the performance review"],
+      [BABYSIT_ONLY, "fix_work", { kind: "fix", trigger: "human" }, "the author's agent"],
+      [BABYSIT_ONLY, "fix_check", { run: 1, checkAttempt: 1 }, "the check of the agent's commits"],
+    ];
+    for (const [workflow, node, params, job] of jobs) {
+      const pr = workflow === "review_loop" ? theirs() : makePr();
+      const s0 = createRunState(WORKFLOWS, workflow, pr, NOW, t, { entry: node, params });
+      const run = started(s0.effects)[0];
+      assert.equal(run.nodeId, node);
+      const s1 = dispatch(WORKFLOWS, s0.state, cannotStart(run.id), pr, NOW, t + 100);
+      const restsAt = workflow === "review_loop" ? "human_review" : "needs_you";
+      assert.deepEqual([s1.state.workflowId, s1.state.currentNode], [workflow, restsAt], `${workflow}/${node}`);
+      assert.equal(s1.state.needsYou, `could not start ${job}: ${ERROR}`);
+      assert.equal(count(s1.effects, "stop_node"), 1);
+      assert.equal(count(s1.effects, "notify"), 1);
+      assert.equal(count(s1.effects, "start_node"), 0, `${workflow}/${node}: nothing else starts in its place`);
+      const tick = dispatch(WORKFLOWS, s1.state, { type: "tick" }, failedRound(pr), NOW, t + SETTLED);
+      assert.equal(count(tick.effects, "start_node") + count(tick.effects, "notify"), 0, `${workflow}/${node}: a tick does not retry`);
+    }
+  });
+
+  it("keeps the card's column when a background CI node cannot start: the CI state is handed to you, with one CI ping", () => {
+    const t = 3_000_000;
+    const failing = [{ name: "ci/test", url: null }];
+    const resting: [string, string, PrSnapshot][] = [
+      ["author_loop", "babysit", makePr({ failingChecks: failing })],
+      ["author_loop", "needs_you", makePr({ failingChecks: failing })],
+      ["review_loop", "human_review", theirs({ canAct: true, failingChecks: failing })],
+      [BABYSIT_ONLY, "babysit", makePr({ failingChecks: failing })],
+    ];
+    for (const [workflow, node, pr] of resting) {
+      const s0 = createRunState(WORKFLOWS, workflow, { ...pr, failingChecks: [] }, CONFIG, t, { entry: node });
+      s0.state.reviewedHead = pr.headSha;
+      s0.state.needsYou = node === "babysit" ? null : "2 questions for you";
+      const s1 = dispatch(WORKFLOWS, s0.state, { type: "tick" }, pr, CONFIG, t + 1000);
+      const sitter = started(s1.effects)[0];
+      assert.deepEqual([sitter.nodeId, sitter.background], ["ci_babysit", true]);
+      const column = projectColumn(WORKFLOWS, s1.state, pr);
+
+      const s2 = dispatch(WORKFLOWS, s1.state, cannotStart(sitter.id), pr, CONFIG, t + 2000);
+      const why = `could not start the CI babysitter: ${ERROR}`;
+      assert.equal(s2.state.currentNode, node, `${workflow}/${node}: the card stays in its node`);
+      assert.equal(projectColumn(WORKFLOWS, s2.state, pr), column, `${workflow}/${node}: the column does not move`);
+      assert.deepEqual([s2.state.ci.head, s2.state.ci.outcome, s2.state.ci.note], [pr.headSha, "needs_human", why]);
+      // In Babysit the card also says why; elsewhere what it was already waiting on you for stays.
+      assert.equal(s2.state.needsYou, node === "babysit" ? why : "2 questions for you");
+      assert.deepEqual(s2.effects.flatMap((e) => (e.type === "ci_ping" ? [e.why] : [])), [why]);
+      assert.equal(count(s2.effects, "notify"), 0);
+      assert.equal(count(s2.effects, "stop_node"), 1);
+      assert.deepEqual(s2.state.active, {});
+
+      // The same failing checks on the next ticks: no retry, no second ping.
+      const tick = dispatch(WORKFLOWS, s2.state, { type: "tick" }, pr, CONFIG, t + 3000);
+      assert.equal(count(tick.effects, "start_node") + count(tick.effects, "ci_ping"), 0, `${workflow}/${node}: a tick does not retry`);
+    }
+  });
+
+  it("keeps the column for a base merge and a CI fix that cannot start, too", () => {
+    const t = 4_000_000;
+    // The merge of the base, started from a conflict before any CI state exists at this head.
+    const conflicting = makePr({ conflicting: true });
+    const s0 = createRunState(WORKFLOWS, "author_loop", conflicting, CONFIG, t, { entry: "babysit" });
+    const sync = started(s0.effects)[0];
+    assert.equal(sync.nodeId, "ci_sync");
+    const s1 = dispatch(WORKFLOWS, s0.state, cannotStart(sync.id), conflicting, CONFIG, t + 1000);
+    assert.equal(s1.state.currentNode, "babysit");
+    assert.deepEqual([s1.state.ci.head, s1.state.ci.outcome, s1.state.ci.note], [conflicting.headSha, "needs_human", `could not start the merge of main: ${ERROR}`]);
+    assert.equal(count(s1.effects, "ci_ping"), 1);
+    // The sync executor recorded its run at this head before it failed, so the merge is not tried again.
+    const tick = dispatch(WORKFLOWS, s1.state, { type: "tick" }, { ...conflicting, triedSyncAtHead: true }, CONFIG, t + 2000);
+    assert.equal(started(tick.effects).some((r) => r.nodeId === "ci_sync"), false);
+
+    // The agent's CI fix, started by the babysitter.
+    const failing = makePr({ failingChecks: [{ name: "ci/test", url: null }] });
+    const b0 = createRunState(WORKFLOWS, "author_loop", failing, CONFIG, t, { entry: "babysit" });
+    const verdict: BabysitNodeOutput = { outcome: "fix", cause: "unit test", detail: "the PR broke a test", jobs: ["ci/test"], expected: [], fixedBy: [], mergedFixPr: null };
+    const b1 = dispatch(WORKFLOWS, b0.state, { type: "node_completed", nodeRunId: started(b0.effects)[0].id, output: verdict }, failing, CONFIG, t + 1000);
+    const ciFix = started(b1.effects)[0];
+    assert.equal(ciFix.nodeId, "ci_fix_work");
+    const b2 = dispatch(WORKFLOWS, b1.state, cannotStart(ciFix.id), failing, CONFIG, t + 2000);
+    assert.equal(b2.state.currentNode, "babysit");
+    assert.deepEqual([b2.state.ci.outcome, b2.state.ci.note], ["needs_human", `could not start the agent's CI fix: ${ERROR}`]);
+    assert.equal(count(b2.effects, "ci_ping"), 1);
+    assert.equal(count(dispatch(WORKFLOWS, b2.state, { type: "tick" }, failing, CONFIG, t + 3000).effects, "start_node"), 0);
+  });
+
+  it("marks the reason as local, so it stays out of the PR's public description", () => {
+    assert.equal(isLocalReason(`could not start the AI review: ${ERROR}`), true);
+    assert.equal(isLocalReason("6 AI rounds without converging"), false);
+    assert.equal(isLocalReason("the agent stopped: no reply"), false);
   });
 });

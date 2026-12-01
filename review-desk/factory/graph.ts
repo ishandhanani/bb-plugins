@@ -271,6 +271,8 @@ export interface WorkflowDef {
   onTick?: (ctx: EvalContext) => EdgeResult | null;
   /** Evaluated when the user drags a card to a column or invokes a manual move. */
   onMove?: (to: BoardStage, ctx: EvalContext) => { action: "remove" } | EdgeResult | null;
+  /** Evaluated when an agent node could not start (its executor threw before its thread took the turn), in place of the node's onFail. */
+  onStartFailed?: (node: AgentNodeDef, error: string, ctx: EvalContext) => EdgeResult;
   /** Evaluated when takeover is released. */
   onRelease?: (headMoved: boolean, interrupted: TakeoverState["interrupted"], ctx: EvalContext) => EdgeResult | null;
   /** Projects the card's board column from current state (optional override over default column lookup). */
@@ -282,7 +284,8 @@ export type FactoryEvent =
   | { type: "head_moved"; headSha: string; baseSha: string }
   | { type: "node_started"; nodeRunId: string }
   | { type: "node_completed"; nodeRunId: string; output: unknown }
-  | { type: "node_failed"; nodeRunId: string; error: string }
+  /** atStart: the node never started, so the run is aborted like a stopped node and the workflow's onStartFailed decides. */
+  | { type: "node_failed"; nodeRunId: string; error: string; atStart?: boolean }
   | { type: "timer_fired"; nodeRunId: string }
   | { type: "card_moved"; to: BoardStage }
   | { type: "manual_node"; nodeId: string; params?: Record<string, unknown>; resetLoop?: boolean }

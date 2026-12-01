@@ -105,5 +105,15 @@ export function createCheckExecutor(deps: FactoryHostDeps, store: FactoryStore, 
         worktree: ctx.getBranchTarget(ctx.reviewId)?.worktree ?? "the PR branch's worktree",
       };
     },
+
+    // The check is a step of a fix run: stopped, or not started, it closes that run as the fixer's steps do.
+    async onAbort(ctx, reason) {
+      const run = Number(ctx.params.run ?? q.fixRuns.all(ctx.reviewId).at(-1)?.run ?? 0);
+      if (q.fixRun.get(ctx.reviewId, run)?.status === "running") {
+        q.setFixRunFailed.run(reason, Date.now(), ctx.reviewId, run);
+        ctx.slackFixRun(ctx.row, run);
+      }
+      await ctx.notYours(ctx.row);
+    },
   };
 }

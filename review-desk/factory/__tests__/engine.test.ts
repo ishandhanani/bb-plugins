@@ -319,4 +319,42 @@ describe("Review Graph engine primitives", () => {
     };
     assert.throws(() => createRunState({ cyclic }, "cyclic", makePr(), CONFIG, 1000), /exceeded/);
   });
+
+  it("aborts a node that could not start, and routes it by the workflow's onStartFailed in place of the node's onFail", () => {
+    const nodes: WorkflowDef["nodes"] = {
+      work: { kind: "agent", id: "work", executor: "review", slot: "r", column: "ai_review", onDone: () => ({ to: "done" }), onFail: () => ({ to: "retry_later" }) },
+      retry_later: { kind: "idle", id: "retry_later", column: "ai_review" },
+      needs_you: { kind: "idle", id: "needs_you", column: "human_review" },
+      done: { kind: "idle", id: "done", column: "babysit" },
+    };
+    const hooked: WorkflowDef = {
+      id: "hooked",
+      entry: "work",
+      nodes,
+      onStartFailed: (node, error) => ({ to: "needs_you", mutations: [m.needsYou(`${node.id}: ${error}`)], effects: [{ type: "notify", event: "needs_you", why: error }] }),
+    };
+    const wf = { hooked, plain: { id: "plain", entry: "work", nodes } };
+    const pr = makePr();
+
+    const r0 = createRunState(wf, "hooked", pr, CONFIG, 1000);
+    const run = Object.values(r0.state.active)[0];
+    const failed = dispatch(wf, r0.state, { type: "node_failed", nodeRunId: run.id, error: "HTTP 400", atStart: true }, pr, CONFIG, 1100);
+    assert.deepEqual([failed.state.currentNode, failed.state.needsYou], ["needs_you", "work: HTTP 400"]);
+    assert.deepEqual(failed.state.active, {});
+    // The stop_node effect is how the runner aborts a node: the executor's onAbort closes its record, and the slot is freed.
+    assert.deepEqual(failed.effects.filter((e) => e.type === "stop_node"), [{ type: "stop_node", nodeRunId: run.id, slot: "r", reason: "HTTP 400" }]);
+    assert.equal(failed.effects.filter((e) => e.type === "notify").length, 1);
+
+    // A node that started and then failed keeps its own onFail, and is not aborted a second time.
+    const later = dispatch(wf, r0.state, { type: "node_failed", nodeRunId: run.id, error: "bad reply" }, pr, CONFIG, 1100);
+    assert.equal(later.state.currentNode, "retry_later");
+    assert.equal(later.effects.some((e) => e.type === "stop_node"), false);
+
+    // A workflow with no onStartFailed falls back to the node's onFail, and the node is still aborted.
+    const p0 = createRunState(wf, "plain", pr, CONFIG, 1000);
+    const plainRun = Object.values(p0.state.active)[0];
+    const plain = dispatch(wf, p0.state, { type: "node_failed", nodeRunId: plainRun.id, error: "HTTP 400", atStart: true }, pr, CONFIG, 1100);
+    assert.equal(plain.state.currentNode, "retry_later");
+    assert.equal(plain.effects.filter((e) => e.type === "stop_node").length, 1);
+  });
 });

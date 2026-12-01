@@ -5,6 +5,7 @@ import type { BoardStage } from "../board-spec.ts";
 import { hasRunningBackground, isFactoryHead, isPersonPush, reviewedAtHead } from "./engine.ts";
 import {
   m,
+  type AgentNodeDef,
   type EdgeResult,
   type EvalContext,
   type FactoryRunState,
@@ -165,7 +166,9 @@ function botThreadsSettled(ctx: EvalContext): boolean {
 
 function needsReviewFromIdle(ctx: EvalContext): boolean {
   const { state, pr, config, now } = ctx;
-  if (state.reviewedHead === null || state.reviewedHead === pr.headSha) return false;
+  // With no head reviewed yet, the head of a round that was tried counts: a push after a round that could not start is reviewed.
+  const seen = state.reviewedHead ?? pr.lastRound?.headSha ?? null;
+  if (seen === null || seen === pr.headSha) return false;
   const waiting = pr.mine
     ? state.currentNode === "babysit" || state.currentNode === "needs_you"
     : state.currentNode === "human_review" || state.currentNode === "changes_requested";
@@ -173,6 +176,53 @@ function needsReviewFromIdle(ctx: EvalContext): boolean {
   const loops = state.counters.review_loop ?? 0;
   if ((loops >= config.maxRounds && !isPersonPush(state, pr)) || pr.lastRound?.headSha === pr.headSha) return false;
   return now - (state.headSeenAt ?? 0) >= config.settleMs;
+}
+
+// -- A job that cannot start --------------------------------------------------
+
+const NO_START_WHY = "could not start";
+
+/** The resting node that hands the card to you: Needs you on your own PR and in babysit-only, Your review on someone else's. */
+function needsYouNode(state: Pick<FactoryRunState, "workflowId">): string {
+  return state.workflowId === "review_loop" ? "human_review" : "needs_you";
+}
+
+/** A reason about this machine's bb setup, not about the PR: for the card and the pings, never for the PR's public description. */
+export function isLocalReason(why: string): boolean {
+  return why.startsWith(NO_START_WHY);
+}
+
+/** What a node's job is called in the reason shown when it could not start. */
+function jobName(node: AgentNodeDef, pr: Pick<PrSnapshot, "baseRef">): string {
+  if (node.id === "review") return "the AI review";
+  if (node.id === "perf") return "the performance review";
+  if (node.id === "ci_babysit") return "the CI babysitter";
+  if (node.id === "ci_sync") return `the merge of ${pr.baseRef}`;
+  if (node.id.endsWith("_check")) return "the check of the agent's commits";
+  return node.id.startsWith("ci_fix_") ? "the agent's CI fix" : "the author's agent";
+}
+
+/**
+ * An agent node whose thread could not start. In the foreground the card goes to the needs-you node with what could not
+ * start and why, and you are told. A background CI node leaves the column alone: the CI state is handed to you with the
+ * reason and one CI ping, as for any CI failure the factory cannot settle. Neither is tried again until something changes.
+ */
+function startFailed(node: AgentNodeDef, error: string, ctx: EvalContext): EdgeResult {
+  const { pr, state, now } = ctx;
+  const why = `${NO_START_WHY} ${jobName(node, pr)}: ${error.slice(0, 300)}`;
+  if (node.background === true) {
+    // CI state of an older head does not carry over to this one.
+    const fresh = state.ci.head !== pr.headSha;
+    return {
+      stop: true,
+      mutations: [
+        m.patchCi({ ...(fresh ? { head: pr.headSha, key: null, passes: 0 } : {}), outcome: "needs_human", cause: "", fixedBy: [], note: why, checkedAt: now, passedAt: now }),
+        ...(sitsInBabysit(state, pr) ? [m.needsYou(why)] : []),
+      ],
+      effects: [{ type: "ci_ping", key: why.slice(0, 120), why }],
+    };
+  }
+  return { to: needsYouNode(state), mutations: [m.needsYou(why)], effects: [{ type: "notify", event: "needs_you", why }] };
 }
 
 /** Pure CI babysit tick evaluated whenever a PR rests in a CI-watched state. */
@@ -903,6 +953,7 @@ export const authorLoopWorkflow: WorkflowDef = {
   },
 
   onMove: commonMoveHandler,
+  onStartFailed: startFailed,
   onRelease: commonReleaseHandler,
 };
 
@@ -995,6 +1046,7 @@ export const reviewLoopWorkflow: WorkflowDef = {
   },
 
   onMove: commonMoveHandler,
+  onStartFailed: startFailed,
   onRelease: commonReleaseHandler,
 };
 
@@ -1091,6 +1143,8 @@ export const babysitOnlyWorkflow: WorkflowDef = {
       mutations: edge.mutations,
     };
   },
+
+  onStartFailed: startFailed,
 
   onRelease: (_headMoved, interrupted, ctx) => {
     // Work the takeover stopped starts again at the head it ran on. After your push there is nothing to redo, and no review.

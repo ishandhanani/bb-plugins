@@ -445,10 +445,13 @@ export function dispatch(
       delete state.active[event.nodeRunId];
       const node = resolveNode(workflows, state, run.nodeId);
       if (node.kind !== "agent") return { state, effects };
+      // A node that never started is aborted like a stopped one: its executor closes its own record (the round, the fix run) and its slot is freed.
+      if (event.atStart) effects.push({ type: "stop_node", nodeRunId: run.id, slot: run.slot, reason: event.error });
       if (run.forkId !== undefined && run.branchId !== undefined) {
         settleBranch(workflows, state, pr, config, now, run.forkId, run.branchId, { ok: false, nodeId: node.id, error: event.error }, effects);
       } else {
-        const edge = node.onFail(event.error, { now, pr, config, state, params: run.params });
+        const ctx: EvalContext = { now, pr, config, state, params: run.params };
+        const edge = event.atStart && wf.onStartFailed ? wf.onStartFailed(node, event.error, ctx) : node.onFail(event.error, ctx);
         applyEdge(workflows, state, pr, config, now, edge, effects, { background: run.background });
       }
       effects.push({ type: "publish_board" });
@@ -508,6 +511,8 @@ export function dispatch(
 
     case "manual_node": {
       if (event.resetLoop) state.counters.review_loop = 0;
+      // A job asked for by hand replaces whatever the card was waiting on you for.
+      state.needsYou = null;
       const target = resolveNode(workflows, state, event.nodeId);
       const bg = "background" in target && target.background === true;
       if (!bg) stopActiveWhere(state, effects, (r) => !r.background, `manual jump to ${event.nodeId}`);
