@@ -2,8 +2,8 @@
 // and the replies the factory posts in that thread. Pure
 // functions of Review Desk's data; slack-bridge in server.ts posts them.
 
-import { BOARD_LANES, stageLabel } from "./board-spec";
-import { AI_LABELS, isHighValue, type AiLabel } from "./factory-spec";
+import { BOARD_LANES, stageLabel } from "./board-spec.ts";
+import { AI_LABELS, isHighValue, type AiLabel } from "./factory-spec.ts";
 import type { FixRun, ReviewSummary } from "./server";
 
 type Block = Record<string, unknown>;
