@@ -23,6 +23,10 @@ export const FACTORY_MIGRATIONS = [
      PRIMARY KEY (review_id, slot)
    )`,
   `CREATE INDEX IF NOT EXISTS factory_threads_by_thread ON factory_threads (thread_id)`,
+  // A card of someone else's PR dragged into Babysit before babysit-only existed rests at the babysit node review_loop
+  // used to have. That drag is what babysit-only means, so the card carries on in that workflow.
+  `UPDATE factory_runs SET workflow_id = 'babysit_only', state_json = json_set(state_json, '$.workflowId', 'babysit_only')
+   WHERE workflow_id = 'review_loop' AND json_extract(state_json, '$.currentNode') = 'babysit'`,
 ];
 
 export function createFactoryStore(db: Database.Database) {

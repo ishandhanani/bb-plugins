@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import Database from "better-sqlite3";
-import { createRunState } from "../engine.ts";
+import { createRunState, dispatch, projectColumn } from "../engine.ts";
 import type { FactoryConfig, PrSnapshot } from "../graph.ts";
 import { FACTORY_MIGRATIONS, createFactoryStore } from "../store.ts";
 import { WORKFLOWS } from "../workflows.ts";
@@ -93,6 +93,35 @@ describe("factory SQLite store", () => {
     store.removeReview(PR.reviewId);
     assert.equal(store.getState(PR.reviewId), null);
     assert.equal(store.q.threadsForReview.all(PR.reviewId).length, 0);
+    db.close();
+  });
+
+  it("carries a card dragged into Babysit before babysit-only existed over to the babysit_only workflow", () => {
+    const db = setupDb();
+    const store = createFactoryStore(db);
+    const theirs = (reviewId: string): PrSnapshot => ({ ...PR, reviewId, mine: false, canAct: false });
+    const at = (workflowId: string, pr: PrSnapshot, entry: string) => createRunState(WORKFLOWS, workflowId, pr, CONFIG, 1_000_000, { entry }).state;
+
+    // review_loop had a babysit node that only a drag reached; the state of such a card, as it was saved.
+    const draggedBefore = { ...at("review_loop", theirs("rev_dragged"), "human_review"), currentNode: "babysit" };
+    const yourReview = at("review_loop", theirs("rev_waiting"), "human_review");
+    const loopEnd = at("author_loop", { ...PR, reviewId: "rev_mine" }, "babysit");
+    for (const st of [draggedBefore, yourReview, loopEnd]) store.saveState(st);
+
+    for (const sql of FACTORY_MIGRATIONS) db.exec(sql);
+
+    const carried = store.getState("rev_dragged")!;
+    assert.equal(carried.workflowId, "babysit_only");
+    assert.equal(store.q.run.get("rev_dragged")?.workflow_id, "babysit_only");
+    assert.deepEqual({ ...carried, workflowId: "review_loop" }, draggedBefore, "nothing else in the state changes");
+    assert.equal(projectColumn(WORKFLOWS, carried, theirs("rev_dragged")), "babysit");
+    // The carried state runs: CI care on a failing check, and no review of a push.
+    const tick = dispatch(WORKFLOWS, carried, { type: "tick" }, { ...theirs("rev_dragged"), headSha: "bbbb2222", failingChecks: [{ name: "ci/test", url: null }] }, CONFIG, 9_000_000);
+    assert.deepEqual(tick.effects.flatMap((e) => (e.type === "start_node" ? [e.nodeRun.nodeId] : [])), ["ci_babysit"]);
+
+    // A card waiting in Your review, and your own PR in the loop's own Babysit, are left as they are.
+    assert.deepEqual(store.getState("rev_waiting"), yourReview);
+    assert.deepEqual(store.getState("rev_mine"), loopEnd);
     db.close();
   });
 });
