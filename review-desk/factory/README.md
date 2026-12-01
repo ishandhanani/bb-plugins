@@ -163,7 +163,7 @@ flowchart TD
 
 - Built from the same `fixSubgraphNodes` and `ciBabysitNodes` as the normal loops; only `fix_done` differs (back to `babysit`, not `review_gate`). The commit check runs on every fix. The round cap, the deslop pass, and the whole-PR fresh pass do not apply.
 - Bot threads follow `author_loop`'s rule (the bot quiet for `botSettleMs`). At a head the factory itself pushed, only a thread a bot opened after that push starts the author's agent again.
-- On someone else's PR the author's agent never runs: CI care only.
+- On someone else's PR the author's agent never runs: CI care only. A fix asked for by hand is refused there (`manualFixRefusal()`).
 - Takeover works as in the normal loops; on release, a stopped fix restarts when the head is still the one it ran on, and your own push during the hold is not reviewed.
 - Asking for an AI round outright (`factory start`, the Slack `review` word) leaves the mode, like a drag into Review.
 

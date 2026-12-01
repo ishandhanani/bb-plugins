@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRunState, dispatch, pinForDrop, projectColumn } from "../engine.ts";
 import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
-import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
+import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, manualFixRefusal, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
   maxRounds: 6,
@@ -619,6 +619,16 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
     assert.equal(started(dispatch(WORKFLOWS, s4.state, { type: "tick" }, pushed, CONFIG, tPush + SETTLED).effects).length, 0);
     const again = dispatch(WORKFLOWS, s4.state, { type: "tick" }, { ...pushed, unansweredBotThreads: 3, newestUnansweredBotAt: tPush + 5 * 60_000 }, CONFIG, tPush + 5 * 60_000 + CONFIG.botSettleMs);
     assert.deepEqual(started(again.effects).map((r) => [r.nodeId, r.params.trigger]), [["fix_work", "threads"]]);
+  });
+
+  it("refuses a fix asked for by hand on someone else's PR, with the error the review loop gives", () => {
+    assert.equal(manualFixRefusal({ mine: true }), null);
+    const refusal = manualFixRefusal({ mine: false });
+    assert.equal(refusal, 'unknown node "fix_work" in workflow "review_loop"');
+    // The same words the engine has for it in review_loop, where there is no author's agent to jump to.
+    const theirs = makePr({ mine: false, canAct: false });
+    const loop = createRunState(WORKFLOWS, "review_loop", theirs, CONFIG, 1_000_000, { entry: "human_review" }).state;
+    assert.throws(() => dispatch(WORKFLOWS, loop, { type: "manual_node", nodeId: "fix_work", params: { kind: "fix", trigger: "manual" } }, theirs, CONFIG, 1_001_000), { message: refusal! });
   });
 
   it("never runs the author's agent on someone else's PR: CI care only", () => {
