@@ -98,6 +98,9 @@ export function isBabysitOnly(state: Pick<FactoryRunState, "workflowId">): boole
   return state.workflowId === BABYSIT_ONLY;
 }
 
+/** Counter: runs of the author's agent on review-bot threads in a row in babysit-only, where no round cap bounds them. */
+const BOT_RUNS = "bot_runs";
+
 /**
  * Why a fix or deslop asked for by hand is refused, or null when it may start. The author's agent runs on your own PRs
  * only; someone else's PR has no fix_work to jump to in its loop, and babysit-only must not offer one.
@@ -717,7 +720,7 @@ function commonMoveHandler(to: BoardStage, ctx: EvalContext): { action: "remove"
     };
   }
   // Babysit by hand is the babysit-only mode; the loop's own Babysit (ready_gate) is not.
-  if (to === "babysit") return { switchWorkflow: BABYSIT_ONLY, mutations: [m.needsYou(null)] };
+  if (to === "babysit") return { switchWorkflow: BABYSIT_ONLY, mutations: [m.needsYou(null), m.setCounter(BOT_RUNS, 0)] };
   if (to === "human_review") return { to: ctx.pr.mine ? "needs_you" : "human_review", mutations: [m.needsYou(null)] };
   if (to === "changes_requested") return { to: "changes_requested", mutations: [m.needsYou(null)] };
   return null;
@@ -1037,26 +1040,47 @@ export const babysitOnlyWorkflow: WorkflowDef = {
   },
 
   onTick: (ctx) => {
-    const { state, pr } = ctx;
+    const { state, pr, config } = ctx;
     const resting = state.currentNode === "babysit" || state.currentNode === "needs_you";
+    // A person's push (a head that is not the factory's, with no bot-thread run at it yet) starts the count of bot-thread runs again.
+    const personPushed = (state.counters[BOT_RUNS] ?? 0) > 0 && isPersonPush(state, pr) && !pr.triedThreadsAtHead;
+    const botRuns = personPushed ? 0 : state.counters[BOT_RUNS] ?? 0;
+    const counted = (edge: EdgeResult | null): EdgeResult | null => {
+      if (!personPushed) return edge;
+      const reset = m.setCounter(BOT_RUNS, 0);
+      return edge === null ? { stop: true, mutations: [reset] } : { ...edge, mutations: [reset, ...(edge.mutations ?? [])] };
+    };
+
     // 1. Your own PR: a person's review, or settled bot threads, go to the author's agent. A push, anyone's, starts nothing.
     if (pr.mine && resting && !hasAnyFixRunning(state)) {
-      if (pr.hasFreshHumanReview) return { to: "fix_work", params: { kind: "fix", trigger: "human" } };
-      // At a head the factory pushed, only a thread a bot opened since then counts: the agent does not answer its own answers again.
-      const sincePush = !isFactoryHead(state, pr) || (pr.newestUnansweredBotAt ?? 0) > (state.headSeenAt ?? 0);
-      if (state.currentNode === "babysit" && sincePush && botThreadsSettled(ctx)) {
-        return { to: "fix_work", params: { kind: "fix", trigger: "threads" } };
+      if (pr.hasFreshHumanReview) {
+        return { to: "fix_work", mutations: [m.setCounter(BOT_RUNS, 0)], params: { kind: "fix", trigger: "human" } };
+      }
+      // At a head the factory pushed (its fix, a CI fix, a base merge), the threads the agent has answered do not count
+      // again: only one a bot opened since its last run on bot threads started does.
+      const unanswered = !isFactoryHead(state, pr) || (pr.newestUnansweredBotAt ?? 0) > (pr.lastThreadsRunAt ?? 0);
+      if (state.currentNode === "babysit" && unanswered && botThreadsSettled(ctx)) {
+        // No round cap bounds this mode, so a bot that opens a thread after every push is stopped here.
+        if (botRuns >= config.maxRounds) {
+          const why = `the author's agent answered review bots ${botRuns} times in a row and they opened threads again; the cap is ${config.maxRounds} runs without a push or a review from a person`;
+          return counted({
+            to: "needs_you",
+            mutations: [m.needsYou(why)],
+            effects: [{ type: "notify", event: "needs_you", why, slot: "fixer" }],
+          });
+        }
+        return { to: "fix_work", mutations: [m.setCounter(BOT_RUNS, botRuns + 1)], params: { kind: "fix", trigger: "threads" } };
       }
     }
     // 2. CI babysitting, as in the normal loops.
     if (state.currentNode === "babysit" || (state.currentNode === "needs_you" && pr.canAct)) {
-      return ciTickDecision(ctx);
+      return counted(ciTickDecision(ctx));
     }
-    return null;
+    return counted(null);
   },
 
   onMove: (to, ctx) => {
-    if (to === "babysit") return { to: "babysit", mutations: [m.needsYou(null)] };
+    if (to === "babysit") return { to: "babysit", mutations: [m.needsYou(null), m.setCounter(BOT_RUNS, 0)] };
     // Any other column hands the PR back to the normal loop for that column.
     const edge = commonMoveHandler(to, ctx);
     if (edge === null || !("to" in edge)) return edge;

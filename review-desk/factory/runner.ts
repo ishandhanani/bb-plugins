@@ -719,6 +719,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       fullRoundCount: fulls.length,
       lastFullRoundHead: fulls.at(-1)?.head_sha ?? null,
       triedThreadsAtHead: runs.some((r) => r.trigger === "threads" && r.head_before === row.head_sha),
+      lastThreadsRunAt: runs.filter((r) => r.trigger === "threads").at(-1)?.started_at ?? null,
       triedSyncAtHead: runs.some((r) => r.kind === "sync" && r.head_before === row.head_sha),
       hasDeslopRun: runs.some((r) => r.kind === "deslop"),
       consecutiveCiFixes,

@@ -137,6 +137,8 @@ export interface PrSnapshot {
   fullRoundCount: number;
   lastFullRoundHead: string | null;
   triedThreadsAtHead: boolean;
+  /** When the author's agent last started on review-bot threads, at any head; null when it never has. */
+  lastThreadsRunAt: number | null;
   triedSyncAtHead: boolean;
   hasDeslopRun: boolean;
   consecutiveCiFixes: number;
