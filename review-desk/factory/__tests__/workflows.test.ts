@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { createRunState, dispatch, projectColumn } from "../engine.ts";
+import { createRunState, dispatch, pinForDrop, projectColumn } from "../engine.ts";
 import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
 import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
@@ -397,9 +397,21 @@ describe("review_loop workflow (teammate PRs)", () => {
     assert.equal(started(s1.effects)[0].nodeId, "review");
     assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "ai_review");
 
+    assert.equal(pinForDrop("ai_review", projectColumn(WORKFLOWS, s1.state, pr)), null, "the projection already shows the drop column");
 
-    const s2 = dispatch(WORKFLOWS, state, { type: "card_moved", to: "changes_requested" }, pr, CONFIG, t + 2000);
-    assert.equal(s2.state.currentNode, "changes_requested");
+    // Out of Babysit to a resting column: the factory takes the move, but the approval of a reviewed head still projects
+    // to Babysit, so the card is pinned where it was dropped and does not snap back.
+    for (const to of ["changes_requested", "human_review"] as const) {
+      const s2 = dispatch(WORKFLOWS, state, { type: "card_moved", to }, pr, CONFIG, t + 2000);
+      assert.equal(s2.state.currentNode, to);
+      const projected = projectColumn(WORKFLOWS, s2.state, pr);
+      assert.equal(projected, "babysit");
+      assert.equal(pinForDrop(to, projected) ?? projected, to, "the card shows the column it was dropped on");
+      // Without the approval the projection is the drop column itself, and nothing is pinned.
+      const open = { ...pr, githubStage: "unreviewed" as const };
+      assert.equal(pinForDrop(to, projectColumn(WORKFLOWS, s2.state, open)), null);
+    }
+    assert.equal(pinForDrop("unreviewed", null), null, "a merged or closed PR has no column to pin");
   });
 
   it("reviews a push on an approved PR that waits in review_idle for the author", () => {
