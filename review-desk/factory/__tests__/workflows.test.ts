@@ -46,6 +46,7 @@ function makePr(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
     fullRoundCount: 0,
     lastFullRoundHead: null,
     triedThreadsAtHead: false,
+    lastThreadsRunAt: null,
     triedSyncAtHead: false,
     hasDeslopRun: false,
     consecutiveCiFixes: 0,
@@ -609,7 +610,7 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
 
     // It pushed. The threads it answered are older than its push and do not start it again; a thread the bot opens on the new head does.
     const tPush = t + CONFIG.botSettleMs + 60_000;
-    const pushed = { ...pr, headSha: "head_2222222" };
+    const pushed = { ...pr, headSha: "head_2222222", lastThreadsRunAt: t + CONFIG.botSettleMs };
     const s2 = dispatch(WORKFLOWS, s1.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, tPush);
     const s3 = dispatch(WORKFLOWS, s2.state, { type: "node_completed", nodeRunId: fix.id, output: workOut({ trigger: "threads", localCommits: [], pushed: true, headAfter: "head_2222222" }) }, pushed, CONFIG, tPush + 1000);
     const publish = started(s3.effects)[0];
@@ -619,6 +620,77 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
     assert.equal(started(dispatch(WORKFLOWS, s4.state, { type: "tick" }, pushed, CONFIG, tPush + SETTLED).effects).length, 0);
     const again = dispatch(WORKFLOWS, s4.state, { type: "tick" }, { ...pushed, unansweredBotThreads: 3, newestUnansweredBotAt: tPush + 5 * 60_000 }, CONFIG, tPush + 5 * 60_000 + CONFIG.botSettleMs);
     assert.deepEqual(started(again.effects).map((r) => [r.nodeId, r.params.trigger]), [["fix_work", "threads"]]);
+  });
+
+  it("answers a bot thread opened before a factory push that lands inside the settle time", () => {
+    const t = 4_500_000;
+    const s0 = dragged(makePr(), t);
+    // A bot opens a thread; before it has been quiet for the settle time, the babysitter's base merge (or a CI fix) moves the head.
+    const merged = makePr({ headSha: "head_merged2", headAppearedDuringFactoryRun: true, unansweredBotThreads: 1, newestUnansweredBotAt: t + 60_000 });
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "head_moved", headSha: merged.headSha, baseSha: merged.baseSha }, merged, CONFIG, t + 120_000);
+    assert.equal(started(s1.effects).length, 0, "the bot may still be posting");
+    // The agent has never run on bot threads, so the thread is unanswered whichever push came after it.
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "tick" }, merged, CONFIG, t + 60_000 + CONFIG.botSettleMs);
+    assert.deepEqual(started(s2.effects).map((r) => [r.nodeId, r.params.trigger]), [["fix_work", "threads"]]);
+    // One it did answer, before the factory's push, is not answered again.
+    const answered = { ...merged, lastThreadsRunAt: t + 90_000 };
+    assert.equal(started(dispatch(WORKFLOWS, s1.state, { type: "tick" }, answered, CONFIG, t + 60_000 + CONFIG.botSettleMs).effects).length, 0);
+  });
+
+  it("stops a bot that opens a thread after every push at the cap, and counts again after a person's push or review", () => {
+    const t = 4_800_000;
+    const step = CONFIG.botSettleMs + 60_000;
+    /** One turn of the ping-pong: the bot has opened a thread since the last run and gone quiet; then the agent answers and pushes. */
+    const botTurn = (state: ReturnType<typeof dragged>["state"], n: number) => {
+      const at = t + n * step;
+      const pr = makePr({ headSha: `head_bot${n}000`, headAppearedDuringFactoryRun: n > 0, unansweredBotThreads: 1, newestUnansweredBotAt: at, lastThreadsRunAt: n > 0 ? at - 30_000 : null, triedThreadsAtHead: false });
+      const tick = dispatch(WORKFLOWS, state, { type: "tick" }, pr, CONFIG, at + CONFIG.botSettleMs);
+      const fix = started(tick.effects).find((r) => r.nodeId === "fix_work");
+      if (fix === undefined) return { tick, next: tick.state };
+      const pushed = { ...pr, headSha: `head_bot${n + 1}000`, headAppearedDuringFactoryRun: true };
+      const work = dispatch(WORKFLOWS, tick.state, { type: "node_completed", nodeRunId: fix.id, output: workOut({ trigger: "threads", localCommits: [], pushed: true, headAfter: pushed.headSha }) }, pushed, CONFIG, at + CONFIG.botSettleMs + 1000);
+      const done = dispatch(WORKFLOWS, work.state, { type: "node_completed", nodeRunId: started(work.effects)[0].id, output: pubOut({ trigger: "threads", headBefore: pr.headSha, headAfter: pushed.headSha }) }, pushed, CONFIG, at + CONFIG.botSettleMs + 2000);
+      assert.equal(done.state.currentNode, "babysit");
+      return { tick, next: done.state };
+    };
+
+    let state = dragged(makePr(), t).state;
+    let runs = 0;
+    let last = botTurn(state, 0);
+    for (let n = 1; n <= 30 && started(last.tick.effects).length > 0; n++) {
+      runs++;
+      state = last.next;
+      last = botTurn(state, n);
+    }
+    assert.equal(runs, CONFIG.maxRounds, "the agent answers the bot maxRounds times, not 30");
+    assert.equal(last.next.currentNode, "needs_you");
+    assert.equal(last.next.workflowId, BABYSIT_ONLY);
+    assert.match(last.next.needsYou ?? "", new RegExp(`${CONFIG.maxRounds} times in a row.*the cap is ${CONFIG.maxRounds}`));
+    assert.ok(last.tick.effects.some((e) => e.type === "notify" && e.event === "needs_you"));
+    // Waiting on you: the bot's next thread starts nothing, and you are told once.
+    const quiet = botTurn(last.next, 40);
+    assert.equal(quiet.tick.effects.some((e) => e.type === "start_node" || e.type === "notify"), false);
+
+    // Three runs in, a person pushes: the count starts again, whatever else the tick does.
+    let three = dragged(makePr(), t).state;
+    for (let n = 0; n < 3; n++) three = botTurn(three, n).next;
+    assert.equal(three.counters.bot_runs, 3);
+    const person = makePr({ headSha: "head_person777" });
+    assert.equal(dispatch(WORKFLOWS, three, { type: "head_moved", headSha: person.headSha, baseSha: person.baseSha }, person, CONFIG, t + 10 * step).state.counters.bot_runs, 0);
+    const failing = { ...person, failingChecks: [{ name: "ci/test", url: null }] };
+    const withCi = dispatch(WORKFLOWS, three, { type: "tick" }, failing, CONFIG, t + 10 * step);
+    assert.equal(withCi.state.counters.bot_runs, 0);
+    assert.deepEqual(started(withCi.effects).map((r) => r.nodeId), ["ci_babysit"], "the reset does not hold CI care up");
+    // The factory's own push does not start it again, nor does a run at your head that pushed nothing.
+    assert.equal(dispatch(WORKFLOWS, three, { type: "tick" }, makePr({ headSha: "head_bot3000", headAppearedDuringFactoryRun: true }), CONFIG, t + 10 * step).state.counters.bot_runs, 3);
+    assert.equal(dispatch(WORKFLOWS, three, { type: "tick" }, { ...person, triedThreadsAtHead: true }, CONFIG, t + 10 * step).state.counters.bot_runs, 3);
+
+    // A person's review starts it again too, and so does your drag back into Babysit.
+    const reviewed = dispatch(WORKFLOWS, three, { type: "tick" }, makePr({ headSha: "head_bot3000", headAppearedDuringFactoryRun: true, hasFreshHumanReview: true }), CONFIG, t + 10 * step);
+    assert.equal(started(reviewed.effects)[0].params.trigger, "human");
+    assert.equal(reviewed.state.counters.bot_runs, 0);
+    const back = dispatch(WORKFLOWS, last.next, { type: "card_moved", to: "babysit" }, makePr({ headSha: "head_bot6000", headAppearedDuringFactoryRun: true }), CONFIG, t + 50 * step);
+    assert.deepEqual([back.state.currentNode, back.state.counters.bot_runs, back.state.needsYou], ["babysit", 0, null]);
   });
 
   it("refuses a fix asked for by hand on someone else's PR, with the error the review loop gives", () => {

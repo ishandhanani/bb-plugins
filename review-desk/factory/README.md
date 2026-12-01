@@ -149,6 +149,7 @@ flowchart TD
     FD -- "ASK" --> NY["needs_you"]
     FC -- "reject (2nd)" --> NY
     FW -- "agent stopped" --> NY
+    BS -- "bot threads answered maxRounds times in a row" --> NY
     NY -- "a person's review" --> FW
     NY -- "drag back to Babysit" --> BS
     BS & NY -- "drag to any other column,<br/>or an AI round asked for outright" --> OUT["author_loop / review_loop<br/>(that column's node)"]
@@ -162,7 +163,8 @@ flowchart TD
 | Branch conflicts with the base, or CI fails | CI babysitter | CI babysitter, unchanged: re-runs, base merges, small CI fixes where the repository's `ci.act` allows, pings when blocked |
 
 - Built from the same `fixSubgraphNodes` and `ciBabysitNodes` as the normal loops; only `fix_done` differs (back to `babysit`, not `review_gate`). The commit check runs on every fix. The round cap, the deslop pass, and the whole-PR fresh pass do not apply.
-- Bot threads follow `author_loop`'s rule (the bot quiet for `botSettleMs`). At a head the factory itself pushed, only a thread a bot opened after that push starts the author's agent again.
+- Bot threads follow `author_loop`'s rule (the bot quiet for `botSettleMs`). At a head the factory itself pushed (its fix, a CI fix, a base merge), only a thread a bot opened since the agent's last run on bot threads started counts, so answered threads are not answered again.
+- No round cap bounds the mode, so runs on bot threads are counted (`counters.bot_runs`): after `maxRounds` in a row the card goes to Needs you with a ping. A person's push, a person's review, or your drag back into Babysit starts the count again.
 - On someone else's PR the author's agent never runs: CI care only. A fix asked for by hand is refused there (`manualFixRefusal()`).
 - Takeover works as in the normal loops; on release, a stopped fix restarts when the head is still the one it ran on, and your own push during the hold is not reviewed.
 - Asking for an AI round outright (`factory start`, the Slack `review` word) leaves the mode, like a drag into Review.

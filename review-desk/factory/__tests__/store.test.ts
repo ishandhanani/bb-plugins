@@ -47,6 +47,7 @@ const PR: PrSnapshot = {
   fullRoundCount: 0,
   lastFullRoundHead: null,
   triedThreadsAtHead: false,
+  lastThreadsRunAt: null,
   triedSyncAtHead: false,
   hasDeslopRun: false,
   consecutiveCiFixes: 0,
