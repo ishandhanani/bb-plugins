@@ -737,7 +737,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     const mine = isMine(row);
     const needConv =
       (mine && (state.currentNode === "babysit" || state.currentNode === "needs_you")) ||
-      (!mine && state.currentNode === "human_review" && deps.githubStage(row) !== "babysit");
+      (!mine && state.currentNode === "human_review");
 
     if (needConv) {
       try {
@@ -1250,7 +1250,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
 
   function autoStage(row: ReviewRow): BoardStage | null {
     const st = store.getState(row.id);
-    return projectColumn(workflows, st, { state: row.state, mine: isMine(row), githubStage: deps.githubStage(row) });
+    return projectColumn(workflows, st, { state: row.state, mine: isMine(row), githubStage: deps.githubStage(row), headSha: row.head_sha });
   }
 
   function factorySummary(row: ReviewRow) {
@@ -1350,7 +1350,6 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
   }
 
   function moveCard(row: ReviewRow, to: BoardStage): boolean {
-    if (deps.githubStage(row) === "babysit") return false;
     const existing = store.getState(row.id);
     if (to === "unreviewed" && existing === null) return false;
     const busyBg = existing !== null && Object.values(existing.active).some((r) => r.background && (r.nodeId === "ci_sync" || r.nodeId.startsWith("ci_fix_")));

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRunState, dispatch, projectColumn } from "../engine.ts";
-import type { FactoryConfig, PrSnapshot } from "../graph.ts";
+import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
 import { WORKFLOWS, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
@@ -304,12 +304,100 @@ describe("author_loop workflow", () => {
 });
 
 describe("review_loop workflow (teammate PRs)", () => {
-  it("skips review when already approved and projects to babysit", () => {
-    const pr = makePr({ mine: false, githubStage: "babysit", canAct: false });
-    const s0 = createRunState(WORKFLOWS, "review_loop", pr, CONFIG, 1_000_000);
-    assert.equal(s0.state.currentNode, "human_review");
-    assert.equal(s0.effects.filter((e) => e.type === "start_node").length, 0);
-    assert.equal(projectColumn(WORKFLOWS, s0.state, pr), "babysit");
+  const approved = (overrides: Partial<PrSnapshot> = {}) => makePr({ mine: false, githubStage: "babysit", canAct: false, ...overrides });
+  const round = (n: number, kind: "full" | "delta", headSha: string): ReviewNodeOutput => ({ round: n, kind, headSha, baseSha: "base_0000000", high: 0, newHigh: 0, perfNeeded: false, perfWhy: null });
+  const started = (effects: FactoryEffect[]) => effects.flatMap((e) => (e.type === "start_node" ? [e.nodeRun] : []));
+
+  /** An approved teammate PR, added and reviewed at head_1111111: resting in human_review. */
+  function approvedAndReviewed(t: number) {
+    const s0 = createRunState(WORKFLOWS, "review_loop", approved(), { ...CONFIG, startDelayMs: 0 }, t);
+    const pr = approved({ postedRounds: 1, fullRoundCount: 1, lastFullRoundHead: "head_1111111", lastRound: { round: 1, headSha: "head_1111111", status: "posted", kind: "full", highValue: 0 } });
+    return { pr, state: dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: started(s0.effects)[0].id, output: round(1, "full", "head_1111111") }, pr, CONFIG, t + 1000).state };
+  }
+
+  it("gives an approved PR its review round when it is added, and shows the factory's stage until the current head is reviewed", () => {
+    let t = 1_000_000;
+    const pr = approved({ failingChecks: [{ name: "ci/test", url: null }] });
+    assert.equal(projectColumn(WORKFLOWS, null, pr), "babysit", "a PR that is not in the factory keeps GitHub's column");
+
+    // Added: the grace wait, in Review, like any other PR.
+    const s0 = createRunState(WORKFLOWS, "review_loop", pr, CONFIG, t);
+    assert.equal(s0.state.currentNode, "grace_wait");
+    assert.equal(projectColumn(WORKFLOWS, s0.state, pr), "ai_review");
+    const timer = s0.effects.find((e) => e.type === "schedule_timer")!;
+
+    // Round 1 runs; the approval does not move the card, and CI is not watched before the head is reviewed.
+    t += 10_000;
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "timer_fired", nodeRunId: timer.nodeRunId }, pr, CONFIG, t);
+    const rev1 = started(s1.effects)[0];
+    assert.equal(rev1.nodeId, "review");
+    assert.equal(rev1.params.kind, "full");
+    assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "ai_review");
+    assert.equal(started(dispatch(WORKFLOWS, s1.state, { type: "tick" }, pr, CONFIG, t + 500).effects).length, 0);
+
+    // Its review of the head is posted: Babysit, and the CI babysitter starts on the next tick.
+    const reviewed = { ...pr, postedRounds: 1, fullRoundCount: 1, lastFullRoundHead: pr.headSha, lastRound: { round: 1, headSha: pr.headSha, status: "posted", kind: "full" as const, highValue: 0 } };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: rev1.id, output: round(1, "full", pr.headSha) }, reviewed, CONFIG, t + 1000);
+    assert.equal(s2.state.currentNode, "human_review");
+    assert.equal(s2.state.reviewedHead, pr.headSha);
+    assert.equal(projectColumn(WORKFLOWS, s2.state, reviewed), "babysit");
+    assert.equal(projectColumn(WORKFLOWS, s2.state, { ...reviewed, githubStage: "unreviewed" }), "human_review", "without an approval the same state is Your review");
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "tick" }, reviewed, CONFIG, t + 2000);
+    assert.deepEqual(started(s3.effects).map((r) => [r.nodeId, r.background]), [["ci_babysit", true]]);
+    assert.equal(projectColumn(WORKFLOWS, s3.state, reviewed), "babysit");
+  });
+
+  it("reviews a push on an approved PR like any other push", () => {
+    const t = 2_000_000;
+    const { pr, state } = approvedAndReviewed(t);
+    assert.equal(projectColumn(WORKFLOWS, state, pr), "babysit");
+
+    // The author pushes: the card leaves Babysit for the factory's stage, and nothing runs until the head settles.
+    const pushed = { ...pr, headSha: "head_2222222", failingChecks: [{ name: "ci/test", url: null }] };
+    const s1 = dispatch(WORKFLOWS, state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 5000);
+    assert.equal(projectColumn(WORKFLOWS, s1.state, pushed), "human_review");
+    assert.equal(started(s1.effects).length, 0, "CI waits for the review of the new head");
+
+    // Settled: a delta round on the new head.
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "tick" }, pushed, CONFIG, t + 5000 + CONFIG.settleMs);
+    const rev2 = started(s2.effects)[0];
+    assert.equal(rev2.nodeId, "review");
+    assert.equal(rev2.params.kind, "delta");
+    assert.equal(projectColumn(WORKFLOWS, s2.state, pushed), "ai_review");
+
+    // Reviewed again at the new head: back in Babysit.
+    const reviewed = { ...pushed, postedRounds: 2, lastRound: { round: 2, headSha: pushed.headSha, status: "posted", kind: "delta" as const, highValue: 0 } };
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "node_completed", nodeRunId: rev2.id, output: round(2, "delta", pushed.headSha) }, reviewed, CONFIG, t + 5000 + CONFIG.settleMs + 1000);
+    assert.equal(s3.state.currentNode, "human_review");
+    assert.equal(projectColumn(WORKFLOWS, s3.state, reviewed), "babysit");
+  });
+
+  it("keeps an approved PR in Babysit through a base merge, which is not a push to review", () => {
+    const t = 3_000_000;
+    const { pr, state } = approvedAndReviewed(t);
+    const conflicting = { ...pr, canAct: true, conflicting: true };
+    const s1 = dispatch(WORKFLOWS, state, { type: "tick" }, conflicting, CONFIG, t + 2000);
+    const sync = started(s1.effects)[0];
+    assert.equal(sync.nodeId, "ci_sync");
+
+    const merged = { ...pr, canAct: true, headSha: "head_merged2" };
+    const out: SyncNodeOutput = { run: 1, reason: "the branch conflicts with main", headBefore: pr.headSha, headAfter: "head_merged2", moved: true, summary: "merged cleanly", asks: 0, resolvedLines: [], askReasons: [] };
+    const s2 = dispatch(WORKFLOWS, { ...s1.state, needsYou: "CI needs you" }, { type: "node_completed", nodeRunId: sync.id, output: out }, merged, CONFIG, t + 3000);
+    assert.equal(s2.state.reviewedHead, "head_merged2");
+    assert.equal(s2.state.needsYou, null);
+    assert.equal(projectColumn(WORKFLOWS, s2.state, merged), "babysit");
+    assert.equal(started(dispatch(WORKFLOWS, s2.state, { type: "tick" }, merged, CONFIG, t + 3000 + CONFIG.settleMs).effects).length, 0);
+  });
+
+  it("takes a drag into a factory column whether or not the PR is approved", () => {
+    const t = 4_000_000;
+    const { pr, state } = approvedAndReviewed(t);
+    const s1 = dispatch(WORKFLOWS, state, { type: "card_moved", to: "ai_review" }, pr, CONFIG, t + 2000);
+    assert.equal(started(s1.effects)[0].nodeId, "review");
+    assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "ai_review");
+
+    const s2 = dispatch(WORKFLOWS, state, { type: "card_moved", to: "changes_requested" }, pr, CONFIG, t + 2000);
+    assert.equal(s2.state.currentNode, "changes_requested");
   });
 
   it("hands off to human_review when converged and moves to changes_requested after viewer review", () => {

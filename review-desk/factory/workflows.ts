@@ -2,7 +2,7 @@
 // Preserves exact current factory behavior while keeping every transition,
 // budget reset, gate, and CI babysit rule declarative and swappable.
 import type { BoardStage } from "../board-spec.ts";
-import { hasRunningBackground, isPersonPush } from "./engine.ts";
+import { hasRunningBackground, isPersonPush, reviewedAtHead } from "./engine.ts";
 import {
   m,
   type EdgeResult,
@@ -91,12 +91,9 @@ export interface BabysitNodeOutput {
 
 // -- Pure domain predicates ---------------------------------------------------
 
-export function skipsReview(pr: Pick<PrSnapshot, "githubStage" | "mine">): boolean {
-  return pr.githubStage === "babysit" && !pr.mine;
-}
-
-export function sitsInBabysit(state: FactoryRunState, pr: Pick<PrSnapshot, "githubStage" | "mine">): boolean {
-  return state.currentNode === "babysit" || (pr.githubStage === "babysit" && !pr.mine);
+/** The card rests in Babysit: the factory or you put it there, or a person approved someone else's PR and the factory has reviewed its current head. */
+export function sitsInBabysit(state: FactoryRunState, pr: Pick<PrSnapshot, "githubStage" | "mine" | "headSha">): boolean {
+  return state.currentNode === "babysit" || (!pr.mine && pr.githubStage === "babysit" && reviewedAtHead(state, pr));
 }
 
 export function needsFullLook(pr: Pick<PrSnapshot, "fullRoundCount" | "lastFullRoundHead" | "headSha">): boolean {
@@ -147,7 +144,7 @@ function needsReviewFromIdle(ctx: EvalContext): boolean {
   if (state.reviewedHead === null || state.reviewedHead === pr.headSha) return false;
   const waiting = pr.mine
     ? state.currentNode === "babysit" || state.currentNode === "needs_you"
-    : pr.githubStage !== "babysit" && (state.currentNode === "human_review" || state.currentNode === "changes_requested");
+    : state.currentNode === "human_review" || state.currentNode === "changes_requested";
   if (!waiting || hasAnyFixRunning(state)) return false;
   const loops = state.counters.review_loop ?? 0;
   if ((loops >= config.maxRounds && !isPersonPush(state, pr)) || pr.lastRound?.headSha === pr.headSha) return false;
@@ -241,7 +238,6 @@ function reviewNodes(): Record<string, NodeDef> {
       kind: "decision",
       id: "entry_router",
       decide: (ctx) => {
-        if (skipsReview(ctx.pr)) return { to: "human_review" };
         if (ctx.params.force === true || ctx.config.startDelayMs <= 0) return { to: "review_gate", force: ctx.params.force === true };
         return { to: "grace_wait" };
       },
@@ -525,14 +521,15 @@ function ciBabysitNodes(): Record<string, NodeDef> {
       onReload: "fail",
       onDone: (raw, ctx) => {
         const out = raw as SyncNodeOutput;
-        const inBabysit = sitsInBabysit(ctx.state, ctx.pr);
+        // Merging base is not the PR's own code: a reviewed head stays reviewed.
+        const staysReviewed = out.moved && out.headAfter !== "" && ctx.state.reviewedHead === out.headBefore;
+        const inBabysit = sitsInBabysit(staysReviewed ? { ...ctx.state, reviewedHead: out.headAfter } : ctx.state, ctx.pr);
         const mutations: StateMutation[] = [];
         const effects: NodeSideEffect[] = [];
 
         if (out.moved && out.headAfter) {
           mutations.push(m.factoryHead(out.headAfter));
-          // Merging base is not the PR's own code: a reviewed head stays reviewed.
-          if (ctx.state.reviewedHead === out.headBefore) mutations.push(m.reviewedHead(out.headAfter));
+          if (staysReviewed) mutations.push(m.reviewedHead(out.headAfter));
           const headline = `merged \`${ctx.pr.baseRef}\` into the branch (\`${out.headAfter.slice(0, 7)}\`)${out.resolvedLines.length > 0 ? `, resolving ${out.resolvedLines.length} conflict${out.resolvedLines.length === 1 ? "" : "s"}` : ""}`;
           effects.push({ type: "post_babysit_comment", headline, detail: `Why: ${out.reason}. ${out.summary}`, lines: out.resolvedLines });
         }
@@ -688,7 +685,6 @@ function ciBabysitNodes(): Record<string, NodeDef> {
 // -- Shared card move / release helpers ---------------------------------------
 
 function commonMoveHandler(to: BoardStage, ctx: EvalContext): { action: "remove" } | EdgeResult | null {
-  if (ctx.pr.githubStage === "babysit") return null;
   if (to === "unreviewed") return { action: "remove" };
   if (to === "ai_review") return { to: "review_gate", force: true, mutations: [m.setCounter("review_loop", 0), m.needsYou(null)] };
   if (to === "fixing") {
@@ -945,14 +941,13 @@ export const reviewLoopWorkflow: WorkflowDef = {
   onTick: (ctx) => {
     const { state, pr } = ctx;
     const fgRunning = Object.values(state.active).some((r) => !r.background);
-    const approved = pr.githubStage === "babysit";
 
-    // 1. Unreviewed head while waiting -> back into review (unless approved).
+    // 1. Unreviewed head while waiting -> back into review, approved or not.
     if (!fgRunning && needsReviewFromIdle(ctx)) {
       return { to: "review_gate" };
     }
-    // 2. Waiting in review_idle (not approved).
-    if (!fgRunning && !approved && state.currentNode === "review_idle") {
+    // 2. Waiting in review_idle.
+    if (!fgRunning && state.currentNode === "review_idle") {
       if (pr.lastRound !== null && pr.lastRound.status === "posted" && pr.lastRound.headSha === pr.headSha && state.reviewedHead !== pr.lastRound.headSha && state.flags.wantFull !== true) {
         return { to: "after_review", params: { round: pr.lastRound.round, kind: pr.lastRound.kind, headSha: pr.lastRound.headSha, high: pr.lastRound.highValue ?? 0, newHigh: 0 } };
       }
@@ -961,11 +956,11 @@ export const reviewLoopWorkflow: WorkflowDef = {
       }
     }
     // 3. Viewer submitted a non-approval review after handoff -> changes_requested.
-    if (state.currentNode === "human_review" && !approved && pr.hasViewerNonApprovalReview) {
+    if (state.currentNode === "human_review" && pr.hasViewerNonApprovalReview) {
       return { to: "changes_requested" };
     }
-    // 4. CI babysitting when approved, in babysit, or waiting in human_review on a repo with ci.act = "any".
-    if (approved || state.currentNode === "babysit" || (state.currentNode === "human_review" && pr.canAct)) {
+    // 4. CI babysitting in Babysit (an approved PR counts once its current head is reviewed), or waiting in human_review on a repo with ci.act = "any".
+    if (sitsInBabysit(state, pr) || (state.currentNode === "human_review" && pr.canAct)) {
       return ciTickDecision(ctx);
     }
     return null;
