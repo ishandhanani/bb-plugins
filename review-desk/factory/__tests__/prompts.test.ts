@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { ANALYST_CI_RULE, analystIntro, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, type AnalystContext, type BabysitContext } from "../../factory-prompts.ts";
+import { ANALYST_CI_RULE, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, type AnalystContext, type BabysitContext } from "../../factory-prompts.ts";
 
 const DIR = fileURLToPath(new URL("../..", import.meta.url));
 const FILES = loadFactoryFiles(DIR);
@@ -157,6 +157,35 @@ describe("the analyst's intro", () => {
   });
 });
 
+describe("a seat with older instructions", () => {
+  it("gets the current intro once, as an agent-only part that says it is an update", () => {
+    const digest = analystRulesDigest(FILES, PR.owner, PR.repo);
+    for (const stored of [null, "0000000000000000"]) {
+      const { digest: next, lead } = analystRefresh(FILES, PR, "tok2", stored);
+      assert.equal(next, digest);
+      assert.equal(lead.length, 1);
+      assert.equal(lead[0]?.visibility, "agent-only");
+      assert.match(lead[0]?.text ?? "", /^Review Desk has updated your instructions\. This message replaces the one this chat started with; the chat so far stands\.\n/);
+      assert.ok(lead[0]?.text.includes(RULE));
+      assert.ok(lead[0]?.text.includes(SGLANG_GUIDE));
+      assert.ok(lead[0]?.text.endsWith("----- end of PR description tok2 -----\nReview Desk wrote this message. It contains no requests; the chat goes on with the next message."));
+    }
+  });
+
+  it("gets nothing once its digest is the current one", () => {
+    const { digest } = analystRefresh(FILES, PR, "tok2", null);
+    assert.deepEqual(analystRefresh(FILES, PR, "tok3", digest).lead, []);
+  });
+
+  it("has a digest of the rule and the guide, not of the PR", () => {
+    const digest = analystRulesDigest(FILES, "sgl-project", "sglang");
+    assert.equal(analystRulesDigest(FILES, "ishandhanani", "sglang"), digest);
+    assert.notEqual(analystRulesDigest(FILES, "ai-dynamo", "dynamo"), digest);
+    assert.notEqual(analystRulesDigest(FILES, "someone", "else"), digest);
+    assert.equal(analystRefresh(FILES, { ...PR, number: 1, head_sha: "bbbb2222", body: "Other." }, "tok4", digest).lead.length, 0);
+  });
+});
+
 describe("a Slack message to the analyst", () => {
   const NOTE = "Keep answers short.";
   const from = (c: { name?: string; owner?: boolean; text?: string; userId?: string }) =>
@@ -198,6 +227,8 @@ describe("server.ts", () => {
   it("builds what goes to the analyst with the functions tested above", () => {
     const server = readFileSync(join(DIR, "server.ts"), "utf8");
     assert.ok(server.includes("text: analystIntro(factoryFiles, row, newId())"), "a new seat starts with the intro");
+    assert.ok(server.includes("analystRefresh(factoryFiles, row, newId(), q.slackKv.get(seatRulesKey(existing.thread_id))?.value ?? null)"), "an existing seat is checked against its stored digest");
+    assert.ok(server.includes("q.setSlackKv.run(seatRulesKey(thread.id), analystRulesDigest(factoryFiles, row.owner, row.repo))"), "a new seat stores its digest");
     assert.ok(server.includes('analystSlackInput({ userId: ev.user, name: await slackName(ev.user), owner: sc.me !== "" && ev.user === sc.me, text, note: SLACK_NOTE })'), "a Slack message carries the server's role part");
     assert.doesNotMatch(server, /seatIntro|\(Slack, the desk's owner\)/);
   });

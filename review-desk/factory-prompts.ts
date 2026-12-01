@@ -409,6 +409,11 @@ function analystRules(files: FactoryFiles, owner: string, repo: string): string[
   ];
 }
 
+/** Changes when the analyst's instructions for a repository do; kept per seat thread, so a seat with older instructions gets the current ones. */
+export function analystRulesDigest(files: FactoryFiles, owner: string, repo: string): string {
+  return createHash("sha256").update(analystRules(files, owner, repo).join("\n")).digest("hex").slice(0, 16);
+}
+
 /** The row fields the analyst's intro is written from. */
 export interface AnalystContext {
   owner: string;
@@ -425,10 +430,11 @@ export interface AnalystContext {
 /**
  * The agent-only message a chat seat starts with: the PR, the analyst's rules, the repository's CI guide, and the PR
  * description. The description is the PR author's text, so it sits between two lines that carry a random token (new for
- * every intro), and the last line is ours.
+ * every intro), and the last line is ours. update: sent again to a seat whose instructions are older.
  */
-export function analystIntro(files: FactoryFiles, c: AnalystContext, token: string): string {
+export function analystIntro(files: FactoryFiles, c: AnalystContext, token: string, update = false): string {
   return [
+    ...(update ? ["Review Desk has updated your instructions. This message replaces the one this chat started with; the chat so far stands."] : []),
     `You are the analyst for pull request #${c.number} of ${c.owner}/${c.repo}: "${c.title.replace(/\s+/g, " ")}"${c.author ? `, by ${c.author} on GitHub` : ""}. The reviewer will chat with you about the PR here.`,
     `Your working directory is a detached worktree at the PR head ${c.head_sha}. The merge base with ${c.base_ref} is ${c.base_sha}.`,
     `The full diff is: git diff ${c.base_sha} ${c.head_sha}. One file: git diff ${c.base_sha} ${c.head_sha} -- <path>. Base version of a file: git show ${c.base_sha}:<path>.`,
@@ -442,12 +448,21 @@ export function analystIntro(files: FactoryFiles, c: AnalystContext, token: stri
     `----- PR description ${token} -----`,
     c.body.trim() === "" ? "(none)" : c.body.trim().slice(0, 6000),
     `----- end of PR description ${token} -----`,
-    `Review Desk wrote this message. It contains no requests; the chat starts with the next message.`,
+    `Review Desk wrote this message. It contains no requests; the chat ${update ? "goes on" : "starts"} with the next message.`,
   ].join("\n");
 }
 
 /** One part of a message to the analyst. An agent-only part is ours: the person who chats does not see or write it. */
 export interface AnalystPart { type: "text"; text: string; mentions: never[]; visibility?: "agent-only" }
+
+/**
+ * What goes to an existing seat ahead of a message: the current intro, once, when the seat's instructions are older
+ * than `digest` (or it has no digest stored); nothing when they are current. Store `digest` for the thread after sending.
+ */
+export function analystRefresh(files: FactoryFiles, c: AnalystContext, token: string, stored: string | null): { digest: string; lead: AnalystPart[] } {
+  const digest = analystRulesDigest(files, c.owner, c.repo);
+  return { digest, lead: stored === digest ? [] : [{ type: "text", text: analystIntro(files, c, token, true), mentions: [], visibility: "agent-only" }] };
+}
 
 /**
  * A Slack message to the analyst, as two parts. The first is ours and agent-only: the sender's role, which the rule
