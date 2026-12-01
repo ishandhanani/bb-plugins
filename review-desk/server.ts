@@ -19,6 +19,7 @@ import { runSocketMode, slackApi, SlackApiError, type SlackEnvelope } from "./sl
 import { reviewerIntro } from "./factory-spec";
 import { loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
 import { createFactory } from "./factory/runner.ts";
+import { pinForDrop } from "./factory/engine.ts";
 import { FACTORY_MIGRATIONS } from "./factory/store.ts";
 import type { ReviewRow } from "./factory/types.ts";
 import {
@@ -1433,7 +1434,15 @@ export default async function plugin(bb: BbPluginApi) {
     const auto = autoStage(row);
     if (auto === null) throw new Error(`${row.owner}/${row.repo}#${row.number} is ${row.state.toLowerCase()}; it is not on the board`);
     if (stage !== null && (isPipelineStage(stage) || stage === "unreviewed") && factory.moveCard(row, stage)) {
-      return summarize(requireReview(reviewId));
+      // The factory took the move. Where its column still differs from the drop, the card is pinned where you dropped it.
+      const moved = requireReview(reviewId);
+      const shown = autoStage(moved);
+      const pin = pinForDrop(stage, shown);
+      if (pin !== null && shown !== null) {
+        q.setBoardStage.run(reviewId, pin, shown, Date.now());
+        publish(reviewId, "board");
+      }
+      return summarize(moved);
     }
     if (stage === null || stage === auto) q.deleteBoardStage.run(reviewId);
     else q.setBoardStage.run(reviewId, stage, auto, Date.now());

@@ -624,6 +624,15 @@ export function projectColumn(
   return stage ?? pr.githubStage;
 }
 
+/**
+ * The column to pin a dragged card to once the factory has taken the move: the column it was dropped on, when the
+ * projection still shows another (an approved and reviewed PR shows Babysit whatever node it rests in). Null when the
+ * projection already shows the drop column.
+ */
+export function pinForDrop(droppedOn: BoardStage, projected: BoardStage | null): BoardStage | null {
+  return projected !== null && projected !== droppedOn ? droppedOn : null;
+}
+
 /** Helpers for inspecting active runs cleanly from UI/summary/runner code. */
 export function activeForeground(state: FactoryRunState): ActiveNodeRun[] {
   return Object.values(state.active).filter((r) => !r.background);
