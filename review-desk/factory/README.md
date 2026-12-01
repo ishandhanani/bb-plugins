@@ -1,0 +1,203 @@
+# PR Factory (Review Graph Engine)
+
+The PR factory runs pull requests through a declarative **Review Graph**: a pure state machine over pluggable nodes (`agent`, `fork`, `join`, `wait`, `decision`, `idle`) executed by a thin IO runner.
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    subgraph Inputs["External Events (server.ts)"]
+        GH["GitHub Sync<br/>(head, CI, threads)"]
+        TH["BB Thread Idle / Fail"]
+        UI["Board Drag / CLI / Slack"]
+        TM["Timers<br/>(grace, settle, bot wait)"]
+        WT["Worktree Watcher<br/>(takeover.ts)"]
+    end
+
+    subgraph Core["Pure Graph Core (0 IO, 0 DB)"]
+        ENG["engine.ts<br/>dispatch(workflows, state, event)"]
+        WF["workflows.ts<br/>author_loop · review_loop"]
+        PROJ["projectColumn()<br/>board column projection"]
+    end
+
+    subgraph Runner["IO Runner (runner.ts)"]
+        ST["store.ts<br/>factory_runs · factory_threads"]
+        EX["nodes/*<br/>review · perf · fix · check · babysit"]
+        FX["Side Effects<br/>GitHub · Slack · pings · telemetry"]
+    end
+
+    GH & TH & UI & TM & WT --> ENG
+    WF -. defines graph .-> ENG
+    ENG -- "{ nextState, effects[] }" --> ST & EX & FX
+    ST -. state .-> PROJ
+```
+
+| Layer | File | Responsibility |
+| --- | --- | --- |
+| Graph DSL | `graph.ts` | Types for nodes, workflows, `FactoryRunState`, `PrSnapshot`, `FactoryEvent`, `FactoryEffect`, mutations |
+| Pure Engine | `engine.ts` | Deterministic `dispatch()`, `createRunState()`, `projectColumn()`, fork/join barriers, reload policies |
+| Workflows | `workflows.ts` | Composable workflow graphs (`author_loop`, `review_loop`) built from shared node builders |
+| Node Executors | `nodes/{review,fix,check,babysit}.ts` | Pluggable `{ fence, start, complete, onAbort }` implementations registered in `nodes/index.ts` |
+| Storage | `store.ts` | Append-only SQLite tables (`factory_runs`, `factory_threads`) + domain history queries |
+| IO Driver | `runner.ts` | Executes effects, manages concurrency pools, timers, `stillWorking` nudges, and reload recovery |
+| Takeover | `takeover.ts` | Polls branch worktrees and emits `hold` / `release` events into the runner |
+| Telemetry & Learn | `telemetry.ts`, `learn.ts` | Appends JSONL job/outcome records and runs post-merge recall matching |
+
+---
+
+## Graph Primitives
+
+Every workflow in `workflows.ts` is a map of named nodes (`WorkflowDef.nodes`) with six node kinds:
+
+```
+  decision  ──▶ synchronous pure router (guarded by MAX_SYNC_HOPS = 24)
+  wait      ──▶ timed/conditional gate (grace delay, push settle, bot settle)
+  agent     ──▶ runs a NodeExecutor on a named thread slot (e.g. "reviewer", "reviewer:fresh", "fixer", "checker")
+  fork      ──▶ spawns N concurrent branches into state.active with a ForkBarrier (mode: "all" | "any")
+  join      ──▶ waits for the ForkBarrier, reduces BranchOutcomes, and routes to the next node
+  idle      ──▶ resting state mapped to a board column, with optional onEnter hook (e.g. immediate CI check)
+```
+
+- **Foreground vs. background tracks**: `state.active` holds a map of active `ActiveNodeRun` entries instead of a single stage string. Background nodes (`background: true`, `column: "keep"`) like `ci_babysit`, `ci_sync`, and `ci_fix_*` run alongside resting states without clobbering `currentNode`.
+- **Dynamic thread slots**: `factory_threads` is keyed by `(review_id, slot)`. Any new node with a new slot name (such as `reviewer:codex` or `security`) gets its own thread lifecycle and automatic `thread.idle` routing with zero SQLite migrations.
+- **Pure board projection**: `projectColumn()` derives the card's column from the active foreground node (or `currentNode` when idle). Nothing mutates board columns ad hoc.
+
+---
+
+## Built-in Workflows
+
+### 1. `author_loop` (your own PRs)
+
+```mermaid
+flowchart TD
+    IN["entry_router"] --> GW["grace_wait (10s)"]
+    GW --> RG["review_gate<br/>(reset cap on person push or fresh pass)"]
+    RG -- "cap hit" --> NY["needs_you"]
+    RG --> REV["review<br/>(slot: reviewer | reviewer:fresh)"]
+    REV -- "touches hot path" --> PERF["perf"]
+    REV -- "no perf" --> AR["after_review<br/>(set reviewedHead, loop_rounds++)"]
+    PERF --> AR
+
+    AR -- "progress or human threads<br/>(below cap)" --> FW["fix_work"]
+    FW -- "local commits" --> FC["fix_check<br/>(fresh context)"]
+    FW -- "0 commits (fix)" --> FP["fix_publish"]
+    FC -- "reject (1st)" --> FR["fix_revise"] --> FC
+    FC -- "reject (2nd)" --> NY
+    FC -- "pass" --> FP["fix_publish<br/>(push & reply)"]
+    FP -- "head moved" --> RG
+    FP -- "no push + ASK" --> NY
+    FP -- "no push" --> CG
+
+    AR -- "converged / capped" --> CG["convergence_gate"]
+    CG -- "bots still running" --> BW["bot_settle_wait"] --> CG
+    CG -- "open bot/NIT threads" --> FW
+    CG -- "bot stuck open" --> NY
+    CG -- "1st ready: deslop" --> FW
+    CG -- "1st ready: commits since full" --> RG
+    CG -- "ready" --> READY["ready_gate"]
+    READY -- "unresolved ASK" --> NY
+    READY -- "clean" --> BS["babysit (idle)<br/>onEnter: ciTickDecision"]
+
+    BS -- "human / bot comment" --> FW
+    BS -- "new push settled" --> RG
+```
+
+### 2. `review_loop` (teammates' PRs)
+
+```mermaid
+flowchart TD
+    IN["entry_router"] -- "already approved" --> HR["human_review<br/>(projects to Babysit)"]
+    IN -- "open" --> GW["grace_wait"] --> RG["review_gate"] --> REV["review"]
+    REV -- "touches hot path" --> PERF["perf"] --> AR["after_review"]
+    REV --> AR
+    AR -- "findings still moving" --> RI["review_idle<br/>(wait for author push)"]
+    RI -- "author pushes" --> RG
+    AR -- "0 high / stalled / capped" --> CG["convergence_gate"]
+    CG -- "commits since full" --> RG
+    CG -- "ready" --> HR["human_review (Your review)"]
+    HR -- "your non-approval review" --> CR["changes_requested"]
+    HR & CR -- "author pushes" --> RG
+```
+
+### 3. Background CI Babysit Track (both workflows)
+
+Runs as `background: true` whenever a PR is in `babysit`, approved, or waiting in `needs_you`/`human_review` with `canAct`.
+
+```mermaid
+flowchart TD
+    T["ciTickDecision"] -- "all green" --> CLR["clear CI cause & babysit needs_you"]
+    T -- "conflict & canAct" --> SYNC["ci_sync<br/>(merge base, preserve reviewedHead)"]
+    T -- "blocked + fix PR merged" --> SYNC
+    T -- "new failures / recheck" --> SIT["ci_babysit"]
+    SIT -- "rerun" --> CMT["post rerun comment"]
+    SIT -- "merge_base" --> SYNC
+    SIT -- "fix (< 2 tries)" --> CIF["ci_fix_work → check → publish"]
+    SIT -- "blocked" --> BLK["record fixedBy PRs; ping once if fix open"]
+    SIT -- "needs_human / cap" --> PING["ci_ping (deduped by cause & 3h cooldown)"]
+```
+
+### 4. Takeover Lifecycle (`hold` / `release`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> FactoryOwned
+    FactoryOwned --> Held: hold (CLI / card / Slack / dirty worktree)
+    note right of Held
+        Writable nodes (fixer, checker, sync) stop immediately.
+        Interrupted node is saved in state.taken.interrupted.
+        Read-only review/babysit finishes & posts without advancing.
+    end note
+    Held --> FactoryOwned: release (explicit or worktree clean+pushed for idle window)
+    note right of FactoryOwned
+        On release:
+        - Head moved while looping -> reset loop cap & force review
+        - Same head + interrupted write -> restart interrupted job
+        - Otherwise -> resume via onRelease / onTick
+    end note
+```
+
+---
+
+## How to Extend the Graph
+
+### Add a new workflow mode (e.g. reactive `babysit`)
+
+Compose a new `WorkflowDef` in `factory/workflows.ts` from `fixSubgraphNodes` + `ciBabysitNodes` (without `reviewNodes`), add it to `WORKFLOWS`, and transition into it via `{ switchWorkflow: "babysit" }`. Zero engine, DB, or runner changes required.
+
+### Slot in a parallel `fork` / `join` (e.g. multi-model review)
+
+Replace any single `agent` edge in `factory/workflows.ts` with a `fork` node pointing to a `join` node:
+
+```ts
+review_fork: {
+  kind: "fork",
+  id: "review_fork",
+  column: "ai_review",
+  mode: "all", // or "any" to cancel slower branches on first completion
+  branches: (ctx) => [
+    { id: "claude", node: "review_claude", params: ctx.params },
+    { id: "codex",  node: "review_codex",  params: ctx.params },
+  ],
+  join: "join_reviews",
+},
+```
+
+Assign distinct `slot` names (`"reviewer:claude"`, `"reviewer:codex"`). `factory_threads` tracks both automatically, and `join_reviews.next(results, ctx)` receives every `BranchOutcome` (`{ ok: true, output }` or `{ ok: false, error }`).
+
+### Add a new pluggable node executor
+
+1. Create `factory/nodes/<name>.ts` exporting a `NodeExecutor` (`{ fence, start, complete, onAbort? }`).
+2. Register it in `factory/nodes/index.ts`.
+3. Reference its key via `executor: "<name>"` in `factory/workflows.ts`.
+
+---
+
+## Storage & Testing
+
+- **SQLite tables** (`factory/store.ts`): `factory_runs` (serialized `FactoryRunState` per PR) and `factory_threads` (unified `(review_id, slot)` thread registry). Domain history stays in `ai_rounds`, `ai_findings`, `fix_runs`, and `learn_jobs`.
+- **Verification**:
+  ```sh
+  npm test            # Node 24 native test runner (factory/__tests__/*.test.ts, ~250ms)
+  npm run typecheck   # tsc --noEmit
+  bb plugin build .   # bundles server.js, app.js, host.js
+  ```
