@@ -17,7 +17,7 @@ import { BOARD_STAGES, BOARD_STAGE_LABEL, isBoardStage, isPipelineStage, type Bo
 import { agentReply, prCard } from "./slack-blocks";
 import { runSocketMode, slackApi, SlackApiError, type SlackEnvelope } from "./slack-client";
 import { reviewerIntro } from "./factory-spec";
-import { analystIntro, analystSlackInput, loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
+import { analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
 import { createFactory } from "./factory/runner.ts";
 import { pinForDrop } from "./factory/engine.ts";
 import { FACTORY_MIGRATIONS } from "./factory/store.ts";
@@ -1681,6 +1681,9 @@ export default async function plugin(bb: BbPluginApi) {
     return deliver(row, providerId, model === null ? {} : { model }, [{ type: "text", text: message, mentions: [] }]);
   }
 
+  /** Where the digest of the instructions a seat thread was given is kept (the plugin's key-value store). */
+  const seatRulesKey = (threadId: string) => `seat-rules:${threadId}`;
+
   /**
    * Send prompt blocks to the provider's seat, spawning it on first use. The
    * blocks may carry @-mention pills; bb resolves those through our mention
@@ -1692,7 +1695,10 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         const thread = await bb.sdk.threads.get({ threadId: existing.thread_id });
         if (thread.archivedAt === null && thread.deletedAt === null) {
-          await bb.sdk.threads.send({ threadId: existing.thread_id, mode: "auto", input: blocks });
+          // A seat spawned under older instructions gets the current intro once, ahead of this message.
+          const { digest, lead } = analystRefresh(factoryFiles, row, newId(), q.slackKv.get(seatRulesKey(existing.thread_id))?.value ?? null);
+          await bb.sdk.threads.send({ threadId: existing.thread_id, mode: "auto", input: [...lead, ...blocks] });
+          if (lead.length > 0) q.setSlackKv.run(seatRulesKey(existing.thread_id), digest);
           q.touch.run(Date.now(), row.id);
           return toSeat(existing);
         }
@@ -1723,6 +1729,7 @@ export default async function plugin(bb: BbPluginApi) {
       // reviewer's own question.
       input: [{ type: "text", text: analystIntro(factoryFiles, row, newId()), mentions: [], visibility: "agent-only" }, ...blocks],
     });
+    q.setSlackKv.run(seatRulesKey(thread.id), analystRulesDigest(factoryFiles, row.owner, row.repo));
     const now = Date.now();
     q.upsertSeat.run(row.id, providerId, thread.id, knownEnvironment, now);
     publish(row.id, "seats");
