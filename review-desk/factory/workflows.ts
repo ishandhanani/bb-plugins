@@ -98,6 +98,14 @@ export function isBabysitOnly(state: Pick<FactoryRunState, "workflowId">): boole
   return state.workflowId === BABYSIT_ONLY;
 }
 
+/**
+ * Why a fix or deslop asked for by hand is refused, or null when it may start. The author's agent runs on your own PRs
+ * only; someone else's PR has no fix_work to jump to in its loop, and babysit-only must not offer one.
+ */
+export function manualFixRefusal(pr: Pick<PrSnapshot, "mine">): string | null {
+  return pr.mine ? null : `unknown node "fix_work" in workflow "${defaultWorkflowId(false)}"`;
+}
+
 /** The card rests in Babysit: the factory or you put it there, or a person approved someone else's PR and the factory has reviewed its current head. */
 export function sitsInBabysit(state: FactoryRunState, pr: Pick<PrSnapshot, "githubStage" | "mine" | "headSha">): boolean {
   return state.currentNode === "babysit" || (!pr.mine && pr.githubStage === "babysit" && reviewedAtHead(state, pr));

@@ -43,7 +43,7 @@ import type {
   ReviewRow,
   SlotSpec,
 } from "./types.ts";
-import { WORKFLOWS, defaultWorkflowId, isBabysitOnly, sameCause } from "./workflows.ts";
+import { WORKFLOWS, defaultWorkflowId, isBabysitOnly, manualFixRefusal, sameCause } from "./workflows.ts";
 
 const EVENT_HEADLINE: Record<FactoryEventKind, string> = {
   ready_for_you: "Ready for you",
@@ -1387,6 +1387,8 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
   }
 
   async function startManualFix(row: ReviewRow, kind: "fix" | "deslop"): Promise<void> {
+    const refusal = manualFixRefusal({ mine: isMine(row) });
+    if (refusal !== null) throw new Error(refusal);
     if (store.getState(row.id) === null) await ensureRun(row, { entry: "babysit" });
     await dispatchForReview(row.id, { type: "manual_node", nodeId: "fix_work", params: { kind, trigger: "manual" }, resetLoop: true });
   }
