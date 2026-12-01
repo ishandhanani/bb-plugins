@@ -16,7 +16,7 @@ flowchart LR
 
     subgraph Core["Pure Graph Core (0 IO, 0 DB)"]
         ENG["engine.ts<br/>dispatch(workflows, state, event)"]
-        WF["workflows.ts<br/>author_loop · review_loop"]
+        WF["workflows.ts<br/>author_loop · review_loop · babysit_only"]
         PROJ["projectColumn()<br/>board column projection"]
     end
 
@@ -36,7 +36,7 @@ flowchart LR
 | --- | --- | --- |
 | Graph DSL | `graph.ts` | Types for nodes, workflows, `FactoryRunState`, `PrSnapshot`, `FactoryEvent`, `FactoryEffect`, mutations |
 | Pure Engine | `engine.ts` | Deterministic `dispatch()`, `createRunState()`, `projectColumn()`, fork/join barriers, reload policies |
-| Workflows | `workflows.ts` | Composable workflow graphs (`author_loop`, `review_loop`) built from shared node builders |
+| Workflows | `workflows.ts` | Composable workflow graphs (`author_loop`, `review_loop`, `babysit_only`) built from shared node builders |
 | Node Executors | `nodes/{review,fix,check,babysit}.ts` | Pluggable `{ fence, start, complete, onAbort }` implementations registered in `nodes/index.ts` |
 | Storage | `store.ts` | Append-only SQLite tables (`factory_runs`, `factory_threads`) + domain history queries |
 | IO Driver | `runner.ts` | Executes effects, manages concurrency pools, timers, `stillWorking` nudges, and reload recovery |
@@ -102,6 +102,8 @@ flowchart TD
     BS -- "new push settled" --> RG
 ```
 
+A card you drag into Babysit yourself leaves this loop for `babysit_only` (below); the `babysit` node here is reached only through `ready_gate`.
+
 ### 2. `review_loop` (teammates' PRs)
 
 An approval does not skip the loop and does not move the card by itself: an approved PR is reviewed when it is added and after every push, like any other.
@@ -124,7 +126,44 @@ flowchart TD
 
 `projectColumn()` shows the card in Babysit only while a person's approval stands and the factory's review of the current head is posted (`reviewedAtHead()`); until then the card is in the factory's stage. A PR that is not in the factory keeps GitHub's column.
 
-### 3. Background CI Babysit Track (both workflows)
+### 3. `babysit_only` (CI care you choose, no AI review)
+
+You set it: drag the card into Babysit by hand, or add the PR with `bb review-desk open <PR> --babysit`. You clear it: drag the card to any other column, which returns it to the normal loop at that column's node. The factory's own Babysit at the end of `author_loop` (`ready_gate`) does not set it. The card carries a **CI only** badge (`factory.babysitOnly`, from `isBabysitOnly()`); the mode is the run's `workflowId` in `factory_runs`.
+
+```mermaid
+flowchart TD
+    DRAG["card dragged into Babysit<br/>(onMove: switchWorkflow)"] --> BS
+    OPEN["open PR --babysit<br/>(never starts round 1)"] --> BS["babysit (idle)<br/>onEnter: ciTickDecision"]
+    BS -- "PR added, or anyone pushes" --> BS
+    BS -- "your PR: a person's review,<br/>or bot threads quiet for botSettle" --> FW["fix_work"]
+    FW -- "local commits" --> FC["fix_check<br/>(fresh context)"]
+    FW -- "0 commits" --> FP
+    FC -- "reject (1st)" --> FR["fix_revise"] --> FC
+    FC -- "pass" --> FP["fix_publish<br/>(push & reply)"]
+    FP --> FD["fix_done<br/>(no review round)"]
+    FD -- "done" --> BS
+    FD -- "ASK" --> NY["needs_you"]
+    FC -- "reject (2nd)" --> NY
+    FW -- "agent stopped" --> NY
+    NY -- "a person's review" --> FW
+    NY -- "drag back to Babysit" --> BS
+    BS & NY -- "drag to any other column,<br/>or an AI round asked for outright" --> OUT["author_loop / review_loop<br/>(that column's node)"]
+    BS -. "conflict / failing CI" .-> CI["Background CI Babysit Track"]
+```
+
+| Event | Normal loop | `babysit_only` |
+| --- | --- | --- |
+| PR added, or anyone pushes | AI review round | Nothing; CI only |
+| A person submits a review, or a review bot opens a thread (your own PR) | author's agent: fix, check, push, then an AI review round | author's agent: fix, check, push, then straight back to Babysit, no AI round |
+| Branch conflicts with the base, or CI fails | CI babysitter | CI babysitter, unchanged: re-runs, base merges, small CI fixes where the repository's `ci.act` allows, pings when blocked |
+
+- Built from the same `fixSubgraphNodes` and `ciBabysitNodes` as the normal loops; only `fix_done` differs (back to `babysit`, not `review_gate`). The commit check runs on every fix. The round cap, the deslop pass, and the whole-PR fresh pass do not apply.
+- Bot threads follow `author_loop`'s rule (the bot quiet for `botSettleMs`). At a head the factory itself pushed, only a thread a bot opened after that push starts the author's agent again.
+- On someone else's PR the author's agent never runs: CI care only.
+- Takeover works as in the normal loops; on release, a stopped fix restarts when the head is still the one it ran on, and your own push during the hold is not reviewed.
+- Asking for an AI round outright (`factory start`, the Slack `review` word) leaves the mode, like a drag into Review.
+
+### 4. Background CI Babysit Track (all workflows)
 
 Runs as `background: true` whenever a PR is in `babysit`, approved and reviewed at its current head (your own PR: approved), or waiting in `needs_you`/`human_review` with `canAct`.
 
@@ -141,7 +180,7 @@ flowchart TD
     SIT -- "needs_human / cap" --> PING["ci_ping (deduped by cause & 3h cooldown)"]
 ```
 
-### 4. Takeover Lifecycle (`hold` / `release`)
+### 5. Takeover Lifecycle (`hold` / `release`)
 
 ```mermaid
 stateDiagram-v2
@@ -165,9 +204,9 @@ stateDiagram-v2
 
 ## How to Extend the Graph
 
-### Add a new workflow mode (e.g. reactive `babysit`)
+### Add a new workflow mode (as `babysit_only` does)
 
-Compose a new `WorkflowDef` in `factory/workflows.ts` from `fixSubgraphNodes` + `ciBabysitNodes` (without `reviewNodes`), add it to `WORKFLOWS`, and transition into it via `{ switchWorkflow: "babysit" }`. Zero engine, DB, or runner changes required.
+Compose a new `WorkflowDef` in `factory/workflows.ts` from `fixSubgraphNodes` + `ciBabysitNodes` (without `reviewNodes`), add it to `WORKFLOWS`, and transition into it via `{ switchWorkflow: "babysit_only" }`. Zero engine, DB, or runner changes required.
 
 ### Slot in a parallel `fork` / `join` (e.g. multi-model review)
 

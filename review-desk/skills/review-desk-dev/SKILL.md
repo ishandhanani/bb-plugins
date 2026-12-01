@@ -15,7 +15,7 @@ Keep pure control flow strictly separated from IO so every transition stays unit
   server.ts             ──▶ Thin wiring only (sync, RPC, CLI, Slack, UI summaries). Never add factory state machines or branching here.
   factory/graph.ts      ──▶ Pure types & DSL (NodeDef, WorkflowDef, FactoryRunState, PrSnapshot, FactoryEvent, FactoryEffect).
   factory/engine.ts     ──▶ 100% pure state machine (dispatch, createRunState, projectColumn). Zero DB, BB SDK, fs, or network imports.
-  factory/workflows.ts  ──▶ Declarative graphs (author_loop, review_loop, future modes) built from shared node builders.
+  factory/workflows.ts  ──▶ Declarative graphs (author_loop, review_loop, babysit_only, future modes) built from shared node builders.
   factory/nodes/*.ts    ──▶ Pluggable NodeExecutor implementations ({ fence, start, complete, onAbort? }), registered in nodes/index.ts.
   factory/runner.ts     ──▶ Thin effect executor (threads, GitHub, timers, concurrency pump, reload recovery, telemetry).
   factory/store.ts      ──▶ SQLite persistence (factory_runs, factory_threads, domain history).
@@ -28,7 +28,7 @@ Keep pure control flow strictly separated from IO so every transition stays unit
 
 ## Recipes for Extending the Factory
 
-### 1. Add a new workflow mode (e.g. `babysit` reactive-only)
+### 1. Add a new workflow mode (as `babysit_only`, the reactive CI-care mode, does)
 1. Define a new `WorkflowDef` in `factory/workflows.ts` composing existing `fixSubgraphNodes` / `ciBabysitNodes` / `reviewNodes`, overriding only the decision node(s) whose edges differ.
 2. Register it in `WORKFLOWS` (`factory/workflows.ts`).
 3. Transition into or out of it with `{ switchWorkflow: "<id>", entry?: "<node>" }` from `onMove` or a CLI/RPC entrypoint.

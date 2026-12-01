@@ -136,6 +136,8 @@ const reviewSummarySchema = z.object({
       holdUntil: z.number().nullable(),
       /** You have the PR: the factory does nothing on it until it is handed back. by: "you" (you said so) or "worktree" (the factory found work in the worktree that it did not do). */
       taken: z.object({ at: z.number(), by: z.string(), note: z.string() }).nullable(),
+      /** Babysit-only: you put the PR in Babysit by hand (a drag, or open --babysit), so CI is cared for and no AI review round runs until you drag the card to another column. */
+      babysitOnly: z.boolean(),
       /** A newly added PR's first job starts at this time unless you move the card first. */
       startsAt: z.number().nullable(),
       /** The latest round: full (the whole PR) or delta (what changed since the last round), and its perf review, when one ran. */
@@ -1213,12 +1215,16 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
-  async function openReview(ref: string): Promise<Review> {
+  /** `babysit` puts the PR in Babysit by hand, as a drag of its card would, in place of starting its review loop. */
+  async function openReview(ref: string, opts: { babysit?: boolean } = {}): Promise<Review> {
     const parsed = parsePrRef(ref);
     if (parsed === null) throw new Error("Give a PR URL, owner/repo#123, or owner/repo/pull/123");
     const existing = q.reviewByKey.get(parsed.owner, parsed.repo, parsed.number);
     if (existing !== undefined) {
       await syncReview(existing.id);
+      // A card already in the mode stays as it is: opening it again must not stop the author's agent mid-run, as a drag would.
+      const card = summarize(requireReview(existing.id));
+      if (opts.babysit && card.stage !== null && card.factory?.babysitOnly !== true) moveCard(existing.id, "babysit");
       return toReview(requireReview(existing.id));
     }
     const located = await locateRepo(parsed.owner, parsed.repo);
@@ -1237,7 +1243,8 @@ export default async function plugin(bb: BbPluginApi) {
     await refreshFiles(row);
     void refreshThreads(row).catch((cause: unknown) => bb.log.warn(`threads for ${id}: ${errorMessage(cause)}`));
     publish(id, "opened");
-    factory.openPr(row);
+    if (opts.babysit && row.state === "OPEN") moveCard(id, "babysit");
+    else factory.openPr(row);
     if (autoMap) wantMap(row, false);
     return toReview(row);
   }
@@ -3287,7 +3294,7 @@ export default async function plugin(bb: BbPluginApi) {
     const row = requireReview(reviewId);
     if (verb === "babysit") {
       moveCard(reviewId, "babysit");
-      return "moved to Babysit";
+      return "moved to Babysit for CI care only; no AI review until the card is moved to another column";
     }
     if (verb === "review") {
       factory.start(row, true);
@@ -3736,7 +3743,7 @@ export default async function plugin(bb: BbPluginApi) {
     name: "review-desk",
     summary: "Open GitHub pull requests in Review Desk and chat with the PR analyst",
     commands: [
-      { name: "open", summary: "Open or refresh a PR review", usage: "bb review-desk open <url | owner/repo#N>" },
+      { name: "open", summary: "Open or refresh a PR review. --babysit puts it in Babysit for CI care only: no AI review round runs until you drag the card to another column", usage: "bb review-desk open <url | owner/repo#N> [--babysit] [--json]" },
       { name: "list", summary: "List reviews", usage: "bb review-desk list [--json]" },
       { name: "board", summary: "Print the board: every tracked PR under its column", usage: "bb review-desk board [--json]" },
       { name: "move", summary: "Drag a card to a column, or back to the column GitHub's state gives it", usage: "bb review-desk move <reviewId> <unreviewed|ai_review|human_review|changes_requested|babysit|auto> [--json]" },
@@ -3753,7 +3760,8 @@ export default async function plugin(bb: BbPluginApi) {
       const json = argv.includes("--json");
       const redo = argv.includes("--redo");
       const rewrite = argv.includes("--rewrite");
-      const args = argv.filter((a) => a !== "--json" && a !== "--redo" && a !== "--rewrite");
+      const babysit = argv.includes("--babysit");
+      const args = argv.filter((a) => a !== "--json" && a !== "--redo" && a !== "--rewrite" && a !== "--babysit");
       const flag = (name: string) => {
         const i = args.indexOf(`--${name}`);
         return i !== -1 && i + 1 < args.length ? args[i + 1] : undefined;
@@ -3764,8 +3772,9 @@ export default async function plugin(bb: BbPluginApi) {
       try {
         switch (command) {
           case "open": {
-            const review = await openReview(rest.join(" "));
-            return ok(review, `Opened ${review.owner}/${review.repo}#${review.number} "${review.title}" as ${review.id} (${review.changedFiles} files, worktree ${review.worktree})`);
+            const review = await openReview(rest.join(" "), { babysit });
+            const babysitOnly = summarize(requireReview(review.id)).factory?.babysitOnly === true;
+            return ok(review, `Opened ${review.owner}/${review.repo}#${review.number} "${review.title}" as ${review.id} (${review.changedFiles} files, worktree ${review.worktree})${babysitOnly ? "; in Babysit for CI care only, with no AI review" : ""}`);
           }
           case "list": {
             const rows = q.reviews.all();

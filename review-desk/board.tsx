@@ -94,7 +94,7 @@ function cardStatus(card: ReviewSummary, stage: BoardStage): { label: string; to
   }
   if (f?.holdUntil != null) return { label: "Waiting for bots", tone: "muted", icon: "Clock", title: "The loop is done at this head. It waits for bot reviewers (CodeRabbit and the like) to post, and their threads are answered before the PR is called ready" };
   if (f?.perf === "running") return { label: `Round ${f.round} · perf`, tone: "strong", icon: "Clock", title: "The diff touches a request path: a performance review with the repository's perf skills" };
-  if (f?.reviewedHead != null && f.reviewedHead !== card.headSha && (stage === "babysit" || stage === "human_review")) return { label: "New commits", tone: "muted", icon: "Clock", title: "The head moved since the last review round; a round runs once it settles" };
+  if (f?.reviewedHead != null && f.reviewedHead !== card.headSha && !f.babysitOnly && (stage === "babysit" || stage === "human_review")) return { label: "New commits", tone: "muted", icon: "Clock", title: "The head moved since the last review round; a round runs once it settles" };
   if (f?.roundStatus === "failed") return { label: "Round failed", tone: "bad", icon: "AlertTriangle", title: f.error ?? undefined };
   if (card.mergeable === "CONFLICTING") return { label: "Conflicts", tone: "bad", icon: "AlertTriangle" };
   if (f?.babysit === "blocked" && f.ci) return { label: f.ci.fixedBy.length > 0 ? `CI waits on #${f.ci.fixedBy[0]}` : "CI blocked on base", tone: "muted", icon: "Clock", title: f.ci.note };
@@ -147,6 +147,7 @@ function PrCard({ card, stage, onOpen, onRemove, onHold }: { card: ReviewSummary
       </div>
       <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
         <span className="min-w-0 flex-1 truncate">#{card.number} · {card.repo}{card.isDraft ? " · draft" : ""} · {timeAgo(cardTime(card))}</span>
+        {card.factory?.babysitOnly ? <Chip title="Babysit-only: you put this PR in Babysit by hand. CI is cared for and, on your own PR, reviewers are answered; no AI review round runs. Drag the card to another column to return it to the normal loop">CI only</Chip> : null}
         {card.factory?.startsAt != null ? <StartCountdown startsAt={card.factory.startsAt} /> : status ? <Chip icon={status.icon} tone={status.tone} title={status.title}>{status.label}</Chip> : null}
       </div>
       {confirm ? (

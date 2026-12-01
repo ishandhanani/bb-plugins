@@ -47,6 +47,9 @@ flowchart TD
 | **Needs you / Your review** | Blocked on you (agent `ASK`, 2x check reject, stuck bot thread, cap, or failed job) | AI review converged at current head; your turn |
 | **Changes requested** | — | You requested changes; waiting for author push |
 | **Babysit** | Reviewed at current head; CI babysat until merge | Approved by a person and reviewed at the current head; CI watched until merge. A new push is reviewed again |
+| **Babysit**, **CI only** badge (`babysit_only`) | You dragged the card here, or added the PR with `open --babysit`: CI babysat, reviewers and review bots answered by the author's agent (fix, check, push), no AI review round | You dragged the card here, or added the PR with `open --babysit`: CI watched, no AI review round |
+
+- **Babysit-only**: drag a card into **Babysit** by hand (or `bb review-desk open <PR> --babysit`) to put a PR on the board for CI care without AI review; the card shows a **CI only** badge. A push starts nothing. Drag the card to any other column to return it to the normal loop for that column. The factory moving your PR to Babysit at the end of the loop does not set this mode.
 
 - **Takeover (`hold` / `release`)**: only one writer owns a PR branch at a time. Run `bb review-desk hold "$(pwd)"` (or click **Take over** / send `hold` in Slack) before editing a PR branch; the factory also auto-holds when it detects uncommitted or unpushed non-factory work in your worktree and auto-releases after `takeoverIdleMinutes` clean & pushed.
 - **Waiting on the author**: on your own PRs, `needs-you.ts` maintains a sanitized summary block at the bottom of the PR description listing open `ASK` threads, stuck bot threads, CI blocks, and stop reasons, removing it automatically when empty or closed.
@@ -92,7 +95,7 @@ Requires `gh` authenticated on the machine holding the repositories.
 ## CLI Reference
 
 ```sh
-bb review-desk open <url | owner/repo#N>
+bb review-desk open <url | owner/repo#N> [--babysit]   # --babysit: CI care only, no AI review round
 bb review-desk list [--json]
 bb review-desk board [--json]
 bb review-desk move <reviewId> <unreviewed|ai_review|fixing|human_review|changes_requested|babysit|auto>
