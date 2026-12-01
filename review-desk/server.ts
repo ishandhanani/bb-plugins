@@ -5,7 +5,7 @@
 // repository through the host entry (git, gh, tree-sitter). Chat with the PR
 // runs on ordinary hidden bb threads (one per provider per review) spawned into
 // the PR worktree; the UI renders them with bb's own ThreadChat.
-import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
+import { readFileSync } from "node:fs";
 import { createHash, randomBytes } from "node:crypto";
 import { homedir } from "node:os";
 import { join } from "node:path";
@@ -13,60 +13,14 @@ import type Database from "better-sqlite3";
 import { defineRpcContract, type BbPluginApi, type PluginMentionItem, type PluginMentionSearchContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { MENTION_PROVIDER_ID, decodeMentionRef, encodeMentionRef, mentionLabel, type MentionRef } from "./mention-ref";
-import { BOARD_STAGES, BOARD_STAGE_LABEL, isBoardStage, isPipelineStage, type BoardStage, type PipelineStage } from "./board-spec";
-import { agentReply, babysitReply, fixRunReply, handoffReply, prCard, roundReply } from "./slack-blocks";
+import { BOARD_STAGES, BOARD_STAGE_LABEL, isBoardStage, isPipelineStage, type BoardStage } from "./board-spec";
+import { agentReply, prCard } from "./slack-blocks";
 import { runSocketMode, slackApi, SlackApiError, type SlackEnvelope } from "./slack-client";
-import {
-  FACTORY_MARKER,
-  FACTORY_THREAD,
-  AI_LABELS,
-  AI_REVIEW_FENCE,
-  BABYSIT_FENCE,
-  CHECK_FENCE,
-  FIX_FENCE,
-  LEARN_FENCE,
-  babysitIntro,
-  babysitComment,
-  checkerIntro,
-  syncPrompt,
-  deslopReportBody,
-  fixerIntro,
-  hasReply,
-  parseCheckReply,
-  parseFixReply,
-  parseLearnReply,
-  findingComment,
-  findingHeader,
-  isHighValue,
-  parseAiReply,
-  parseBabysitReply,
-  reviewBody,
-  reviewerIntro,
-  type AiLabel,
-  type CheckVerdict,
-  type PostedFinding,
-} from "./factory-spec";
-import { needsYouBlock, needsYouIn, withNeedsYou, type NeedsYouItem } from "./needs-you";
-import {
-  babysitPrompt,
-  checkPrompt,
-  ciFixPrompt,
-  deslopPrompt,
-  fixPrompt,
-  learnPrompt,
-  loadFactoryFiles,
-  perfPrompt,
-  perfReason,
-  publishPrompt,
-  repoSkills,
-  reviewPrompt,
-  revisePrompt,
-  skillFiles,
-  skillsBlock,
-  type ResolvedSkills,
-  type SkillFile,
-  type SkillStage,
-} from "./factory-prompts";
+import { reviewerIntro } from "./factory-spec";
+import { loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
+import { createFactory } from "./factory/runner.ts";
+import { FACTORY_MIGRATIONS } from "./factory/store.ts";
+import type { ReviewRow } from "./factory/types.ts";
 import {
   changedFileSchema,
   ghIssueCommentSchema,
@@ -793,14 +747,9 @@ const MIGRATIONS = [
   // Evals: which turn raised a finding (review or perf), and which provider and model a round ran on, so outcomes can be compared by source.
   `ALTER TABLE ai_findings ADD COLUMN source TEXT`,
   `ALTER TABLE ai_rounds ADD COLUMN model TEXT`,
+  ...FACTORY_MIGRATIONS,
 ];
 
-interface ReviewRow {
-  id: string; owner: string; repo: string; number: number; title: string; body: string; state: string; is_draft: number; url: string; author: string | null;
-  base_ref: string; head_ref: string; head_sha: string; base_sha: string; additions: number; deletions: number; changed_files: number;
-  review_decision: string | null; mergeable: string | null; labels_json: string; checks_json: string; reviewers_json: string; assignees_json: string; commits_json: string; gh_created_at: string;
-  worktree: string; environment_id: string | null; host_id: string; repo_path: string; project_id: string | null; gh_updated_at: string; synced_at: number; created_at: number; updated_at: number;
-}
 interface PendingRow { id: string; review_id: string; path: string; line: number; start_line: number | null; side: string; body: string; created_at: number }
 interface SeatRow { review_id: string; provider_id: string; thread_id: string; environment_id: string | null; created_at: number }
 interface CacheRow { review_id: string; json: string; fetched_at: number }
@@ -812,36 +761,6 @@ interface NoteRow {
 }
 interface MapRow { review_id: string; head_sha: string; status: string; markdown: string | null; markdown_head_sha: string | null; raw: string | null; error: string | null; updated_at: number }
 interface BoardStageRow { review_id: string; stage: string; auto_stage: string; updated_at: number }
-interface FixRunRow {
-  review_id: string; run: number; kind: string; trigger: string; head_before: string; head_after: string | null; status: string; summary: string | null;
-  items_json: string | null; error: string | null; started_at: number; finished_at: number | null;
-  /** work, check, revise, publish; null on a sync, which pushes its merge itself. */
-  phase: string | null; checks: number; check_json: string | null;
-}
-interface LearnJobRow { review_id: string; thread_id: string | null; status: string; result_json: string | null; error: string | null; started_at: number; finished_at: number | null }
-interface PipelineRow {
-  review_id: string; stage: string; entered_at: number; head_seen_at: number | null; needs_you: string | null;
-  babysit_head: string | null; babysit_key: string | null; babysit_passes: number; babysit_outcome: string | null; updated_at: number;
-  babysit_expected: string | null;
-  surfaced_thread: string | null;
-  reviewed_head: string | null; loop_rounds: number; want_full: number; was_ready: number;
-  ci_json: string | null; hold_until: number | null; hold_why: string | null;
-  taken_at: number | null; taken_by: string | null; taken_note: string | null;
-}
-interface RoundRow {
-  review_id: string; round: number; base_sha: string; head_sha: string; status: string; summary: string | null; high_value: number | null;
-  review_url: string | null; raw: string | null; error: string | null; started_at: number; finished_at: number | null;
-  /** kind: full or delta. perf: null, running, posted, failed. */
-  kind: string | null; perf: string | null; perf_url: string | null; skills_json: string | null;
-  /** provider:model the round ran on. */
-  model: string | null;
-}
-interface FindingRow {
-  id: string; review_id: string; round: number; path: string; line: number; start_line: number | null; severity: string; title: string; body: string;
-  suggestion: string | null; status: string; note: string | null; inline: number; updated_at: number;
-  /** review or perf: the turn of the round that raised it; null on findings from before this was recorded. */
-  source: string | null;
-}
 
 function newId(): string {
   return randomBytes(6).toString("hex");
@@ -866,8 +785,6 @@ function createStore(db: Database.Database) {
       db.prepare<[string]>(`UPDATE seats SET environment_id = NULL WHERE review_id = ?`),
       db.prepare<[string]>(`UPDATE helpers SET environment_id = NULL WHERE review_id = ?`),
       db.prepare<[string]>(`UPDATE simplifiers SET environment_id = NULL WHERE review_id = ?`),
-      db.prepare<[string]>(`UPDATE ai_reviewers SET environment_id = NULL WHERE review_id = ?`),
-      db.prepare<[string]>(`UPDATE babysitters SET environment_id = NULL WHERE review_id = ?`),
     ],
     touch: db.prepare<[number, string]>(`UPDATE reviews SET updated_at = ? WHERE id = ?`),
     deleteReview: db.prepare<[string]>(`DELETE FROM reviews WHERE id = ?`),
@@ -953,24 +870,6 @@ function createStore(db: Database.Database) {
     setMapReady: db.prepare<[string, string, number, string]>(`UPDATE maps SET status = 'ready', markdown = ?, markdown_head_sha = head_sha, raw = ?, error = NULL, updated_at = ? WHERE review_id = ?`),
     setMapFailed: db.prepare<[string, string | null, number, string]>(`UPDATE maps SET status = 'failed', error = ?, raw = ?, updated_at = ? WHERE review_id = ?`),
     deleteMap: db.prepare<[string]>(`DELETE FROM maps WHERE review_id = ?`),
-    fixer: db.prepare<[string], HelperRow>(`SELECT * FROM fixers WHERE review_id = ?`),
-    fixerByThread: db.prepare<[string], HelperRow>(`SELECT * FROM fixers WHERE thread_id = ?`),
-    upsertFixer: db.prepare<[string, string, string, string | null, number, string | null]>(
-      `INSERT INTO fixers (review_id, thread_id, provider_id, environment_id, created_at, intro_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(review_id) DO UPDATE SET thread_id = excluded.thread_id, provider_id = excluded.provider_id, environment_id = excluded.environment_id, intro_hash = excluded.intro_hash`,
-    ),
-    setFixerJob: db.prepare<[string | null, string]>(`UPDATE fixers SET job = ? WHERE review_id = ?`),
-    deleteFixer: db.prepare<[string]>(`DELETE FROM fixers WHERE review_id = ?`),
-    fixRuns: db.prepare<[string], FixRunRow>(`SELECT * FROM fix_runs WHERE review_id = ? ORDER BY run ASC`),
-    fixRun: db.prepare<[string, number], FixRunRow>(`SELECT * FROM fix_runs WHERE review_id = ? AND run = ?`),
-    runningFixRuns: db.prepare<[], FixRunRow>(`SELECT * FROM fix_runs WHERE status = 'running'`),
-    insertFixRun: db.prepare<[string, number, string, string, string, number, string | null]>(
-      `INSERT INTO fix_runs (review_id, run, kind, trigger, head_before, status, started_at, phase) VALUES (?, ?, ?, ?, ?, 'running', ?, ?)`,
-    ),
-    setFixRunDone: db.prepare<[string | null, string, string, number, string, number]>(
-      `UPDATE fix_runs SET status = 'done', head_after = ?, summary = ?, items_json = ?, finished_at = ? WHERE review_id = ? AND run = ?`,
-    ),
-    setFixRunFailed: db.prepare<[string, number, string, number]>(`UPDATE fix_runs SET status = 'failed', error = ?, finished_at = ? WHERE review_id = ? AND run = ?`),
-    deleteFixRuns: db.prepare<[string]>(`DELETE FROM fix_runs WHERE review_id = ?`),
     slackKv: db.prepare<[string], { key: string; value: string }>(`SELECT * FROM slack_kv WHERE key = ?`),
     setSlackKv: db.prepare<[string, string]>(`INSERT INTO slack_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`),
     deleteSlackKv: db.prepare<[string]>(`DELETE FROM slack_kv WHERE key = ?`),
@@ -983,79 +882,6 @@ function createStore(db: Database.Database) {
       `INSERT INTO board_stages (review_id, stage, auto_stage, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(review_id) DO UPDATE SET stage = excluded.stage, auto_stage = excluded.auto_stage, updated_at = excluded.updated_at`,
     ),
     deleteBoardStage: db.prepare<[string]>(`DELETE FROM board_stages WHERE review_id = ?`),
-    pipeline: db.prepare<[string], PipelineRow>(`SELECT * FROM pipeline WHERE review_id = ?`),
-    setPipelineStage: db.prepare<[string, string, number, string | null, number]>(
-      `INSERT INTO pipeline (review_id, stage, entered_at, needs_you, updated_at) VALUES (?, ?, ?, ?, ?)
-       ON CONFLICT(review_id) DO UPDATE SET stage = excluded.stage, entered_at = excluded.entered_at, needs_you = excluded.needs_you, updated_at = excluded.updated_at`,
-    ),
-    setHeadSeen: db.prepare<[number, string]>(`UPDATE pipeline SET head_seen_at = ? WHERE review_id = ?`),
-    setNeedsYou: db.prepare<[string | null, number, string]>(`UPDATE pipeline SET needs_you = ?, updated_at = ? WHERE review_id = ?`),
-    setBabysitExpected: db.prepare<[string, string]>(`UPDATE pipeline SET babysit_expected = ? WHERE review_id = ?`),
-    setBabysit: db.prepare<[string | null, string | null, number, string | null, number, string]>(
-      `UPDATE pipeline SET babysit_head = ?, babysit_key = ?, babysit_passes = ?, babysit_outcome = ?, updated_at = ? WHERE review_id = ?`,
-    ),
-    deletePipeline: db.prepare<[string]>(`DELETE FROM pipeline WHERE review_id = ?`),
-    rounds: db.prepare<[string], RoundRow>(`SELECT * FROM ai_rounds WHERE review_id = ? ORDER BY round ASC`),
-    round: db.prepare<[string, number], RoundRow>(`SELECT * FROM ai_rounds WHERE review_id = ? AND round = ?`),
-    lastRound: db.prepare<[string], RoundRow>(`SELECT * FROM ai_rounds WHERE review_id = ? ORDER BY round DESC LIMIT 1`),
-    roundsByStatus: db.prepare<[string], RoundRow>(`SELECT * FROM ai_rounds WHERE status = ? ORDER BY started_at ASC`),
-    insertRound: db.prepare<[string, number, string, string, number, string]>(
-      `INSERT OR REPLACE INTO ai_rounds (review_id, round, base_sha, head_sha, status, started_at, kind) VALUES (?, ?, ?, ?, 'queued', ?, ?)`,
-    ),
-    setRoundPerf: db.prepare<[string | null, string | null, string, number]>(`UPDATE ai_rounds SET perf = ?, perf_url = COALESCE(?, perf_url) WHERE review_id = ? AND round = ?`),
-    setRoundHigh: db.prepare<[number, string, number]>(`UPDATE ai_rounds SET high_value = ? WHERE review_id = ? AND round = ?`),
-    setRoundSkills: db.prepare<[string, string, number]>(`UPDATE ai_rounds SET skills_json = ? WHERE review_id = ? AND round = ?`),
-    setReviewedHead: db.prepare<[string | null, string]>(`UPDATE pipeline SET reviewed_head = ? WHERE review_id = ?`),
-    setLoopRounds: db.prepare<[number, string]>(`UPDATE pipeline SET loop_rounds = ? WHERE review_id = ?`),
-    setWantFull: db.prepare<[number, string]>(`UPDATE pipeline SET want_full = ? WHERE review_id = ?`),
-    setWasReady: db.prepare<[string]>(`UPDATE pipeline SET was_ready = 1, loop_rounds = 0 WHERE review_id = ?`),
-    setCi: db.prepare<[string | null, string]>(`UPDATE pipeline SET ci_json = ? WHERE review_id = ?`),
-    setHold: db.prepare<[number | null, string | null, string]>(`UPDATE pipeline SET hold_until = ?, hold_why = ? WHERE review_id = ?`),
-    setTaken: db.prepare<[number | null, string | null, string | null, string]>(`UPDATE pipeline SET taken_at = ?, taken_by = ?, taken_note = ? WHERE review_id = ?`),
-    takenPipelines: db.prepare<[], PipelineRow>(`SELECT * FROM pipeline WHERE taken_at IS NOT NULL`),
-    setFixRunPhase: db.prepare<[string, string, number]>(`UPDATE fix_runs SET phase = ? WHERE review_id = ? AND run = ?`),
-    setFixRunWork: db.prepare<[string | null, string, string, string, number]>(`UPDATE fix_runs SET head_after = ?, summary = ?, items_json = ? WHERE review_id = ? AND run = ?`),
-    setFixRunCheck: db.prepare<[string, string, number]>(`UPDATE fix_runs SET checks = checks + 1, check_json = ? WHERE review_id = ? AND run = ?`),
-    learnJob: db.prepare<[string], LearnJobRow>(`SELECT * FROM learn_jobs WHERE review_id = ?`),
-    learnJobByThread: db.prepare<[string], LearnJobRow>(`SELECT * FROM learn_jobs WHERE thread_id = ? AND status = 'running'`),
-    saveLearnJob: db.prepare<[LearnJobRow]>(
-      `INSERT OR REPLACE INTO learn_jobs (review_id, thread_id, status, result_json, error, started_at, finished_at) VALUES (@review_id, @thread_id, @status, @result_json, @error, @started_at, @finished_at)`,
-    ),
-    setRoundStatus: db.prepare<[string, string | null, number | null, string, number]>(`UPDATE ai_rounds SET status = ?, error = ?, finished_at = ? WHERE review_id = ? AND round = ?`),
-    setRoundRunning: db.prepare<[number, string, number]>(`UPDATE ai_rounds SET status = 'running', error = NULL, started_at = ? WHERE review_id = ? AND round = ?`),
-    setRoundPosted: db.prepare<[string, number, string | null, string, number, string, number]>(
-      `UPDATE ai_rounds SET status = 'posted', summary = ?, high_value = ?, review_url = ?, raw = ?, error = NULL, finished_at = ? WHERE review_id = ? AND round = ?`,
-    ),
-    deleteRounds: db.prepare<[string]>(`DELETE FROM ai_rounds WHERE review_id = ?`),
-    findings: db.prepare<[string], FindingRow>(`SELECT * FROM ai_findings WHERE review_id = ? ORDER BY round ASC, rowid ASC`),
-    insertFinding: db.prepare<[string, string, number, string, number, number | null, string, string, string, string | null, number, number, string]>(
-      `INSERT INTO ai_findings (id, review_id, round, path, line, start_line, severity, title, body, suggestion, status, inline, updated_at, source) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, ?)`,
-    ),
-    setRoundModel: db.prepare<[string, string, number]>(`UPDATE ai_rounds SET model = ? WHERE review_id = ? AND round = ?`),
-    setFindingStatus: db.prepare<[string, string, number, string]>(`UPDATE ai_findings SET status = ?, note = ?, updated_at = ? WHERE id = ?`),
-    deleteFindings: db.prepare<[string]>(`DELETE FROM ai_findings WHERE review_id = ?`),
-    aiReviewer: db.prepare<[string], HelperRow>(`SELECT * FROM ai_reviewers WHERE review_id = ?`),
-    aiReviewerByThread: db.prepare<[string], HelperRow>(`SELECT * FROM ai_reviewers WHERE thread_id = ?`),
-    upsertAiReviewer: db.prepare<[string, string, string, string | null, number, string | null]>(
-      `INSERT INTO ai_reviewers (review_id, thread_id, provider_id, environment_id, created_at, intro_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(review_id) DO UPDATE SET thread_id = excluded.thread_id, provider_id = excluded.provider_id, environment_id = excluded.environment_id, intro_hash = excluded.intro_hash`,
-    ),
-    setAiReviewerJob: db.prepare<[string | null, string]>(`UPDATE ai_reviewers SET job = ? WHERE review_id = ?`),
-    deleteAiReviewer: db.prepare<[string]>(`DELETE FROM ai_reviewers WHERE review_id = ?`),
-    checker: db.prepare<[string], HelperRow>(`SELECT * FROM checkers WHERE review_id = ?`),
-    checkerByThread: db.prepare<[string], HelperRow>(`SELECT * FROM checkers WHERE thread_id = ?`),
-    upsertChecker: db.prepare<[string, string, string, string | null, number, string | null]>(
-      `INSERT INTO checkers (review_id, thread_id, provider_id, environment_id, created_at, intro_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(review_id) DO UPDATE SET thread_id = excluded.thread_id, provider_id = excluded.provider_id, environment_id = excluded.environment_id, intro_hash = excluded.intro_hash`,
-    ),
-    setCheckerJob: db.prepare<[string | null, string]>(`UPDATE checkers SET job = ? WHERE review_id = ?`),
-    deleteChecker: db.prepare<[string]>(`DELETE FROM checkers WHERE review_id = ?`),
-    babysitter: db.prepare<[string], HelperRow>(`SELECT * FROM babysitters WHERE review_id = ?`),
-    babysitterByThread: db.prepare<[string], HelperRow>(`SELECT * FROM babysitters WHERE thread_id = ?`),
-    upsertBabysitter: db.prepare<[string, string, string, string | null, number, string | null]>(
-      `INSERT INTO babysitters (review_id, thread_id, provider_id, environment_id, created_at, intro_hash) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(review_id) DO UPDATE SET thread_id = excluded.thread_id, provider_id = excluded.provider_id, environment_id = excluded.environment_id, intro_hash = excluded.intro_hash`,
-    ),
-    setBabysitterJob: db.prepare<[string | null, string]>(`UPDATE babysitters SET job = ? WHERE review_id = ?`),
-    deleteBabysitter: db.prepare<[string]>(`DELETE FROM babysitters WHERE review_id = ?`),
-    babysittersWithJob: db.prepare<[], HelperRow>(`SELECT * FROM babysitters WHERE job IS NOT NULL`),
   };
   return { q };
 }
@@ -1252,17 +1078,7 @@ export default async function plugin(bb: BbPluginApi) {
   q.resetSimpleWriting.run();
   q.resetSimplifierJobs.run();
   const host = bb.hosts.experimental_client({ contract: hostContract });
-
-  /** The error of a run that was stopped because you took the PR over; such a run starts again at the hand-back. */
-  const TAKEN_STOP = "stopped: you picked the PR up";
-  /** When each taken PR's worktree was first seen clean and pushed; the hand-back waits out the idle time from then. */
-  const cleanSince = new Map<string, number>();
-  /** The worktree state a PR was handed back at (kept across reloads): the same state is not read as you picking it up again. */
-  const handedBackAt = {
-    get: (reviewId: string) => q.slackKv.get(`factory:handed-back:${reviewId}`)?.value,
-    set: (reviewId: string, signature: string) => { q.setSlackKv.run(`factory:handed-back:${reviewId}`, signature); },
-  };
-
+  const prLabel = (row: ReviewRow) => `${row.owner}/${row.repo}#${row.number}`;
 
   /** Reviews whose map waits for the helper: one thread per review, one job at a time. */
   const mapWanted = new Set<string>();
@@ -1300,8 +1116,8 @@ export default async function plugin(bb: BbPluginApi) {
     // The PR's Slack card and the board follow every change (debounced; no-op without Slack).
     if (what !== "simple" && what !== "viewed" && what !== "map") {
       slackDirty(reviewId);
-      tidySoon(reviewId);
-      needsYouSoon(reviewId);
+      factory.tidySoon(reviewId);
+      factory.needsYouSoon(reviewId);
     }
   };
 
@@ -1372,13 +1188,16 @@ export default async function plugin(bb: BbPluginApi) {
 
   function applyPr(row: ReviewRow, pr: GhPr, prepared: { worktree: string; headSha: string; baseSha: string }): void {
     // A PR the factory worked on has merged: compare what people said on it with what the AI found.
-    if (row.state === "OPEN" && pr.state === "MERGED" && q.pipeline.get(row.id) !== undefined) {
-      setTimeout(() => void startLearn(requireReview(row.id)).catch((cause: unknown) => bb.log.warn(`learn on ${row.owner}/${row.repo}#${row.number}: ${errorMessage(cause)}`)), 5_000);
+    if (row.state === "OPEN" && pr.state === "MERGED" && factory.hasRun(row.id)) {
+      setTimeout(() => factory.onMerged(requireReview(row.id)), 5_000);
     }
     const now = Date.now();
     // A worktree that moved (new worktreesDir, or the move out of bb's data dir)
     // invalidates the environments bound to the old path; the next spawn makes new ones.
-    if (prepared.worktree !== row.worktree) for (const stmt of q.clearEnvironments) stmt.run(row.id);
+    if (prepared.worktree !== row.worktree) {
+      for (const stmt of q.clearEnvironments) stmt.run(row.id);
+      factory.clearEnvironments(row.id);
+    }
     q.updateReviewMeta.run(
       pr.title, pr.body, pr.state, pr.isDraft ? 1 : 0, pr.author?.login ?? null, pr.baseRefName, pr.headRefName, prepared.headSha, prepared.baseSha,
       pr.additions, pr.deletions, pr.changedFiles, pr.reviewDecision, pr.mergeable, JSON.stringify(pr.labels), JSON.stringify(pr.checks),
@@ -1418,7 +1237,7 @@ export default async function plugin(bb: BbPluginApi) {
     await refreshFiles(row);
     void refreshThreads(row).catch((cause: unknown) => bb.log.warn(`threads for ${id}: ${errorMessage(cause)}`));
     publish(id, "opened");
-    if (autoAiReview && row.state === "OPEN") startFactoryAfterGrace(row);
+    factory.openPr(row);
     if (autoMap) wantMap(row, false);
     return toReview(row);
   }
@@ -1435,6 +1254,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (found === null) return;
     q.setRepoHome.run(found.repoPath, found.hostId, found.projectId, row.id);
     for (const stmt of q.clearEnvironments) stmt.run(row.id);
+    factory.clearEnvironments(row.id);
     bb.log.info(`${prLabel(row)} now uses the ${found.repoPath} checkout`);
   }
 
@@ -1454,7 +1274,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (headChanged || cachedFiles(fresh) === null) await refreshFiles(fresh);
     await refreshThreads(fresh).catch((cause: unknown) => bb.log.warn(`threads for ${reviewId}: ${errorMessage(cause)}`));
     if (headChanged) await reanchorNotes(fresh).catch((cause: unknown) => bb.log.warn(`notes for ${reviewId}: ${errorMessage(cause)}`));
-    if (headChanged) q.setHeadSeen.run(Date.now(), reviewId);
+    if (headChanged) await factory.onHeadMoved(fresh).catch((cause: unknown) => bb.log.warn(`factory head move ${reviewId}: ${errorMessage(cause)}`));
     // A PR someone has a map of gets one at the new head too.
     if (headChanged && autoMap && q.map.get(reviewId)?.markdown) wantMap(fresh, false);
     publish(reviewId, "synced");
@@ -1533,13 +1353,7 @@ export default async function plugin(bb: BbPluginApi) {
    * it; otherwise the factory's stage, when the PR is in the factory; otherwise GitHub's state.
    */
   function autoStage(row: ReviewRow): BoardStage | null {
-    const gh = githubStage(row);
-    if (gh === null) return gh;
-    const p = q.pipeline.get(row.id);
-    const staged = p !== undefined && isPipelineStage(p.stage) ? p.stage : null;
-    if (staged !== null && isMine(row)) return staged;
-    if (gh === "babysit") return gh;
-    return staged ?? gh;
+    return factory.autoStage(row);
   }
 
   const CHECK_OK = new Set(["success", "skipped", "neutral"]);
@@ -1597,8 +1411,8 @@ export default async function plugin(bb: BbPluginApi) {
       stage: pinnedStage ?? auto,
       autoStage: auto,
       pinned: pinnedStage !== null,
-      mine: isMine(row),
-      factory: factorySummary(row),
+      mine: factory.isMine(row),
+      factory: factory.factorySummary(row),
     };
   }
 
@@ -1610,25 +1424,7 @@ export default async function plugin(bb: BbPluginApi) {
     const row = requireReview(reviewId);
     const auto = autoStage(row);
     if (auto === null) throw new Error(`${row.owner}/${row.repo}#${row.number} is ${row.state.toLowerCase()}; it is not on the board`);
-    // Below an approval, a drag into a factory column moves the factory, and a drag to Unreviewed takes the PR out of it.
-    if (githubStage(row) !== "babysit" && stage !== null && (isPipelineStage(stage) || (stage === "unreviewed" && q.pipeline.get(reviewId) !== undefined))) {
-      const busy = q.fixRuns.all(reviewId).at(-1);
-      if (stage === "fixing" && busy?.status === "running" && (busy.kind === "sync" || busy.trigger.startsWith("ci:"))) {
-        throw new Error(`an agent is ${busy.kind === "sync" ? `merging ${row.base_ref} into` : "fixing CI on"} ${row.owner}/${row.repo}#${row.number}; move the card when it has finished`);
-      }
-      q.deleteBoardStage.run(reviewId);
-      pendingStarts.delete(reviewId);
-      void stopForMove(row, stage).catch((cause: unknown) => bb.log.warn(`stopping work on ${prLabel(row)}: ${errorMessage(cause)}`));
-      if (stage === "unreviewed") q.deletePipeline.run(reviewId);
-      else setStage(row, stage);
-      // You sent it round again: the round cap counts from here (a move to Fix and check does the same when its run starts).
-      if (stage === "ai_review") q.setLoopRounds.run(0, reviewId);
-      if (stage === "ai_review") void advanceFactory(reviewId, true);
-      // A drag into Babysit starts watching CI now (on your PR, a conflict gets merged).
-      if (stage === "babysit") void advanceFactory(reviewId).catch(() => undefined);
-      // A drag into Fixing starts the author's agent on the open feedback.
-      if (stage === "fixing") void startFixRun(requireReview(reviewId), "fix", "manual").catch(() => undefined);
-      publish(reviewId, "board");
+    if (stage !== null && (isPipelineStage(stage) || stage === "unreviewed") && factory.moveCard(row, stage)) {
       return summarize(requireReview(reviewId));
     }
     if (stage === null || stage === auto) q.deleteBoardStage.run(reviewId);
@@ -1664,6 +1460,7 @@ export default async function plugin(bb: BbPluginApi) {
     );
     if (prepared.worktree === row.worktree) return;
     for (const stmt of q.clearEnvironments) stmt.run(row.id);
+    factory.clearEnvironments(row.id);
     q.setWorktree.run(prepared.worktree, row.id);
     publish(row.id, "synced");
   }
@@ -1688,7 +1485,7 @@ export default async function plugin(bb: BbPluginApi) {
             try {
               await lightSync(row);
               synced++;
-              await advanceFactory(row.id).catch((cause: unknown) => bb.log.warn(`factory ${row.owner}/${row.repo}#${row.number}: ${errorMessage(cause)}`));
+              await factory.advance(row.id).catch((cause: unknown) => bb.log.warn(`factory ${row.owner}/${row.repo}#${row.number}: ${errorMessage(cause)}`));
             } catch (cause) {
               failed.push({ reviewId: row.id, error: errorMessage(cause) });
               bb.log.warn(`board refresh ${row.owner}/${row.repo}#${row.number}: ${errorMessage(cause)}`);
@@ -1747,7 +1544,7 @@ export default async function plugin(bb: BbPluginApi) {
       notesError: notesErrors.get(row.id) ?? null,
       seen: seenState(row),
       chatProjectId: await chatProjectId(row),
-      mine: isMine(row),
+      mine: factory.isMine(row),
       slack: slackState(row.id),
     };
   }
@@ -2295,8 +2092,6 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function laneSend(lane: Lane, row: ReviewRow, job: string, text: string): Promise<void> {
-    // You took the PR over while this job was being prepared: the agent gets no further turn.
-    if (lane.writes && q.pipeline.get(row.id)?.taken_at != null) throw new Error(TAKEN_STOP);
     const existing = lane.get(row.id);
     const projectId = await chatProjectId(row);
     const ownWorkspace = lane.workspace?.(row) ?? null;
@@ -2370,7 +2165,6 @@ export default async function plugin(bb: BbPluginApi) {
           // The PR's threads fold into a folder named after this environment.
           q.setSharedEnv.run(`path:${ownWorkspace}`, environmentId);
           await bb.sdk.environments.update({ environmentId, name: `#${row.number} · ${row.title}`.slice(0, 60) }).catch((cause: unknown) => bb.log.warn(`naming ${prLabel(row)}'s environment: ${errorMessage(cause)}`));
-          void ensurePrAnchor(row, environmentId, ownWorkspace).catch((cause: unknown) => bb.log.warn(`folder thread for ${prLabel(row)}: ${errorMessage(cause)}`));
           return environmentId;
         }
         if (shared === null) {
@@ -2483,7 +2277,7 @@ export default async function plugin(bb: BbPluginApi) {
     mapJobs.set(row.id, jobId);
     await runHelperJob(row, "map", async () => {
       const prompt = await mapPrompt(row);
-      noteJobPrompt(jobId, prompt, helperIntro(row));
+      factory.telemetry.notePrompt(jobId, prompt, helperIntro(row));
       return prompt;
     }, (message) => {
       q.setMapStatus.run(row.id, row.head_sha, "failed", message, Date.now());
@@ -2509,7 +2303,7 @@ export default async function plugin(bb: BbPluginApi) {
     const mapRow = q.review.get(reviewId);
     const mapJob = mapJobs.get(reviewId);
     if (mapRow !== undefined && mapJob !== undefined) {
-      recordJob({ jobId: mapJob, stage: "map", row: mapRow, lane: helperLane, threadId: q.helper.get(reviewId)?.thread_id ?? null, status: error === null && markdown ? "ok" : "failed", error, reply: text, result: { specChars: markdown?.length ?? 0 } });
+      factory.telemetry.recordJob({ jobId: mapJob, stage: "map", row: mapRow, providerId: helperLane.providerId || defaultProvider, model: helperLane.model, threadId: q.helper.get(reviewId)?.thread_id ?? null, status: error === null && markdown ? "ok" : "failed", error, reply: text, result: { specChars: markdown?.length ?? 0 } });
     }
     if (error !== null || markdown === null || markdown === "") q.setMapFailed.run(error ?? "the helper returned no spec", text, Date.now(), reviewId);
     else {
@@ -2529,7 +2323,7 @@ export default async function plugin(bb: BbPluginApi) {
     if (row === undefined || fixes >= MAX_MAP_FIXES || helperBusy(row)) return;
     mapFixes.set(reviewId, fixes + 1);
     const rejected = mapJobs.get(reviewId);
-    if (rejected !== undefined) emitOutcome(rejected, "diffmap_rejected", true, complaint.slice(-1_500));
+    if (rejected !== undefined) factory.telemetry.emitOutcome(rejected, "diffmap_rejected", true, complaint.slice(-1_500));
     const fixJob = `${reviewId}:map:${Date.now()}`;
     mapJobs.set(reviewId, fixJob);
     // The diffmap error names the file and line in diffmap's own source first; the reason is the part after it.
@@ -2903,7 +2697,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.events.on("thread.idle", ({ thread, lastAssistantText }) => {
     void slackTurnDone(thread.id, lastAssistantText, null).catch((cause: unknown) => bb.log.warn(`slack turn: ${errorMessage(cause)}`));
-    if (factoryThreadDone(thread.id, lastAssistantText, null)) return;
+    if (factory.handleThreadDone(thread.id, lastAssistantText, null)) return;
     const helper = q.helperByThread.get(thread.id);
     if (helper !== undefined) {
       q.setHelperJob.run(null, helper.review_id);
@@ -2920,7 +2714,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
   bb.events.on("thread.failed", ({ thread, error }) => {
     void slackTurnDone(thread.id, null, error ?? "the thread failed").catch(() => undefined);
-    if (factoryThreadDone(thread.id, null, error ?? "the thread failed")) return;
+    if (factory.handleThreadDone(thread.id, null, error ?? "the thread failed")) return;
     const helper = q.helperByThread.get(thread.id);
     if (helper !== undefined) {
       q.setHelperJob.run(null, helper.review_id);
@@ -3063,2600 +2857,87 @@ export default async function plugin(bb: BbPluginApi) {
     return parts.join("\n\n").trim();
   }
 
-  // -- telemetry: one record per factory job ----------------------------------
-  //
-  // Each finished job (an AI round, a fix or deslop run, a map, a babysit pass)
-  // is appended to ~/.review-desk/telemetry/events.jsonl with its prompt, the
-  // prompt's version, the skills it was told to read, and the turn's
-  // trajectory from the thread's event log; outcomes that arrive later (a
-  // finding fixed, the author's agent skipping it, diffmap rejecting a map)
-  // are appended against the job's id. That file is the record: the weekly
-  // learn run and any analysis read it directly. Writing it never blocks or
-  // fails a job.
-
-  const TELEMETRY_FILE = join(homedir(), ".review-desk", "telemetry", "events.jsonl");
-  /** The stage prompts and the skills map, read once from the plugin's folder (prompts/*.md, factory-skills.json). */
+  // -- PR factory (Review Graph) ----------------------------------------------
   const factoryFiles = loadFactoryFiles();
-  /** A file prompt's version is the hash of its file's text; the three still built in code hash that code. */
-  const promptVersion = (...parts: unknown[]) => simpleHash(parts.map((p) => String(p)).join("\n"));
-  const PROMPT_VERSIONS = {
-    ai_review: factoryFiles.versions.review ?? "",
-    perf_review: factoryFiles.versions.perf ?? "",
-    fix: factoryFiles.versions.fix ?? "",
-    deslop: factoryFiles.versions.fix ?? "",
-    ci_fix: factoryFiles.versions.fix ?? "",
-    check: factoryFiles.versions.check ?? "",
-    learn: factoryFiles.versions.learn ?? "",
-    map: promptVersion(mapPrompt),
-    babysit: factoryFiles.versions.babysit ?? "",
-    sync: promptVersion(syncPrompt, fixerIntro),
-  };
-  /** The files each job was told to read (the author's skills, the repository's at its latest default branch), kept until the job is recorded. */
-  const jobSkills = new Map<string, { ref: string | null; sha: string | null; files: { name: string; source: string; digest: string }[] }>();
-  /** What each job was asked, kept until it finishes (lost on a reload; the record then has no prompt text). */
-  const jobPrompts = new Map<string, { text: string; intro: string; startedAt: number }>();
-
-  function emitTelemetry(record: Record<string, unknown>): void {
-    try {
-      mkdirSync(join(homedir(), ".review-desk", "telemetry"), { recursive: true });
-      appendFileSync(TELEMETRY_FILE, `${JSON.stringify({ ...record, at: Date.now() })}\n`);
-    } catch (cause) {
-      bb.log.warn(`telemetry: ${errorMessage(cause)}`);
-    }
-  }
-
-  function emitOutcome(jobId: string, name: string, value: number | string | boolean, rationale?: string): void {
-    emitTelemetry({ type: "outcome", jobId, name, value, ...(rationale ? { rationale } : {}) });
-  }
-
-  const clipText = (value: unknown, n: number) => {
-    const text = typeof value === "string" ? value : value === undefined || value === null ? "" : JSON.stringify(value);
-    return text.length <= n ? text : `${text.slice(0, n)}... [${text.length - n} more chars]`;
-  };
-
-  /**
-   * The job's turn from the thread's event log: steps and context usage, trimmed.
-   * Threads are reused across jobs, so it pages back from the newest event (the
-   * API serves at most 100 per page) and stops once it is past the job's start.
-   */
-  async function jobTrajectory(threadId: string, startedAt: number, finishedAt: number): Promise<unknown[]> {
-    const kept: unknown[] = [];
-    let beforeSeq: string | undefined;
-    for (let page = 0; page < 200; page++) {
-      const rows = await bb.sdk.threads.events.list({
-        threadId,
-        types: ["item/started", "item/completed", "thread/contextWindowUsage/updated"],
-        order: "desc",
-        limit: "100",
-        ...(beforeSeq === undefined ? {} : { beforeSeq }),
-      });
-      if (rows.length === 0) break;
-      for (const row of rows) {
-        const at = Number((row as { createdAt?: number }).createdAt ?? 0);
-        if (at < startedAt - 5_000 || at > finishedAt + 5_000) continue;
-        const data = (row as { data?: Record<string, unknown> }).data ?? {};
-        const item = (data.item ?? {}) as Record<string, unknown>;
-        kept.push({
-          type: row.type,
-          createdAt: at,
-          ...(row.type === "thread/contextWindowUsage/updated"
-            ? { usedTokens: ((data.contextWindowUsage ?? {}) as { usedTokens?: number }).usedTokens ?? null }
-            : {
-                item: {
-                  type: item.type,
-                  id: item.id,
-                  ...(item.command !== undefined ? { command: clipText(item.command, 4_000) } : {}),
-                  ...(item.aggregatedOutput !== undefined ? { aggregatedOutput: clipText(item.aggregatedOutput, 8_000) } : {}),
-                  ...(item.status !== undefined ? { status: item.status } : {}),
-                  ...(item.tool !== undefined ? { tool: item.tool, arguments: clipText(item.arguments, 4_000), result: clipText(item.result, 8_000) } : {}),
-                  ...(item.path !== undefined ? { path: item.path } : {}),
-                  ...(item.text !== undefined ? { text: clipText(item.text, 8_000) } : {}),
-                  ...(Array.isArray(item.content) ? { content: [clipText((item.content as unknown[]).join("\n"), 4_000)] } : {}),
-                },
-              }),
-        });
-      }
-      const oldest = rows.at(-1) as { seq?: number | string; createdAt?: number };
-      if (Number(oldest.createdAt ?? 0) < startedAt - 5_000 || rows.length < 100) break;
-      beforeSeq = String(oldest.seq);
-    }
-    return kept.reverse();
-  }
-
-  /** Note what a job is about to be asked; `recordJob` picks it up when the job finishes. */
-  function noteJobPrompt(jobId: string, text: string, intro: string): void {
-    jobPrompts.set(jobId, { text, intro, startedAt: Date.now() });
-  }
-
-  /** Append a finished job with its trajectory; runs in the background so a job never waits on it. */
-  function recordJob(job: {
-    jobId: string;
-    stage: keyof typeof PROMPT_VERSIONS;
-    row: ReviewRow;
-    lane: Lane;
-    threadId: string | null;
-    startedAt?: number;
-    status: "ok" | "failed";
-    error?: string | null;
-    reply?: string | null;
-    result?: Record<string, unknown>;
-    round?: number;
-    run?: number;
-  }): void {
-    const asked = jobPrompts.get(job.jobId);
-    jobPrompts.delete(job.jobId);
-    const skills = jobSkills.get(job.jobId) ?? null;
-    jobSkills.delete(job.jobId);
-    const startedAt = job.startedAt ?? asked?.startedAt ?? Date.now();
-    const finishedAt = Date.now();
-    void (async () => {
-      const events = job.threadId === null
-        ? []
-        : await jobTrajectory(job.threadId, startedAt, finishedAt).catch((cause: unknown) => {
-            bb.log.warn(`telemetry trajectory for ${job.jobId}: ${errorMessage(cause)}`);
-            return [];
-          });
-      emitTelemetry({
-        type: "job",
-        jobId: job.jobId,
-        stage: job.stage,
-        reviewId: job.row.id,
-        pr: prLabel(job.row),
-        mine: isMine(job.row),
-        headSha: job.row.head_sha,
-        ...(job.round === undefined ? {} : { round: job.round }),
-        ...(job.run === undefined ? {} : { run: job.run }),
-        threadId: job.threadId,
-        providerId: job.lane.providerId || defaultProvider,
-        model: job.lane.model.trim() || null,
-        prompt: { name: job.stage, version: PROMPT_VERSIONS[job.stage], intro: asked?.intro ?? null, text: asked?.text ?? null },
-        skills,
-        startedAt,
-        finishedAt,
-        status: job.status,
-        error: job.error ?? null,
-        reply: job.reply === undefined || job.reply === null ? null : clipText(job.reply, 50_000),
-        result: job.result ?? {},
-        events,
-      });
-    })();
-  }
-
-  // -- PR factory -------------------------------------------------------------
-  //
-  // You add a PR to the board; that starts the loop. REVIEW: a hidden reviewer
-  // thread reads the skills it is handed (yours from this machine, the
-  // repository's from its latest default branch), reviews, and the server posts
-  // every finding to GitHub as a COMMENT review. Round 1 covers the whole PR;
-  // later rounds cover what changed. A diff that touches a request path gets a
-  // perf turn on the same thread. On your own PR, FIX follows: the author's
-  // agent commits fixes, a fresh-context CHECK argues against each commit, and
-  // only then is anything pushed. Every pushed head goes back to REVIEW until
-  // the reviewed head is the current head and nothing above a nit is open; one
-  // last whole-PR pass with fresh eyes, and the PR is ready for you. Nothing
-  // here requests reviewers or marks the PR ready. A reviewer's comments on
-  // your PR go back into the same loop. After a merge, the humans' comments are
-  // compared with what the AI found (LEARN).
-
-  const maxRounds = Math.max(1, Math.round(aiReviewMaxRounds));
-  const roundConcurrency = Math.max(1, Math.round(aiReviewConcurrency));
-  const settleMs = Math.max(0, aiReviewSettleMinutes) * 60_000;
-  const maxPasses = Math.max(1, Math.round(babysitMaxPasses));
-  const extraSkills = aiReviewSkills.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
-  /** The extra skills for a repository: the bare ones, and the ones scoped to it. */
-  const skillsFor = (row: ReviewRow) =>
-    extraSkills.flatMap((entry) => {
-      const [scope, skill] = entry.includes("=") ? entry.split("=").map((x) => x.trim()) : [null, entry];
-      return skill && (scope === null || scope.toLowerCase() === `${row.owner}/${row.repo}`.toLowerCase()) ? [skill] : [];
-    });
-
-  /** The files a stage must read for this PR, and the "Read first" list its prompt shows. The repository's skills are fetched now, from its default branch. */
-  async function stageSkills(row: ReviewRow, stage: SkillStage, changedPaths: string[], jobId: string, sha: string | null = null): Promise<{ block: string; found: ResolvedSkills; files: SkillFile[] }> {
-    const map = repoSkills(factoryFiles.skills, row.owner, row.repo);
-    const [owner, repo] = map.source.split("/");
-    let found: ResolvedSkills = { ref: null, sha: null, root: null, personal: [], repo: [], agents: [], perfDirs: [] };
-    try {
-      found = await host.call(
-        "factory_skills",
-        { repoPath: row.repo_path, owner: owner || row.owner, repo: repo || row.repo, personal: [...new Set(Object.values(factoryFiles.skills.personal).flat())], changedPaths, sha },
-        { ...hostOptions(row), timeoutMs: 3 * 60_000 },
-      );
-    } catch (cause) {
-      bb.log.warn(`skills for ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-    const files = skillFiles(factoryFiles.skills, map, stage, found, skillsFor(row));
-    jobSkills.set(jobId, { ref: found.ref, sha: found.sha, files: files.map((f) => ({ name: f.name, source: f.source, digest: f.digest })) });
-    return { block: skillsBlock(files, found, map), found, files };
-  }
-
-  /** Every thread of a PR works in one worktree (on your PR the branch's; on others' the review worktree), so they fold into one folder. */
-  const prWorkspace = (row: ReviewRow) => (isMine(row) ? fixerTargets.get(row.id)?.worktree ?? null : row.worktree);
-  /** A lane's reasoning level, when the setting names one. */
-  const reasoning = (level: string): { reasoningLevel?: string } => (level.trim() === "" ? {} : { reasoningLevel: level.trim() });
-  const reviewerLane: Lane = {
-    title: "AI review",
-    intro: reviewerIntro,
-    shared: true,
-    // On your own PR every thread works in the branch's worktree, so they fold into one folder per PR.
-    workspace: prWorkspace,
-    // The factory's threads live in the PR threads panel, not the main sidebar.
-    visible: false,
-    providerId: aiReviewProvider.trim(),
-    model: aiReviewModel,
-    ...reasoning(factoryReasoning),
-    replaceOnIntroChange: false,
-    get: (id) => q.aiReviewer.get(id),
-    upsert: (id, threadId, providerId, environmentId, createdAt, introHash) => { q.upsertAiReviewer.run(id, threadId, providerId, environmentId, createdAt, introHash); },
-    setJob: (job, id) => { q.setAiReviewerJob.run(job, id); },
-    remove: (id) => { q.deleteAiReviewer.run(id); },
-  };
-  const babysitterLane: Lane = {
-    title: "CI babysit",
-    intro: babysitIntro,
-    shared: true,
-    workspace: prWorkspace,
-    visible: false,
-    providerId: babysitProvider.trim(),
-    model: babysitModel,
-    ...reasoning(babysitReasoning),
-    replaceOnIntroChange: false,
-    get: (id) => q.babysitter.get(id),
-    upsert: (id, threadId, providerId, environmentId, createdAt, introHash) => { q.upsertBabysitter.run(id, threadId, providerId, environmentId, createdAt, introHash); },
-    setJob: (job, id) => { q.setBabysitterJob.run(job, id); },
-    remove: (id) => { q.deleteBabysitter.run(id); },
-  };
-
-  /**
-   * The whole-PR pass with fresh eyes may run on another provider and model (another model family sees different
-   * things). It is the reviewer's lane with those swapped in: a thread on another provider is replaced, so the pass
-   * starts clean, and the next targeted round starts a new thread on the reviewer's own model.
-   */
-  const finalPassLane: Lane = finalPassProvider.trim() === ""
-    ? reviewerLane
-    : { ...reviewerLane, title: "AI review (fresh pass)", providerId: finalPassProvider.trim(), model: finalPassModel.trim(), reasoningLevel: finalPassReasoning.trim() === "" ? undefined : finalPassReasoning.trim() };
-  /** The lane a round runs on: the fresh pass (a full round after the first) on the fresh-pass lane, every other round on the reviewer's. */
-  const roundLane = (r: RoundRow): Lane => (r.kind === "full" && r.round > 1 ? finalPassLane : reviewerLane);
-  /** The lane a round's thread really runs on: the fresh-pass lane only when its provider started. */
-  const usedLane = (r: RoundRow): Lane => (roundLane(r) !== reviewerLane && q.aiReviewer.get(r.review_id)?.provider_id === finalPassLane.providerId ? finalPassLane : reviewerLane);
-
-  const prLabel = (row: ReviewRow) => `${row.owner}/${row.repo}#${row.number}`;
-
-  /** What the factory tells you about; the event webhook gets the id, Slack and the sidebar the headline. */
-  type FactoryEvent = "ready_for_you" | "ready_again" | "needs_you" | "test";
-  const EVENT_HEADLINE: Record<FactoryEvent, string> = { ready_for_you: "Ready for you", ready_again: "Ready for you again", needs_you: "Needs you", test: "Test ping" };
-
-  function setStage(row: ReviewRow, stage: PipelineStage, needsYou: string | null = null): void {
-    q.setPipelineStage.run(row.id, stage, Date.now(), needsYou, Date.now());
-    publish(row.id, "board");
-  }
-
-  /** Let you know: the thread shows in the sidebar, unread, under a title that says why, and Slack pings you. */
-  async function letYouKnow(row: ReviewRow, threadId: string | undefined, event: FactoryEvent, why: string): Promise<void> {
-    // You have the PR and are looking at it; the card says what the factory would have told you.
-    if (q.pipeline.get(row.id)?.taken_at != null) return;
-    await ping(row, event, why);
-    void slackReply(row.id, handoffReply(EVENT_HEADLINE[event], why, sc.me || null));
-    if (threadId === undefined) return;
-    try {
-      await bb.sdk.threads.update({ threadId, title: `#${row.number} · ${EVENT_HEADLINE[event]}` });
-      await bb.sdk.threads.markUnread({ threadId });
-    } catch (cause) {
-      bb.log.warn(`surface ${threadId}: ${errorMessage(cause)}`);
-    }
-  }
-
-  /** Tell every configured sink: the Slack webhook as a message, the event webhook as JSON. Returns the failures. */
-  async function ping(row: ReviewRow, event: FactoryEvent, why: string): Promise<string[]> {
-    const sends: Promise<string | null>[] = [];
-    const post = async (sink: string, url: string, headers: Record<string, string>, body: unknown) => {
-      try {
-        const response = await fetch(url, { method: "POST", headers: { "content-type": "application/json", ...headers }, body: JSON.stringify(body) });
-        if (!response.ok) throw new Error(`HTTP ${response.status}: ${(await response.text()).slice(0, 200)}`);
-        return null;
-      } catch (cause) {
-        bb.log.warn(`${sink} ping for ${prLabel(row)}: ${errorMessage(cause)}`);
-        return `${sink}: ${errorMessage(cause)}`;
-      }
-    };
-    if (slackWebhookUrl.trim() !== "") {
-      const esc = (t: string) => t.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
-      const mention = slackMention.trim();
-      const text = `${mention === "" ? "" : `${mention} `}*${EVENT_HEADLINE[event]}*: <${row.url}|${prLabel(row)}> ${esc(row.title)}\n${esc(why)}`;
-      sends.push(post("slack", slackWebhookUrl.trim(), {}, { text }));
-    }
-    if (eventWebhookUrl.trim() !== "") {
-      const card = summarize(row);
-      sends.push(post("event webhook", eventWebhookUrl.trim(), eventWebhookSecret.trim() === "" ? {} : { "X-Webhook-Secret": eventWebhookSecret.trim() }, {
-        source: "review-desk",
-        event,
-        headline: EVENT_HEADLINE[event],
-        why,
-        pr: { url: row.url, repo: `${row.owner}/${row.repo}`, number: row.number, title: row.title, author: row.author, headSha: row.head_sha, stage: card.stage },
-        factory: card.factory,
-        checks: { ...card.checks, failing: card.failingChecks },
-      }));
-    }
-    if (sends.length === 0) return ["neither slackWebhookUrl nor eventWebhookUrl is set"];
-    return (await Promise.all(sends)).filter((f): f is string => f !== null);
-  }
-
-  function factorySummary(row: ReviewRow): ReviewSummary["factory"] {
-    const p = q.pipeline.get(row.id);
-    if (p === undefined) return null;
-    const rounds = q.rounds.all(row.id);
-    const last = rounds.at(-1);
-    return {
-      round: last?.round ?? 0,
-      roundsPosted: rounds.filter((r) => r.status === "posted").length,
-      roundStatus: last?.status ?? null,
-      openFindings: q.findings.all(row.id).filter((f) => f.status === "open" && isHighValue(f.severity)).length,
-      reviewUrl: rounds.filter((r) => r.review_url !== null).at(-1)?.review_url ?? null,
-      needsYou: p.needs_you,
-      babysit: p.babysit_head === row.head_sha ? p.babysit_outcome : null,
-      ci: (() => {
-        const ci = parseJson<{ cause?: string; fixedBy?: number[]; note?: string } | null>(p.ci_json ?? "null", null);
-        return ci === null || !ci.note ? null : { cause: ci.cause ?? "", fixedBy: ci.fixedBy ?? [], note: ci.note };
-      })(),
-      holdUntil: p.stage === "ai_review" ? p.hold_until : null,
-      taken: p.taken_at === null ? null : { at: p.taken_at, by: p.taken_by === "you" ? "you" : "worktree", note: p.taken_note ?? "" },
-      startsAt: pendingStarts.get(row.id) ?? null,
-      roundKind: last === undefined ? null : roundKind(last),
-      perf: last?.perf ?? null,
-      reviewedHead: p.reviewed_head,
-      fix: fixSummary(row),
-      error: last?.status === "failed" ? last.error : null,
-    };
-  }
-
-  const roundKind = (r: RoundRow): "full" | "delta" => (r.kind === "full" ? "full" : "delta");
-
-  /** Someone else's PR that is already approved only needs its CI watched; your own PR is reviewed whatever its approvals. */
-  const skipsReview = (row: ReviewRow) => githubStage(row) === "babysit" && !isMine(row);
-
-  /** Put a PR in the factory: review, unless it is someone else's and already approved. `force` starts the next round now. */
-  function startFactory(row: ReviewRow, force = false): void {
-    const p = q.pipeline.get(row.id);
-    const approved = skipsReview(row);
-    if (p === undefined || (force && !approved && p.stage !== "ai_review")) setStage(row, approved ? "human_review" : "ai_review");
-    void advanceFactory(row.id, force).catch((cause: unknown) => bb.log.warn(`factory ${prLabel(row)}: ${errorMessage(cause)}`));
-  }
-
-  /** Newly added PRs waiting out the grace period, and when their first job starts. */
-  const pendingStarts = new Map<string, number>();
-
-  /**
-   * A newly added PR shows in AI review at once, but its first job waits
-   * startDelaySeconds: drag the card elsewhere (Babysit, say) in that time and
-   * the factory follows the column you chose instead.
-   */
-  function startFactoryAfterGrace(row: ReviewRow): void {
-    const delay = Math.max(0, startDelaySeconds) * 1000;
-    if (delay === 0) return startFactory(row);
-    if (q.pipeline.get(row.id) === undefined) setStage(row, skipsReview(row) ? "human_review" : "ai_review");
-    const stageAtStart = q.pipeline.get(row.id)?.stage;
-    pendingStarts.set(row.id, Date.now() + delay);
-    publish(row.id, "board");
-    setTimeout(() => {
-      pendingStarts.delete(row.id);
-      publish(row.id, "board");
-      // Moved during the grace period: the move already started what that column does.
-      if (q.pipeline.get(row.id)?.stage !== stageAtStart) return;
-      void advanceFactory(row.id).catch((cause: unknown) => bb.log.warn(`factory ${prLabel(row)}: ${errorMessage(cause)}`));
-    }, delay);
-  }
-
-  /** Stop what the old column was running when you move a card: a round still in AI review, or the author's agent mid-job. */
-  async function stopForMove(row: ReviewRow, to: BoardStage): Promise<void> {
-    const round = q.lastRound.get(row.id);
-    if (to !== "ai_review" && round?.perf === "running") {
-      q.setRoundPerf.run("failed", null, row.id, round.round);
-      const reviewer = q.aiReviewer.get(row.id);
-      if (reviewer !== undefined) {
-        q.setAiReviewerJob.run(null, row.id);
-        await bb.sdk.threads.stop({ threadId: reviewer.thread_id }).catch(() => undefined);
-      }
-    }
-    if (to !== "ai_review" && (round?.status === "queued" || round?.status === "running")) {
-      q.setRoundStatus.run("failed", `stopped: you moved the card to ${BOARD_STAGE_LABEL[to]}`, Date.now(), row.id, round.round);
-      const reviewer = q.aiReviewer.get(row.id);
-      if (round.status === "running" && reviewer !== undefined) {
-        q.setAiReviewerJob.run(null, row.id);
-        await bb.sdk.threads.stop({ threadId: reviewer.thread_id }).catch(() => undefined);
-      }
-      pumpRounds();
-    }
-    const run = q.fixRuns.all(row.id).at(-1);
-    const keeps = run?.kind === "sync" || run?.trigger.startsWith("ci:") ? to !== "unreviewed" : to === "fixing";
-    if (run?.status === "running" && !keeps) {
-      q.setFixRunFailed.run(`stopped: you moved the card to ${BOARD_STAGE_LABEL[to]}`, Date.now(), row.id, run.run);
-      void notYours(row);
-      for (const lane of [{ row: q.fixer.get(row.id), clear: q.setFixerJob }, { row: q.checker.get(row.id), clear: q.setCheckerJob }]) {
-        if (lane.row === undefined || lane.row.job === null) continue;
-        lane.clear.run(null, row.id);
-        await bb.sdk.threads.stop({ threadId: lane.row.thread_id }).catch(() => undefined);
-      }
-    }
-  }
-
-  const advancing = new Set<string>();
-  /** Advances asked for while one was running (true when any of them was forced); they run when it ends. */
-  const advanceAgain = new Map<string, boolean>();
-  /** Reviews whose round has just been posted and whose next step is being decided; the catch-up leaves them alone. */
-  const settlingRounds = new Set<string>();
-  /** One step of the factory for a PR; runs after each sync, on open, when a round ends, and when you move the card. */
-  async function advanceFactory(reviewId: string, force = false): Promise<void> {
-    if (advancing.has(reviewId)) {
-      advanceAgain.set(reviewId, (advanceAgain.get(reviewId) ?? false) || force);
-      return;
-    }
-    advancing.add(reviewId);
-    try {
-      const row = q.review.get(reviewId);
-      let p = q.pipeline.get(reviewId);
-      if (row === undefined || p === undefined || row.state !== "OPEN") return;
-      // You have this PR: the factory does nothing on it. A takeover a thread started ends by itself when you are done.
-      if (p.taken_at !== null) return;
-      const mine = isMine(row);
-      const approved = githubStage(row) === "babysit";
-      // Your own PR, once it is ready (or waiting on you): what a person wrote on it since the author's agent last read the comments goes to that agent.
-      if (mine && (p.stage === "babysit" || p.stage === "human_review") && (await myFeedbackTick(row, p))) return;
-      // A head no round has seen goes back to review, wherever the card was waiting.
-      if (needsReview(row, p, mine, approved)) {
-        setStage(row, "ai_review");
-        p = q.pipeline.get(reviewId) ?? p;
-      }
-      // Babysit at a reviewed head: a bot's review that arrived since goes to the author's agent once the bot has been quiet a while.
-      if (mine && p.stage === "babysit" && p.reviewed_head === row.head_sha && (await botThreadsTick(row))) return;
-      if (p.stage === "ai_review" && (mine || !approved)) {
-        if (p.hold_until !== null) {
-          // The loop is done at this head and waits for bot reviews. A new head, or a round you ask for, ends the wait.
-          const sameHead = q.lastRound.get(reviewId)?.head_sha === row.head_sha;
-          if (!force && sameHead && Date.now() < p.hold_until) return;
-          q.setHold.run(null, null, reviewId);
-          if (!force && sameHead) {
-            await converged(row, p.hold_why ?? "AI review is done at this head");
-            return;
-          }
-        }
-        if (!force && (await roundCatchUp(row, p))) return;
-        aiReviewTick(row, p, force);
-        return;
-      }
-      if (p.stage === "human_review" && !mine && !approved) {
-        await humanReviewTick(row, p);
-        p = q.pipeline.get(reviewId) ?? p;
-      }
-      // CI is watched once a PR is approved or ready, and on every waiting PR the factory may push to.
-      if (approved || p.stage === "babysit" || (p.stage === "human_review" && canAct(row))) await babysitTick(row, p);
-    } finally {
-      advancing.delete(reviewId);
-      const again = advanceAgain.get(reviewId);
-      if (again !== undefined) {
-        advanceAgain.delete(reviewId);
-        void advanceFactory(reviewId, again).catch((cause: unknown) => bb.log.warn(`factory ${reviewId}: ${errorMessage(cause)}`));
-      }
-    }
-  }
-
-  /**
-   * The PR waits (ready, or on you) at a head no round has reviewed: someone
-   * pushed. It goes back to review once the head has settled. A PR no round has
-   * ever reviewed (you dragged it straight to Babysit) is left alone.
-   */
-  /**
-   * The current head is one no factory run pushed: a person did. The round cap
-   * is for the factory's own loop (review, fix, review), so on your own PR
-   * such a head starts the count again.
-   */
-  function personPushed(row: ReviewRow): boolean {
-    if (!isMine(row)) return false;
-    const same = (a: string, b: string) => a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
-    const seen = q.pipeline.get(row.id)?.head_seen_at ?? 0;
-    // The factory's: a run says it pushed this head, or the head appeared while a run was at work (the run's own word for its head can be wrong).
-    // A run that stopped because you picked the PR up pushed nothing: a head that appeared then is yours.
-    return !q.fixRuns.all(row.id).some((r) =>
-      (r.head_after !== null && !same(r.head_after, r.head_before) && same(r.head_after, row.head_sha))
-      || (r.error !== TAKEN_STOP && seen >= r.started_at && seen <= (r.finished_at ?? Date.now()) + 60_000));
-  }
-
-  function needsReview(row: ReviewRow, p: PipelineRow, mine: boolean, approved: boolean): boolean {
-    if (p.reviewed_head === null || p.reviewed_head === row.head_sha) return false;
-    const waiting = mine ? p.stage === "babysit" || p.stage === "human_review" : !approved && (p.stage === "human_review" || p.stage === "changes_requested");
-    if (!waiting || q.fixRuns.all(row.id).at(-1)?.status === "running") return false;
-    // A loop that hit its cap, or a round that already ran (or failed) at this head, waits for you: sending it back would only bounce it.
-    if ((p.loop_rounds >= maxRounds && !personPushed(row)) || q.lastRound.get(row.id)?.head_sha === row.head_sha) return false;
-    return Date.now() - (p.head_seen_at ?? 0) >= settleMs;
-  }
-
-  function aiReviewTick(row: ReviewRow, p: PipelineRow, force: boolean): void {
-    const last = q.lastRound.get(row.id);
-    if (last?.status === "queued" || last?.status === "running" || last?.perf === "running") {
-      pumpRounds();
-      return;
-    }
-    if (!force && last !== undefined) {
-      // Reviewed (or failed) at this head: wait for a push, unless a whole-PR pass is due. After a push, wait for it to settle.
-      if (last.head_sha === row.head_sha && p.want_full === 0) return;
-      if (last.head_sha !== row.head_sha && Date.now() - (p.head_seen_at ?? 0) < settleMs) return;
-    }
-    const posted = q.rounds.all(row.id).filter((r) => r.status === "posted");
-    // A head a person pushed starts the count again.
-    if (last !== undefined && last.head_sha !== row.head_sha && p.loop_rounds > 0 && personPushed(row)) {
-      q.setLoopRounds.run(0, row.id);
-      p = { ...p, loop_rounds: 0 };
-    }
-    if (!force && p.loop_rounds >= maxRounds) {
-      const why = `${p.loop_rounds} AI rounds without converging`;
-      setStage(row, "human_review", why);
-      void letYouKnow(row, q.aiReviewer.get(row.id)?.thread_id, "needs_you", why);
-      return;
-    }
-    // The first round, and the pass before the PR is called ready, cover the whole PR; the rest cover what changed.
-    const kind = posted.length === 0 || p.want_full === 1 ? "full" : "delta";
-    q.setWantFull.run(0, row.id);
-    // The whole-PR pass before the PR is first ready runs once, after the loop has converged: what it finds gets a full count of its own.
-    if (kind === "full" && posted.length > 0) q.setLoopRounds.run(0, row.id);
-    // A failed attempt at this round is replaced.
-    q.insertRound.run(row.id, posted.length + 1, row.base_sha, row.head_sha, Date.now(), kind);
-    publish(row.id, "board");
-    pumpRounds();
-  }
-
-  /** Start queued rounds while there is room; a reviewer thread takes one round at a time. */
-  function pumpRounds(): void {
-    let running = q.roundsByStatus.all("running").length;
-    for (const r of q.roundsByStatus.all("queued")) {
-      if (running >= roundConcurrency) return;
-      const row = q.review.get(r.review_id);
-      if (row === undefined || (q.aiReviewer.get(r.review_id)?.job ?? null) !== null || q.pipeline.get(r.review_id)?.taken_at != null) continue;
-      q.setRoundRunning.run(Date.now(), r.review_id, r.round);
-      running++;
-      publish(r.review_id, "board");
-      void startRound(row, r);
-    }
-  }
-
-  function threadLine(t: GhThread): string {
-    const first = t.comments[0];
-    const last = t.comments.at(-1);
-    const oneLine = (body: string | undefined, n: number) => (body ?? "").replace(/\s+/g, " ").trim().slice(0, n);
-    const replies = t.comments.length > 1 && last !== undefined ? ` (${t.comments.length - 1} repl${t.comments.length === 2 ? "y" : "ies"}, last by @${last.author}: ${oneLine(last.body, 100)})` : "";
-    return `${t.path}:${t.line ?? t.originalLine ?? "?"} @${first?.author ?? "?"}: ${oneLine(first?.body, 140)}${replies}`;
-  }
-
-  /** The PR's files that changed since the previous round; all of them on a whole-PR round. */
-  async function roundPaths(row: ReviewRow, r: RoundRow, files: ChangedFile[]): Promise<string[]> {
-    const prev = q.rounds.all(row.id).filter((x) => x.status === "posted" && x.round < r.round).at(-1);
-    if (prev === undefined || roundKind(r) === "full") return files.map((f) => f.path);
-    const since = await host.call("git_files", { worktree: row.worktree, baseSha: prev.head_sha, headSha: r.head_sha }, hostOptions(row)).catch(() => ({ files }));
-    const touched = new Set(since.files.map((f) => f.path));
-    return files.map((f) => f.path).filter((path) => touched.has(path));
-  }
-
-  async function startRound(row: ReviewRow, r: RoundRow): Promise<void> {
-    try {
-      const files = await host.call("git_files", { worktree: row.worktree, baseSha: r.base_sha, headSha: r.head_sha }, hostOptions(row));
-      const prev = q.rounds.all(row.id).filter((x) => x.status === "posted" && x.round < r.round).at(-1);
-      // Every open finding is judged again, NITs too, so each thread gets its answer and is closed; findings above a NIT come first.
-      const stillOpenAll = q.findings.all(row.id).filter((f) => f.status === "open");
-      const prior = [...stillOpenAll.filter((f) => isHighValue(f.severity)), ...stillOpenAll.filter((f) => !isHighValue(f.severity))].slice(0, 80);
-      const kind = roundKind(r);
-      if (isMine(row)) await ensureBranchWorktree(row);
-      const jobId = `${row.id}:round:${r.round}`;
-      const skills = await stageSkills(row, "review", files.files.map((f) => f.path), jobId);
-      q.setRoundSkills.run(JSON.stringify(jobSkills.get(jobId) ?? null), row.id, r.round);
-      const prompt = reviewPrompt(factoryFiles, {
-        owner: row.owner,
-        repo: row.repo,
-        number: row.number,
-        title: row.title,
-        author: row.author,
-        baseRef: row.base_ref,
-        baseSha: r.base_sha,
-        headSha: r.head_sha,
-        round: r.round,
-        kind,
-        prev: prev === undefined ? null : { baseSha: prev.base_sha, headSha: prev.head_sha },
-        prior: prior.map((f) => ({ id: f.id, round: f.round, severity: f.severity, path: f.path, line: f.line, title: f.title, body: f.body })),
-        threads: cachedThreads(row).filter((t) => !t.isResolved).slice(0, 60).map(threadLine),
-        changedPaths: files.files.map((f) => f.path),
-        skills: skills.block,
-        empirical: aiReviewEmpirical,
-      });
-      // A whole-PR pass after the first gets fresh eyes: a new reviewer thread, with nothing from the earlier rounds.
-      const old = q.aiReviewer.get(row.id);
-      if (kind === "full" && prev !== undefined && old !== undefined) {
-        q.deleteAiReviewer.run(row.id);
-        await bb.sdk.threads.archive({ threadId: old.thread_id }).catch(() => undefined);
-      }
-      noteJobPrompt(jobId, prompt, reviewerLane.intro(row));
-      try {
-        await laneSend(roundLane(r), row, `round:${r.round}`, prompt);
-      } catch (cause) {
-        // The other provider could not start (not installed, not signed in): the pass still runs, on the reviewer's own model.
-        if (roundLane(r) === reviewerLane) throw cause;
-        bb.log.warn(`fresh pass of ${prLabel(row)} on ${finalPassLane.providerId}: ${errorMessage(cause)}; using the reviewer's model`);
-        await laneSend(reviewerLane, row, `round:${r.round}`, prompt);
-      }
-    } catch (cause) {
-      q.setRoundStatus.run("failed", errorMessage(cause), Date.now(), row.id, r.round);
-      publish(row.id, "board");
-      pumpRounds();
-    }
-  }
-
-  /** A reviewer's findings as they post: paths matched to the diff's files, line ranges as GitHub takes them. */
-  function toPosted(files: ChangedFile[], findings: { severity: string; path: string; line: number; endLine?: number | null; title: string; body: string; suggestion?: string | null }[]): PostedFinding[] {
-    return findings.map((f) => {
-      const clean = f.path.trim().replace(/^\.\//, "");
-      const path = files.find((x) => x.path === clean)?.path ?? files.find((x) => x.path.endsWith(`/${clean}`))?.path ?? clean;
-      const end = typeof f.endLine === "number" && f.endLine > f.line ? Math.round(f.endLine) : null;
-      return {
-        severity: f.severity,
-        path,
-        line: end ?? Math.round(f.line),
-        startLine: end === null ? null : Math.round(f.line),
-        title: f.title.trim().slice(0, 200),
-        body: f.body.trim(),
-        suggestion: f.suggestion ?? null,
-      };
-    });
-  }
-
-  /**
-   * Post findings as one COMMENT review: inline where the diff shows their
-   * lines, the rest listed in the body (`body` gets those). GitHub refuses the
-   * whole review when one comment does not anchor; then they all go in the body.
-   */
-  async function submitFindings(row: ReviewRow, baseSha: string, headSha: string, files: ChangedFile[], findings: PostedFinding[], round: number, body: (offDiff: PostedFinding[]) => string, perf = false): Promise<{ url: string | null; inline: PostedFinding[] }> {
-    const wanted = new Set(findings.map((f) => f.path));
-    const shown = await rightLines(row, baseSha, headSha, files.filter((f) => wanted.has(f.path)));
-    const anchors = (f: PostedFinding) => {
-      const lines = shown.get(f.path);
-      if (lines === undefined) return false;
-      for (let l = f.startLine ?? f.line; l <= f.line; l++) if (!lines.has(l)) return false;
-      return true;
-    };
-    let inline = findings.filter((f) => anchors(f));
-    const post = (onDiff: PostedFinding[], commitId: string | null, note = "") =>
-      host.call(
-        "gh_submit_review",
-        {
-          owner: row.owner,
-          repo: row.repo,
-          number: row.number,
-          commitId,
-          event: "COMMENT",
-          body: body(findings.filter((f) => !onDiff.includes(f))) + note,
-          comments: onDiff.map((f) => ({ path: f.path, line: f.line, side: "RIGHT" as const, startLine: f.startLine, body: findingComment(f, round, perf) })),
-        },
-        hostOptions(row),
-      );
-    /** GitHub or the network hiccuped (a 5xx, a timeout, a rate limit): the same request is worth sending again. A 4xx is an answer, not a hiccup. */
-    const submit = async (onDiff: PostedFinding[], commitId: string | null, note = "") => {
-      for (let attempt = 0; ; attempt++) {
-        try {
-          return await post(onDiff, commitId, note);
-        } catch (cause) {
-          const transient = /HTTP 5\d\d|timed? ?out|ETIMEDOUT|ECONNRESET|EAI_AGAIN|rate limit|secondary rate/i.test(errorMessage(cause));
-          if (!transient || attempt >= 2) throw cause;
-          await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 5_000 : 30_000));
-        }
-      }
-    };
-    // Findings are never lost to a refused post. Inline at the reviewed commit; then all of them in the body at that
-    // commit (GitHub refuses the whole review when one comment does not anchor); then in the body against the PR's
-    // latest commit, for a branch that was rebased while the round ran, so the reviewed commit is no longer in the PR.
-    try {
-      return { url: (await submit(inline, headSha)).url, inline };
-    } catch (cause) {
-      bb.log.warn(`round ${round} of ${prLabel(row)}: the review with inline comments was refused (${errorMessage(cause)}); posting the findings in its body`);
-    }
-    inline = [];
-    try {
-      return { url: (await submit(inline, headSha)).url, inline };
-    } catch (cause) {
-      bb.log.warn(`round ${round} of ${prLabel(row)}: the review at ${headSha.slice(0, 10)} was refused (${errorMessage(cause)}); posting it against the PR's latest commit`);
-    }
-    const note = `\n\n_This round reviewed \`${headSha.slice(0, 10)}\`, which is no longer in this pull request (the branch was rebased or force-pushed while the round ran). Paths and lines refer to that commit; the next round reviews the new head._`;
-    return { url: (await submit(inline, null, note)).url, inline };
-  }
-
-  /** Head-side line numbers each file's diff shows (added or context): the lines GitHub accepts an inline comment on. */
-  async function rightLines(row: ReviewRow, baseSha: string, headSha: string, files: ChangedFile[]): Promise<Map<string, Set<number>>> {
-    const out = new Map<string, Set<number>>();
-    for (const f of files) {
-      const { patch } = await host.call("git_patch", { worktree: row.worktree, baseSha, headSha, path: f.path, oldPath: f.oldPath }, hostOptions(row));
-      const lines = new Set<number>();
-      let next = 0;
-      for (const l of patch.split("\n")) {
-        const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(l);
-        if (hunk !== null) next = Number(hunk[1]);
-        else if (next > 0 && (l.startsWith("+") || l.startsWith(" "))) lines.add(next++);
-      }
-      out.set(f.path, lines);
-    }
-    return out;
-  }
-
-  async function completeRound(reviewId: string, round: number, text: string | null, error: string | null): Promise<void> {
-    const row = q.review.get(reviewId);
-    const r = q.round.get(reviewId, round);
-    if (row === undefined || r === undefined || r.status !== "running") return;
-    let files: ChangedFile[] = [];
-    let posted = false;
-    /** Whether the reviewer said this round's code touches a request path. */
-    let perfAsked: { needed: boolean; why: string } | null = null;
-    try {
-      if (error !== null || text === null) throw new Error(error ?? "the reviewer returned nothing");
-      const reply = parseAiReply(text);
-      perfAsked = reply.perf ?? null;
-      const now = Date.now();
-      // What this round decided about the open findings.
-      const open = new Map(q.findings.all(reviewId).filter((f) => f.status === "open").map((f) => [f.id, f]));
-      const resolved: { title: string; status: "fixed" | "obsolete"; note: string }[] = [];
-      for (const prev of reply.previous) {
-        const f = open.get(prev.id);
-        if (f === undefined || (prev.status !== "fixed" && prev.status !== "obsolete")) continue;
-        q.setFindingStatus.run(prev.status, prev.note, now, f.id);
-        // Scored against the round that raised it: a finding later fixed was worth raising.
-        emitOutcome(`${reviewId}:round:${f.round}`, `finding_${prev.status}`, 1, `${f.severity} ${f.path}:${f.line} ${f.title}`);
-        open.delete(f.id);
-        resolved.push({ title: f.title, status: prev.status, note: prev.note });
-      }
-      // NITs are judged and closed like the rest, but only findings above a NIT keep a PR in review.
-      const stillOpen = [...open.values()].filter((f) => isHighValue(f.severity)).map((f) => ({ title: f.title, severity: f.severity }));
-      // New findings, anchored to the diff this round reviewed.
-      files = (await host.call("git_files", { worktree: row.worktree, baseSha: r.base_sha, headSha: r.head_sha }, hostOptions(row))).files;
-      const findings = toPosted(files, reply.findings);
-      const counts = Object.fromEntries(AI_LABELS.map((l) => [l, 0])) as Record<AiLabel, number>;
-      for (const f of findings) counts[f.severity as AiLabel]++;
-      const newHigh = findings.filter((f) => isHighValue(f.severity)).length;
-      const high = newHigh + stillOpen.length;
-      const mine = isMine(row);
-      const next = mine ? "The author's agent picks up this feedback next." : undefined;
-      const { url: reviewUrl, inline } = await submitFindings(row, r.base_sha, r.head_sha, files, findings, round, (offDiff) =>
-        reviewBody({ round, read: reply.read, summary: reply.summary, counts, resolved, stillOpen, nits: [], offDiff, handoff: !mine && high === 0, ...(next === undefined ? {} : { next }) }),
-      );
-      for (const f of findings) q.insertFinding.run(newId(), reviewId, round, f.path, f.line, f.startLine, f.severity, f.title, f.body, f.suggestion, inline.includes(f) ? 1 : 0, now, "review");
-      q.setRoundModel.run(`${usedLane(r).providerId || defaultProvider}:${usedLane(r).model.trim()}`, reviewId, round);
-      q.setRoundPosted.run(reply.summary, high, reviewUrl, text.slice(0, 200_000), Date.now(), reviewId, round);
-      void slackReply(reviewId, roundReply({ round, counts, findings, reviewUrl }));
-      recordJob({
-        jobId: `${reviewId}:round:${round}`, stage: "ai_review", row, lane: usedLane(r), threadId: q.aiReviewer.get(reviewId)?.thread_id ?? null, startedAt: r.started_at,
-        status: "ok", reply: text, round,
-        result: { kind: roundKind(r), findings: findings.length, high, counts, inline: inline.length, resolved: resolved.length, stillOpen: stillOpen.length, reviewUrl, read: reply.read, perf: reply.perf ?? null, prBody: clipText(withNeedsYou(row.body ?? "", null), 6_000) },
-      });
-      emitOutcome(`${reviewId}:round:${round}`, "high_value_findings", high);
-      await resolveFindingThreads(row, r.head_sha).catch((cause: unknown) => bb.log.warn(`resolving threads on ${prLabel(row)}: ${errorMessage(cause)}`));
-      posted = true;
-    } catch (cause) {
-      q.setRoundStatus.run("failed", errorMessage(cause), Date.now(), reviewId, round);
-      recordJob({ jobId: `${reviewId}:round:${round}`, stage: "ai_review", row, lane: reviewerLane, threadId: q.aiReviewer.get(reviewId)?.thread_id ?? null, startedAt: r.started_at, status: "failed", error: errorMessage(cause), reply: text, round });
-      bb.log.warn(`round ${round} of ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-    publish(reviewId, "board");
-    if (posted) {
-      settlingRounds.add(reviewId);
-      try {
-        // You took the PR over while the round ran: it is posted, and what follows it (a perf turn, a fix) waits until you hand the PR back.
-        if (q.pipeline.get(reviewId)?.taken_at != null) bb.log.info(`round ${round} of ${prLabel(row)} is posted; its next step waits for the hand-back`);
-        // A card you moved out of AI review stays where you put it; the round still counts as a review of this head.
-        else if (q.pipeline.get(reviewId)?.stage !== "ai_review") q.setReviewedHead.run(r.head_sha, reviewId);
-        else if (!(await startPerf(row, requireRound(reviewId, round), files, perfAsked))) await afterRound(row, round);
-      } catch (cause) {
-        bb.log.warn(`after round ${round} of ${prLabel(row)}: ${errorMessage(cause)}`);
-      } finally {
-        settlingRounds.delete(reviewId);
-      }
-    }
-    pumpRounds();
-  }
-
-  const requireRound = (reviewId: string, round: number): RoundRow => {
-    const r = q.round.get(reviewId, round);
-    if (r === undefined) throw new Error(`round ${round} of ${reviewId} is gone`);
-    return r;
-  };
-
-  /**
-   * The perf turn of a round. It runs when the repository says the code is on a
-   * request path (a changed file sits under a directory whose AGENTS.md has a
-   * Performance section) or when the reviewer, who has just read the diff, says
-   * so. No list of paths is kept here. The reviewer thread then reviews cost
-   * with the repository's perf skills and measures when the code does not
-   * settle it. Returns false when no perf turn is due.
-   */
-  async function startPerf(row: ReviewRow, r: RoundRow, files: ChangedFile[], asked: { needed: boolean; why: string } | null): Promise<boolean> {
-    if (!perfReview || r.perf !== null) return false;
-    const jobId = `${row.id}:perf:${r.round}`;
-    try {
-      const paths = await roundPaths(row, r, files);
-      const map = repoSkills(factoryFiles.skills, row.owner, row.repo);
-      const skills = await stageSkills(row, "perf", paths, jobId);
-      const why = perfReason(skills.found, paths, asked);
-      if (why === null) {
-        jobSkills.delete(jobId);
-        return false;
-      }
-      q.setRoundPerf.run("running", null, row.id, r.round);
-      const prompt = perfPrompt(factoryFiles, { owner: row.owner, repo: row.repo, number: row.number, baseSha: r.base_sha, headSha: r.head_sha, why, skills: skills.block, measure: map.measure });
-      noteJobPrompt(jobId, prompt, reviewerLane.intro(row));
-      await laneSend(usedLane(r), row, `perf:${r.round}`, prompt);
-      publish(row.id, "board");
-      return true;
-    } catch (cause) {
-      bb.log.warn(`perf review of ${prLabel(row)}: ${errorMessage(cause)}`);
-      q.setRoundPerf.run("failed", null, row.id, r.round);
-      return false;
-    }
-  }
-
-  async function completePerf(reviewId: string, round: number, text: string | null, error: string | null): Promise<void> {
-    const row = q.review.get(reviewId);
-    const r = q.round.get(reviewId, round);
-    if (row === undefined || r === undefined || r.perf !== "running") return;
-    const jobId = `${reviewId}:perf:${round}`;
-    const threadId = q.aiReviewer.get(reviewId)?.thread_id ?? null;
-    try {
-      if (error !== null || text === null) throw new Error(error ?? "the reviewer returned nothing");
-      const reply = parseAiReply(text);
-      const files = (await host.call("git_files", { worktree: row.worktree, baseSha: r.base_sha, headSha: r.head_sha }, hostOptions(row))).files;
-      const findings = toPosted(files, reply.findings);
-      const counts = Object.fromEntries(AI_LABELS.map((l) => [l, 0])) as Record<AiLabel, number>;
-      for (const f of findings) counts[f.severity as AiLabel]++;
-      const next = findings.length === 0 ? "No cost findings on the request path." : isMine(row) ? "The author's agent picks up this feedback next." : "Posted with this round's review.";
-      const { url, inline } = await submitFindings(
-        row, r.base_sha, r.head_sha, files, findings, round,
-        (offDiff) => reviewBody({ round, perf: true, read: reply.read, summary: reply.summary, counts, resolved: [], stillOpen: [], nits: [], offDiff, handoff: false, next }),
-        true,
-      );
-      const now = Date.now();
-      for (const f of findings) q.insertFinding.run(newId(), reviewId, round, f.path, f.line, f.startLine, f.severity, f.title, f.body, f.suggestion, inline.includes(f) ? 1 : 0, now, "perf");
-      q.setRoundPerf.run("posted", url, reviewId, round);
-      recordJob({ jobId, stage: "perf_review", row, lane: usedLane(r), threadId, status: "ok", reply: text, round, result: { findings: findings.length, counts, inline: inline.length, reviewUrl: url, read: reply.read } });
-      emitOutcome(jobId, "perf_findings", findings.length);
-    } catch (cause) {
-      q.setRoundPerf.run("failed", null, reviewId, round);
-      recordJob({ jobId, stage: "perf_review", row, lane: reviewerLane, threadId, status: "failed", error: errorMessage(cause), reply: text, round });
-      bb.log.warn(`perf review, round ${round} of ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-    publish(reviewId, "board");
-    settlingRounds.add(reviewId);
-    try {
-      // While you have the PR the round's next step waits; the catch-up runs it after the hand-back.
-      if (q.pipeline.get(reviewId)?.taken_at != null) bb.log.info(`perf review of ${prLabel(row)} is posted; its next step waits for the hand-back`);
-      else if (q.pipeline.get(reviewId)?.stage === "ai_review") await afterRound(row, round);
-      else q.setReviewedHead.run(r.head_sha, reviewId);
-    } catch (cause) {
-      bb.log.warn(`after round ${round} of ${prLabel(row)}: ${errorMessage(cause)}`);
-    } finally {
-      settlingRounds.delete(reviewId);
-    }
-    pumpRounds();
-  }
-
-  /** A round (and its perf turn, when one ran) is posted: this head is reviewed. Decide what the loop does next. */
-  async function afterRound(row: ReviewRow, round: number): Promise<void> {
-    const r = requireRound(row.id, round);
-    const all = q.findings.all(row.id);
-    const high = all.filter((f) => f.status === "open" && isHighValue(f.severity)).length;
-    const newHigh = all.filter((f) => f.round === round && isHighValue(f.severity)).length;
-    const prevHigh = q.rounds.all(row.id).filter((x) => x.status === "posted" && x.round < round).at(-1)?.high_value ?? null;
-    q.setRoundHigh.run(high, row.id, round);
-    q.setReviewedHead.run(r.head_sha, row.id);
-    const before = q.pipeline.get(row.id);
-    const loops = (before?.loop_rounds ?? 0) + 1;
-    q.setLoopRounds.run(loops, row.id);
-    if (isMine(row)) return afterMyRound(row, round, high, newHigh, prevHigh);
-    // Someone else's PR waits for its author's push while findings are open and moving. It comes to you once a round
-    // leaves nothing above a nit, a push changed nothing, the loop hits its cap, or it was yours once already.
-    const stalled = prevHigh !== null && newHigh === 0 && high >= prevHigh;
-    const lastLook = roundKind(r) === "full" && round > 1;
-    if (!(high === 0 || stalled || lastLook || loops >= maxRounds || before?.was_ready === 1)) return;
-    const why = high === 0 ? `AI round ${round} found nothing above a nit`
-      : stalled ? `the latest push resolved none of the ${high} open finding${high === 1 ? "" : "s"} and AI round ${round} found nothing new`
-      : `${high} finding${high === 1 ? "" : "s"} above a nit open after AI round ${round}`;
-    return converged(row, why);
-  }
-
-  /** The whole-PR pass with fresh eyes runs at most once after round 1, and only when commits landed since the last whole-PR round. */
-  function needsFullLook(row: ReviewRow): boolean {
-    const fulls = q.rounds.all(row.id).filter((r) => r.status === "posted" && roundKind(r) === "full");
-    return fulls.length < 2 && fulls.at(-1)?.head_sha !== row.head_sha;
-  }
-
-  /**
-   * The loop has nothing more to do at this head. Before the PR is first called
-   * ready: on your own PR one deslop pass, then (for any PR) one whole-PR round
-   * with fresh eyes if commits landed since round 1. After that it is ready.
-   */
-  async function converged(row: ReviewRow, why: string): Promise<void> {
-    const p = q.pipeline.get(row.id);
-    if (p !== undefined && isMine(row)) {
-      // Bots first: wait until they have reviewed this head, then their threads (and the AI review's NITs) get an answer.
-      const until = botsStillReviewing(row, p);
-      if (until !== null) {
-        q.setHold.run(until, why, row.id);
-        setStage(row, "ai_review");
-        setTimeout(() => void advanceFactory(row.id).catch(() => undefined), Math.max(1_000, until - Date.now() + 2_000));
-        return;
-      }
-      await refreshThreads(row).catch(() => undefined);
-      const open = threadsToAnswer(row);
-      if (open.bots + open.nits > 0) {
-        const tried = q.fixRuns.all(row.id).some((r) => r.trigger === "threads" && r.head_before === row.head_sha);
-        // Each push makes the bots review again, so the loop's cap applies here too.
-        if (!tried && p.loop_rounds < maxRounds) return startFixRun(row, "fix", "threads");
-        // A bot's thread is still open and the agent will not run at this head (it answered already, or the loop hit its cap): it is not ready, and it is yours.
-        if (open.bots > 0) {
-          const stuck = tried
-            ? `${open.bots} bot review thread${open.bots === 1 ? " is" : "s are"} still open after the author's agent answered them`
-            : `${why}; ${open.bots} bot review thread${open.bots === 1 ? "" : "s"} not answered`;
-          setStage(row, "human_review", stuck);
-          await letYouKnow(row, q.fixer.get(row.id)?.thread_id, "needs_you", stuck);
-          return;
-        }
-      }
-    }
-    if (p !== undefined && p.was_ready !== 1) {
-      if (isMine(row) && deslopStage && !q.fixRuns.all(row.id).some((r) => r.kind === "deslop")) return startFixRun(row, "deslop", "converged");
-      if (needsFullLook(row)) {
-        q.setWantFull.run(1, row.id);
-        setStage(row, "ai_review");
-        void advanceFactory(row.id, true).catch(() => undefined);
-        return;
-      }
-    }
-    return ready(row, why);
-  }
-
-  /**
-   * Ready for you: the reviewed head is the current head. The factory stops
-   * here; it never marks the PR ready on GitHub and never requests reviewers.
-   * Your own PR waits in Babysit with its CI babysat (or in Needs you, when the
-   * author's agent left questions); someone else's waits in Your review.
-   */
-  async function ready(row: ReviewRow, why: string): Promise<void> {
-    const again = q.pipeline.get(row.id)?.was_ready === 1;
-    q.setWasReady.run(row.id);
-    const event: FactoryEvent = again ? "ready_again" : "ready_for_you";
-    if (!isMine(row)) {
-      setStage(row, "human_review", why);
-      await letYouKnow(row, q.aiReviewer.get(row.id)?.thread_id, event, why);
-      return;
-    }
-    // Questions the author's agent asked since you last answered still wait on you.
-    const runs = q.fixRuns.all(row.id);
-    const since = runs.slice(Math.max(0, runs.map((r) => r.trigger).lastIndexOf("human")));
-    const asks = since.flatMap((r) => toFixRun(r).items).filter((i) => i.verdict === "ASK").length;
-    if (asks > 0) {
-      const withAsks = `${why}; ${asks} question${asks === 1 ? "" : "s"} for you from the author's agent`;
-      setStage(row, "human_review", withAsks);
-      await letYouKnow(row, q.fixer.get(row.id)?.thread_id, "needs_you", withAsks);
-      return;
-    }
-    setStage(row, "babysit", `${why}; reviewed at ${row.head_sha.slice(0, 7)}; CI babysitting`);
-    await letYouKnow(row, q.aiReviewer.get(row.id)?.thread_id, event, `${why}; reviewed at ${row.head_sha.slice(0, 7)}. Request reviewers when you want; CI is babysat meanwhile`);
-    void advanceFactory(row.id).catch(() => undefined);
-  }
-
-  /**
-   * Close the factory's own inline threads for findings a later round marked
-   * fixed or obsolete: a one-line reply saying so, then resolve. Threads you
-   * already resolved, or that are not the factory's, are left alone.
-   */
-  async function resolveFindingThreads(row: ReviewRow, atSha: string): Promise<number> {
-    const closed = q.findings.all(row.id).filter((f) => f.inline === 1 && (f.status === "fixed" || f.status === "obsolete"));
-    if (closed.length === 0) return 0;
-    const threads = await refreshThreads(row);
-    let resolved = 0;
-    for (const f of closed) {
-      // The finding may have come from the round's review or from its perf turn; their threads start with different headers.
-      const headers = [findingHeader(f.severity, f.title, f.round), findingHeader(f.severity, f.title, f.round, true)];
-      const thread = threads.find((t) => !t.isResolved && t.path === f.path && headers.some((h) => (t.comments[0]?.body ?? "").startsWith(h)));
-      const first = thread?.comments[0];
-      if (thread === undefined || first === undefined) continue;
-      const note = (f.note ?? "").trim();
-      try {
-        if (first.databaseId !== null) {
-          const body = `${f.status === "fixed" ? "Fixed" : "No longer applies"} as of ${atSha.slice(0, 10)} (AI review)${note === "" ? "." : `: ${note}`}`;
-          await host.call("gh_reply", { owner: row.owner, repo: row.repo, number: row.number, commentId: first.databaseId, body }, hostOptions(row));
-        }
-        await host.call("gh_resolve", { threadId: thread.id, resolve: true }, hostOptions(row));
-        resolved++;
-      } catch (cause) {
-        bb.log.warn(`resolving ${f.path}:${f.line} on ${prLabel(row)}: ${errorMessage(cause)}`);
-      }
-    }
-    if (resolved > 0) await refreshThreads(row).catch(() => undefined);
-    return resolved;
-  }
-
-  const viewers = new Map<string, string>();
-  async function viewerLogin(row: ReviewRow): Promise<string> {
-    const known = viewers.get(row.host_id);
-    if (known !== undefined) return known;
-    const { login } = await host.call("gh_viewer", {}, hostOptions(row));
-    viewers.set(row.host_id, login);
-    return login;
-  }
-
-  /**
-   * Your own review after the hand-off: not one the factory posted under your
-   * login, and not an empty comment-only review (thread replies, including the
-   * factory's own on threads it resolves). An approval wins and moves the PR to
-   * Babysit through GitHub's state; anything else waits on the author.
-   */
-  async function humanReviewTick(row: ReviewRow, p: PipelineRow): Promise<void> {
-    const login = await viewerLogin(row);
-    const conversation = await host.call("gh_conversation", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
-    q.setConversationCache.run(row.id, JSON.stringify(conversation), Date.now());
-    const mine = conversation.reviews.filter(
-      (r) => r.author === login && !r.body.includes(FACTORY_MARKER) && (r.state !== "COMMENTED" || r.body.trim() !== "") && r.submittedAt !== null && Date.parse(r.submittedAt) > p.entered_at,
-    );
-    if (mine.length === 0 || mine.some((r) => r.state === "APPROVED")) return;
-    setStage(row, "changes_requested");
-  }
-
-  /**
-   * Reviews of your own PR, yours and other people's. Anything a person writes
-   * on it (inline comments included) goes to the author's agent, and what that
-   * agent pushes goes back through the check and a review round. Bots are left
-   * to the next round, and a bare approval asks for nothing. Reviews under your
-   * login made while the agent was working are its own replies and are skipped.
-   */
-  async function myFeedbackTick(row: ReviewRow, p: PipelineRow): Promise<boolean> {
-    const login = await viewerLogin(row);
-    const conversation = await host.call("gh_conversation", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
-    q.setConversationCache.run(row.id, JSON.stringify(conversation), Date.now());
-    const runs = q.fixRuns.all(row.id);
-    if (runs.at(-1)?.status === "running") return false;
-    // What the factory posts under your login: the agent's replies during its runs, and the replies that close findings when a round ends.
-    const windows = [
-      ...runs.map((r) => [r.started_at, (r.finished_at ?? Date.now()) + 2 * 60_000] as const),
-      ...q.rounds.all(row.id).map((r) => [r.started_at, (r.finished_at ?? Date.now()) + 2 * 60_000] as const),
-    ];
-    // New to the author's agent: anything since it last read the comments (a fix run's start), whatever stage the PR was in then.
-    const lastRead = runs.filter((r) => r.kind === "fix").at(-1)?.started_at ?? p.entered_at;
-    const fresh = conversation.reviews.filter((r) => {
-      if (r.body.includes(FACTORY_MARKER) || r.submittedAt === null) return false;
-      const at = Date.parse(r.submittedAt);
-      if (at <= lastRead) return false;
-      if (r.author === login) return !windows.some(([from, to]) => at >= from && at <= to);
-      return !isBot(r.author) && !(r.state === "APPROVED" && r.body.trim() === "");
-    });
-    if (fresh.length === 0) return false;
-    await startFixRun(row, "fix", "human");
-    return true;
-  }
-
-  /** PRs the factory may push to for CI (merge the base in, small fixes): your own, and every PR of a repository whose CI config says "any". */
-  const canAct = (row: ReviewRow) => isMine(row) || repoSkills(factoryFiles.skills, row.owner, row.repo).ci.act === "any";
-  /** The card sits in Babysit (its stage says so, or someone else's PR is approved), so "needs you" on it is about CI and the babysitter may write and clear it. */
-  const sitsInBabysit = (row: ReviewRow) => q.pipeline.get(row.id)?.stage === "babysit" || (githubStage(row) === "babysit" && !isMine(row));
-
-  /**
-   * What CI is waiting on. cause and fixedBy come from the last pass that
-   * found the base branch at fault; pinged holds what you were already told,
-   * so the same cause never pings twice.
-   */
-  interface CiState { head: string; cause: string; fixedBy: number[]; note: string; pinged: string[]; pingedAt: number; checkedAt: number; passedAt: number }
-  const ciState = (p: PipelineRow): CiState | null => parseJson<CiState | null>(p.ci_json ?? "null", null);
-
-  /** Two descriptions of a cause name the same thing when most of their words are shared; passes word the same cause a little differently. */
-  function sameCause(a: string, b: string): boolean {
-    const words = (t: string) => new Set(t.toLowerCase().split(/[^a-z0-9]+/).filter((w) => w.length > 2));
-    const x = words(a);
-    const y = words(b);
-    if (x.size === 0 || y.size === 0) return a === b;
-    let shared = 0;
-    for (const w of x) if (y.has(w)) shared++;
-    return shared / Math.min(x.size, y.size) >= 0.6;
-  }
-
-  /** The first of these pull requests that has merged, if any. */
-  async function mergedFix(row: ReviewRow, numbers: number[]): Promise<number | null> {
-    const [owner, repo] = repoSkills(factoryFiles.skills, row.owner, row.repo).source.split("/");
-    for (const number of numbers.slice(0, 5)) {
-      try {
-        const pr = await host.call("gh_pr", { owner: owner || row.owner, repo: repo || row.repo, number }, hostOptions(row));
-        if (pr.state === "MERGED") return number;
-      } catch (cause) {
-        bb.log.warn(`watching ${row.owner}/${row.repo}#${number} for ${prLabel(row)}: ${errorMessage(cause)}`);
-      }
-    }
-    return null;
-  }
-
-  /**
-   * Tell you about CI, at most once per cause: a cause you were already told
-   * about is not repeated, and neither is a second ping at the same head
-   * within three hours. The card always shows the note.
-   */
-  async function ciPing(row: ReviewRow, key: string, why: string): Promise<void> {
-    const p = q.pipeline.get(row.id);
-    if (p === undefined || p.taken_at !== null) return;
-    const now = Date.now();
-    const ci = ciState(p) ?? { head: row.head_sha, cause: "", fixedBy: [], note: "", pinged: [], pingedAt: 0, checkedAt: 0, passedAt: 0 };
-    if (ci.pinged.some((k) => sameCause(k, key)) || (ci.head === row.head_sha && now - ci.pingedAt < 3 * 3_600_000)) return;
-    q.setCi.run(JSON.stringify({ ...ci, head: row.head_sha, pinged: [...ci.pinged, key].slice(-20), pingedAt: now }), row.id);
-    await letYouKnow(row, q.babysitter.get(row.id)?.thread_id, "needs_you", why);
-  }
-
-  /**
-   * One look at a PR's CI. Without a model: a conflict on a PR the factory may
-   * push to gets the base merged in, and a PR blocked on the base branch gets
-   * it merged in once a pull request that fixes it has landed. Otherwise a
-   * pass runs for failures no earlier pass at this head has seen, when jobs a
-   * pass was waiting on have finished, and every six hours while blocked or
-   * handed to you.
-   */
-  async function babysitTick(row: ReviewRow, p: PipelineRow): Promise<void> {
-    // Until your gh login is known, your PR looks like anyone's; wait rather than babysit it the wrong way.
-    if (authorPipeline && myLogin === null) return;
-    const runs = q.fixRuns.all(row.id);
-    if (runs.at(-1)?.status === "running") return;
-    const card = summarize(row);
-    const act = canAct(row);
-    const inBabysit = sitsInBabysit(row);
-    const conflicting = row.mergeable === "CONFLICTING";
-    const fresh = p.babysit_head !== row.head_sha;
-    const passes = fresh ? 0 : p.babysit_passes;
-    const outcome = fresh ? null : p.babysit_outcome;
-    const now = Date.now();
-    // Checks the babysitter judged expected at this head (opt-in gates) do not count as failing.
-    const expected = parseJson<{ head: string; names: string[] } | null>(p.babysit_expected ?? "null", null);
-    const skip = new Set(expected !== null && expected.head === row.head_sha ? expected.names : []);
-    const failing = card.failingChecks.filter((c) => !skip.has(c.name));
-    const ci = ciState(p);
-    if (!conflicting && failing.length === 0) {
-      // Nothing failing: forget the last failure, so the same check failing again after a re-run gets a pass.
-      const stale = fresh || p.babysit_key !== null || (ci !== null && ci.cause !== "");
-      if (stale) q.setBabysit.run(row.head_sha, null, passes, null, now, row.id);
-      if (ci !== null && ci.cause !== "") q.setCi.run(JSON.stringify({ ...ci, cause: "", fixedBy: [], note: "" }), row.id);
-      if (inBabysit && p.needs_you !== null) q.setNeedsYou.run(null, now, row.id);
-      if (stale || (inBabysit && p.needs_you !== null)) publish(row.id, "board");
-      return;
-    }
-    // A conflict: the base is merged in and resolved, once per head, with no ping.
-    if (conflicting && act && !runs.some((r) => r.kind === "sync" && r.head_before === row.head_sha)) {
-      await startFixRun(row, "sync", `sync:the branch conflicts with ${row.base_ref}`);
-      return;
-    }
-    // Blocked on the base branch: watch the pull requests that would fix it, and bring the base in when one lands.
-    if (!fresh && outcome === "blocked" && ci !== null && ci.fixedBy.length > 0 && now - ci.checkedAt >= 10 * 60_000) {
-      q.setCi.run(JSON.stringify({ ...ci, checkedAt: now }), row.id);
-      const merged = await mergedFix(row, ci.fixedBy);
-      const synced = runs.some((r) => r.kind === "sync" && r.head_before === row.head_sha);
-      if (merged !== null && act && !synced) {
-        await startFixRun(row, "sync", `sync:#${merged}, which fixes ${ci.cause || "the CI failure"}, has merged`);
-        return;
-      }
-      if (merged !== null) await ciPing(row, `merged fix #${merged}`, `#${merged}, which fixes ${ci.cause || "the CI failure"}, has merged; ${row.base_ref} needs merging into this PR's branch`);
-    }
-    if ((q.babysitter.get(row.id)?.job ?? null) !== null) return;
-    // One pass per set of failures at a head: a new failure gets a fresh look.
-    const key = `${conflicting ? "conflict|" : ""}${failing.map((c) => c.name).sort().join("|")}#${failing.length}`;
-    // The jobs a pass was waiting on have finished: look again, even though the failures read the same.
-    const waited = outcome === "waiting" && card.checks.pending === 0;
-    // What stopped a PR may have changed since (a fix landed, a runner came back): a blocked or handed-over PR gets a fresh look every six hours. The same cause does not ping again.
-    const recheck = (outcome === "blocked" || outcome === "needs_human") && now - (ci?.passedAt ?? 0) >= 6 * 3_600_000;
-    if (!fresh && key === p.babysit_key && !waited && !recheck) return;
-    if (passes >= maxPasses) {
-      if (outcome === "needs_human" || outcome === "blocked") return;
-      const why = `CI still failing after ${passes} babysit passes: ${failing.map((c) => c.name).slice(0, 8).join(", ")}`;
-      q.setBabysit.run(row.head_sha, key, passes, "needs_human", now, row.id);
-      if (inBabysit) q.setNeedsYou.run(why, now, row.id);
-      publish(row.id, "board");
-      await ciPing(row, `still failing after ${passes} passes`, why);
-      return;
-    }
-    q.setBabysit.run(row.head_sha, key, passes + 1, "running", now, row.id);
-    publish(row.id, "board");
-    try {
-      // Your own PR's threads share the branch's worktree. Someone else's gets a branch worktree only when a merge or a fix actually starts.
-      if (isMine(row)) await ensureBranchWorktree(row).catch(() => undefined);
-      const jobId = `${row.id}:babysit:${row.head_sha}:${passes + 1}`;
-      const map = repoSkills(factoryFiles.skills, row.owner, row.repo);
-      const skills = await stageSkills(row, "babysit", [], jobId);
-      const sitPrompt = babysitPrompt(factoryFiles, {
-        owner: row.owner, repo: row.repo, number: row.number, headSha: row.head_sha, baseRef: row.base_ref, pass: passes + 1, maxPasses, failing, conflicting,
-        canAct: act, mine: isMine(row), skills: skills.block, guide: map.ci.guide,
-      });
-      noteJobPrompt(jobId, sitPrompt, babysitterLane.intro(row));
-      await laneSend(babysitterLane, row, "babysit", sitPrompt);
-    } catch (cause) {
-      q.setBabysit.run(row.head_sha, key, passes + 1, null, Date.now(), row.id);
-      bb.log.warn(`babysit ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-  }
-
-  async function completeBabysit(reviewId: string, text: string | null, error: string | null): Promise<void> {
-    const row = q.review.get(reviewId);
-    const p = q.pipeline.get(reviewId);
-    if (row === undefined || p === undefined) return;
-    const act = canAct(row);
-    const inBabysit = sitsInBabysit(row);
-    let outcome: string;
-    let detail: string;
-    let cause = "";
-    let jobs: string[] = [];
-    let expected: string[] = [];
-    let fixedBy: number[] = [];
-    try {
-      if (error !== null || text === null) throw new Error(error ?? "no reply");
-      ({ outcome, cause, detail, jobs, expected, fixedBy } = parseBabysitReply(text));
-    } catch (failure) {
-      outcome = "needs_human";
-      detail = `the babysitter failed: ${errorMessage(failure)}`;
-    }
-    // merge_base and fix are only offered where the factory may push; anywhere else they read as a call for you.
-    if ((outcome === "merge_base" || outcome === "fix") && !act) outcome = "needs_human";
-    // The agent gets two tries at CI in a row; then it is yours.
-    const ciTries = [...q.fixRuns.all(reviewId)].reverse().findIndex((r) => !r.trigger.startsWith("ci:"));
-    const triedCi = ciTries === -1 ? q.fixRuns.all(reviewId).length : ciTries;
-    if (outcome === "fix" && triedCi >= 2) {
-      outcome = "needs_human";
-      detail = `CI still fails after ${triedCi} fixes by the agent: ${detail}`;
-    }
-    if (expected.length > 0 && p.babysit_head !== null) {
-      const known = parseJson<{ head: string; names: string[] } | null>(p.babysit_expected ?? "null", null);
-      const names = [...new Set([...(known?.head === p.babysit_head ? known.names : []), ...expected])];
-      q.setBabysitExpected.run(JSON.stringify({ head: p.babysit_head, names }), reviewId);
-      await postBabysitComment(row, `treating ${expected.length} check${expected.length === 1 ? "" : "s"} as expected, not failing`, "Opt-in gates or summary jobs; they need a label or another check, not a code change.", expected.map((n) => `- ${n}`));
-    }
-    // A conflict is merged in wherever the factory may push, whatever the babysitter answered.
-    if (outcome === "needs_human" && act && row.mergeable === "CONFLICTING") {
-      outcome = "merge_base";
-      detail = `the branch conflicts with ${row.base_ref}`;
-    }
-    // A fix that has already landed is not a block: the base only has to come in.
-    if (outcome === "blocked" && fixedBy.length > 0) {
-      const merged = await mergedFix(row, fixedBy);
-      if (merged !== null) {
-        outcome = act ? "merge_base" : "needs_human";
-        detail = `#${merged}, which fixes ${cause || "the failure"}, has merged${act ? "" : `; ${row.base_ref} needs merging into this PR's branch`}`;
-      }
-    }
-    const runsNow = q.fixRuns.all(reviewId);
-    if (outcome === "merge_base" && runsNow.some((r) => r.kind === "sync" && r.head_before === row.head_sha)) {
-      outcome = "needs_human";
-      detail = `${row.base_ref} was already merged into this head once and CI still needs it: ${detail}`;
-    }
-    const now = Date.now();
-    // Another run started while this pass was thinking (a reviewer commented): its merge or fix cannot start now, so the failures get a new pass afterwards.
-    const busy = (runsNow.at(-1)?.status === "running" || p.taken_at !== null) && (outcome === "merge_base" || outcome === "fix");
-    q.setBabysit.run(p.babysit_head, busy ? null : p.babysit_key, p.babysit_passes, busy ? null : outcome, now, reviewId);
-    const sitJob = `${reviewId}:babysit:${p.babysit_head}:${p.babysit_passes}`;
-    recordJob({ jobId: sitJob, stage: "babysit", row, lane: babysitterLane, threadId: q.babysitter.get(reviewId)?.thread_id ?? null, status: error === null ? "ok" : "failed", error, reply: text, result: { outcome, cause, detail, fixedBy } });
-    emitOutcome(sitJob, "babysit_outcome", outcome, detail);
-    const refs = fixedBy.map((n) => `#${n}`).join(", ");
-    const note = outcome === "blocked"
-      ? fixedBy.length > 0 ? `blocked on ${cause || "the base branch"}: ${refs} would fix it and ${fixedBy.length === 1 ? "is" : "are"} not merged` : `blocked on ${cause || "the base branch"}: ${row.base_ref} fails the same way and no fix is open`
-      : outcome === "needs_human" ? detail : "";
-    const prev = ciState(q.pipeline.get(reviewId) ?? p);
-    q.setCi.run(JSON.stringify({
-      head: prev?.head ?? "", cause: outcome === "blocked" || outcome === "needs_human" ? cause : "", fixedBy: outcome === "blocked" ? fixedBy : [], note,
-      pinged: prev?.pinged ?? [], pingedAt: prev?.pingedAt ?? 0, checkedAt: now, passedAt: now,
-    }), reviewId);
-    if (outcome === "rerun") {
-      const named = jobs.length > 0 ? jobs : summarize(row).failingChecks.map((c) => c.name);
-      await postBabysitComment(row, `re-ran ${named.length} failed job${named.length === 1 ? "" : "s"}`, detail, named.map((j) => `- ${j}`));
-    }
-    if (busy) {
-      publish(reviewId, "board");
-      return;
-    }
-    if (outcome === "merge_base") void startFixRun(row, "sync", `sync:${detail.replace(/\.$/, "") || `CI needs the latest ${row.base_ref}`}`).catch(() => undefined);
-    if (outcome === "fix") {
-      await postBabysitComment(row, "an agent is fixing a CI failure the PR causes", detail, jobs.map((j) => `- ${j}`));
-      void startFixRun(row, "fix", `ci:${detail}`).catch(() => undefined);
-    }
-    if (outcome === "blocked") {
-      void slackReply(reviewId, babysitReply(note, detail), "babysit");
-      // A fix exists and is not merged: that is worth one ping, because you may be able to help it land. No fix anywhere: the card says so, quietly.
-      if (fixedBy.length > 0) await ciPing(row, `blocked ${refs}`, `CI is ${note}. ${detail}`);
-    }
-    if (outcome === "needs_human") {
-      if (inBabysit) q.setNeedsYou.run(detail, now, reviewId);
-      await ciPing(row, cause || detail.slice(0, 120), detail);
-    }
-    publish(reviewId, "board");
-  }
-
-  /**
-   * A turn that ends without its reply block is not the end of the job: the
-   * agent stopped to wait on something it started in the background (a remote
-   * build, a test run), and its thread speaks again when that finishes. The job
-   * stays open; if the thread is still idle a few minutes later it is told to
-   * wait in the foreground and finish. After two such turns the job fails as before.
-   */
-  const nudges = new Map<string, number>();
-  function stillWorking(threadId: string, job: string, fence: string, text: string | null, error: string | null, current: () => string | null | undefined): boolean {
-    const key = `${threadId}:${job}`;
-    if (error !== null || hasReply(text, fence)) {
-      nudges.delete(key);
-      return false;
-    }
-    const n = nudges.get(key) ?? 0;
-    if (n >= 2) {
-      nudges.delete(key);
-      return false;
-    }
-    nudges.set(key, n + 1);
-    bb.log.info(`${job} on ${threadId} ended a turn without its ${fence} block; waiting for it to finish (${n + 1}/2)`);
-    setTimeout(() => {
-      void (async () => {
-        if (current() !== job || nudges.get(key) !== n + 1) return;
-        const thread = await bb.sdk.threads.get({ threadId });
-        if (thread.status !== "idle") return;
-        const nudge = `Your last message did not end with the ${fence} block, so the job is not finished. If a build, a test, or anything else you started is still running in the background, wait for it in the foreground until it finishes. Then complete the job and reply with the ${fence} block.`;
-        await bb.sdk.threads.send({ threadId, mode: "auto", input: [{ type: "text", text: nudge, mentions: [] }] });
-      })().catch((cause: unknown) => bb.log.warn(`nudging ${threadId}: ${errorMessage(cause)}`));
-    }, n === 0 ? 3 * 60_000 : 10 * 60_000);
-    return true;
-  }
-
-  /** Route a factory thread's reply; false when the thread is not one of ours. */
-  function factoryThreadDone(threadId: string, text: string | null, error: string | null): boolean {
-    const reviewer = q.aiReviewerByThread.get(threadId);
-    if (reviewer !== undefined) {
-      const job = reviewer.job;
-      if (job !== null && stillWorking(threadId, job, AI_REVIEW_FENCE, text, error, () => q.aiReviewer.get(reviewer.review_id)?.job)) return true;
-      q.setAiReviewerJob.run(null, reviewer.review_id);
-      if (job !== null && job.startsWith("round:")) void completeRound(reviewer.review_id, Number(job.slice("round:".length)), text, error);
-      else if (job !== null && job.startsWith("perf:")) void completePerf(reviewer.review_id, Number(job.slice("perf:".length)), text, error);
-      else pumpRounds();
-      return true;
-    }
-    const checker = q.checkerByThread.get(threadId);
-    if (checker !== undefined) {
-      const job = checker.job;
-      if (job !== null && stillWorking(threadId, job, CHECK_FENCE, text, error, () => q.checker.get(checker.review_id)?.job)) return true;
-      q.setCheckerJob.run(null, checker.review_id);
-      if (job !== null && job.startsWith("check:")) void completeCheck(checker.review_id, Number(job.slice("check:".length)), text, error);
-      return true;
-    }
-    const fixer = q.fixerByThread.get(threadId);
-    if (fixer !== undefined) {
-      const job = fixer.job;
-      if (job !== null && stillWorking(threadId, job, FIX_FENCE, text, error, () => q.fixer.get(fixer.review_id)?.job)) return true;
-      q.setFixerJob.run(null, fixer.review_id);
-      if (job !== null && job.startsWith("fix:")) void completeFixRun(fixer.review_id, Number(job.slice("fix:".length)), text, error);
-      return true;
-    }
-    const sitter = q.babysitterByThread.get(threadId);
-    if (sitter !== undefined) {
-      const job = sitter.job;
-      if (job !== null && stillWorking(threadId, job, BABYSIT_FENCE, text, error, () => q.babysitter.get(sitter.review_id)?.job)) return true;
-      q.setBabysitterJob.run(null, sitter.review_id);
-      if (job === "babysit") void completeBabysit(sitter.review_id, text, error);
-      return true;
-    }
-    const learn = q.learnJobByThread.get(threadId);
-    if (learn !== undefined) {
-      if (stillWorking(threadId, "learn", LEARN_FENCE, text, error, () => (q.learnJob.get(learn.review_id)?.status === "running" ? "learn" : null))) return true;
-      void completeLearn(learn.review_id, text, error);
-      return true;
-    }
-    return false;
-  }
-
-  // Across a plugin reload: a round whose thread is no longer working lost its
-  // reply and goes back on the queue; a babysit pass that lost its reply is
-  // forgotten, so the next sync looks again.
-  void (async () => {
-    const working = async (threadId: string) => {
-      try {
-        const thread = await bb.sdk.threads.get({ threadId });
-        return thread.status !== "idle" && thread.archivedAt === null && thread.deletedAt === null;
-      } catch {
-        return false;
-      }
-    };
-    for (const r of q.roundsByStatus.all("running")) {
-      const reviewer = q.aiReviewer.get(r.review_id);
-      if (reviewer?.job === `round:${r.round}` && (await working(reviewer.thread_id))) continue;
-      q.setAiReviewerJob.run(null, r.review_id);
-      q.insertRound.run(r.review_id, r.round, r.base_sha, r.head_sha, Date.now(), roundKind(r));
-    }
-    // A perf turn whose thread stopped without a reply is dropped; the round it belongs to is already posted.
-    for (const r of q.roundsByStatus.all("posted").filter((x) => x.perf === "running")) {
-      const reviewer = q.aiReviewer.get(r.review_id);
-      if (reviewer?.job === `perf:${r.round}` && (await working(reviewer.thread_id))) continue;
-      q.setAiReviewerJob.run(null, r.review_id);
-      q.setRoundPerf.run("failed", null, r.review_id, r.round);
-    }
-    // A run of the author's agent whose thread (the agent's, or the check's) stopped without a reply goes back to you.
-    for (const r of q.runningFixRuns.all()) {
-      const checking = r.phase === "check";
-      const lane = checking ? q.checker.get(r.review_id) : q.fixer.get(r.review_id);
-      if (lane?.job === `${checking ? "check" : "fix"}:${r.run}` && (await working(lane.thread_id))) continue;
-      if (checking) q.setCheckerJob.run(null, r.review_id);
-      else q.setFixerJob.run(null, r.review_id);
-      const row = q.review.get(r.review_id);
-      if (row !== undefined) await failFixRun(row, r.run, "its thread stopped before it replied (plugin reload?)");
-    }
-    for (const sitter of q.babysittersWithJob.all()) {
-      if (await working(sitter.thread_id)) continue;
-      q.setBabysitterJob.run(null, sitter.review_id);
-      const p = q.pipeline.get(sitter.review_id);
-      if (p !== undefined) q.setBabysit.run(p.babysit_head, null, p.babysit_passes, null, Date.now(), sitter.review_id);
-    }
-    pumpRounds();
-  })();
-
-  // -- the author's agent: your own PRs ----------------------------------------
-  //
-  // On a PR you wrote, each AI round is followed by the author's agent: it
-  // pulls the feedback fresh, judges it (FIX, SKIP, ASK), and commits fixes
-  // without pushing. A check with fresh context then argues against each
-  // commit; what it rejects goes back to the agent once, and a second rejection
-  // comes to you with nothing pushed. When the check passes the agent pushes
-  // and replies on the threads, and its push starts the next round. When the
-  // rounds first converge it deslops the diff once, through the same check.
-  // A reviewer's comments on the PR, and yours, go back to it the same way. It
-  // is one thread per PR, working in the worktree that has the PR's branch.
-
-  /** Where the author's agent works for each PR: the branch's worktree and the remote it pushes to. */
-  const fixerTargets = new Map<string, { worktree: string; remote: string; baseRemote: string }>();
-  const fixerLane: Lane = {
-    title: "author's agent",
-    intro: (row) => {
-      const target = fixerTargets.get(row.id);
-      return fixerIntro({ owner: row.owner, repo: row.repo, number: row.number, title: row.title, headRef: row.head_ref, worktree: target?.worktree ?? row.worktree, remote: target?.remote ?? "origin", mine: isMine(row) });
+  const factory = createFactory(db, {
+    bb,
+    host: host as unknown as Parameters<typeof createFactory>[1]["host"],
+    factoryFiles,
+    settings: {
+      config: {
+        maxRounds: Math.max(1, Math.round(aiReviewMaxRounds)),
+        settleMs: Math.max(0, aiReviewSettleMinutes) * 60_000,
+        botSettleMs: Math.max(0, botSettleMinutes) * 60_000,
+        startDelayMs: Math.max(0, startDelaySeconds) * 1_000,
+        maxBabysitPasses: Math.max(1, Math.round(babysitMaxPasses)),
+        perfReview,
+        deslopStage,
+        checkCommits,
+        authorPipeline,
+      },
+      defaultProvider,
+      hideSeatThreads,
+      threadSection,
+      worktreesDir,
+      autoAiReview,
+      aiReviewProvider,
+      aiReviewModel,
+      aiReviewConcurrency,
+      aiReviewSkills,
+      aiReviewEmpirical,
+      factoryReasoning,
+      finalPassProvider,
+      finalPassModel,
+      finalPassReasoning,
+      babysitProvider,
+      babysitModel,
+      babysitReasoning,
+      fixerProvider,
+      fixerModel,
+      checkModel,
+      deslopModel,
+      takeoverIdleMinutes,
+      needsYouInDescription,
+      reviewBots,
+      slackWebhookUrl,
+      slackMention,
+      eventWebhookUrl,
+      eventWebhookSecret,
     },
-    providerId: fixerProvider.trim(),
-    model: fixerModel,
-    ...reasoning(factoryReasoning),
-    writes: true,
-    // Its rules are in the intro; a changed rule replaces the thread so it takes effect.
-    replaceOnIntroChange: true,
-    visible: false,
-    workspace: (row) => fixerTargets.get(row.id)?.worktree ?? null,
-    get: (id) => q.fixer.get(id),
-    upsert: (id, threadId, providerId, environmentId, createdAt, introHash) => { q.upsertFixer.run(id, threadId, providerId, environmentId, createdAt, introHash); },
-    setJob: (job, id) => { q.setFixerJob.run(job, id); },
-    remove: (id) => { q.deleteFixer.run(id); },
-  };
-  /**
-   * The check of the author's agent's commits: a new thread for every check
-   * (fresh context), in the branch's worktree, where the unpushed commits are.
-   * Its rows live in the table the old final check's reviewer used.
-   */
-  const checkerLane: Lane = {
-    title: "check",
-    intro: (row) => checkerIntro({ owner: row.owner, repo: row.repo, number: row.number, title: row.title, worktree: fixerTargets.get(row.id)?.worktree ?? row.worktree }),
-    providerId: aiReviewProvider.trim(),
-    model: checkModel,
-    writes: true,
-    ...reasoning(factoryReasoning),
-    replaceOnIntroChange: false,
-    visible: false,
-    workspace: (row) => fixerTargets.get(row.id)?.worktree ?? null,
-    get: (id) => q.checker.get(id),
-    upsert: (id, threadId, providerId, environmentId, createdAt, introHash) => { q.upsertChecker.run(id, threadId, providerId, environmentId, createdAt, introHash); },
-    setJob: (job, id) => { q.setCheckerJob.run(job, id); },
-    remove: (id) => { q.deleteChecker.run(id); },
-  };
-  /** Which prompt a run of the author's agent was, for telemetry. */
-  const fixStage = (r: FixRunRow | undefined) => (r?.kind === "deslop" ? "deslop" : r?.kind === "sync" ? "sync" : r?.trigger.startsWith("ci:") ? "ci_fix" : "fix");
-  /** The checks failing now, less the ones the babysitter judged expected at this head. */
-  function ciFailing(row: ReviewRow): { name: string; url: string | null }[] {
-    const expected = parseJson<{ head: string; names: string[] } | null>(q.pipeline.get(row.id)?.babysit_expected ?? "null", null);
-    const skip = new Set(expected?.head === row.head_sha ? expected.names : []);
-    return summarize(row).failingChecks.filter((c) => !skip.has(c.name));
-  }
-  /** Deslop turns run in the author's agent's thread, on their own model. */
-  const deslopLane: Lane = { ...fixerLane, model: deslopModel.trim() || fixerModel };
-  const fixRunLane = (kind: string | undefined) => (kind === "deslop" ? deslopLane : fixerLane);
-
-  /** Your gh login, learned once from the primary machine; a PR it authored runs the author's pipeline. */
-  let myLogin: string | null = null;
-  async function learnMyLogin(attempt = 0): Promise<void> {
-    try {
-      const hostId = await primaryHostId();
-      const { login } = await host.call("gh_viewer", {}, { hostId });
-      viewers.set(hostId, login);
-      myLogin = login;
-      for (const row of q.reviews.all()) publish(row.id, "board");
-      void anchorSweep();
-    } catch (cause) {
-      if (attempt < 10) setTimeout(() => void learnMyLogin(attempt + 1), 1000 * (attempt + 1));
-      else bb.log.warn(`could not learn your gh login: ${errorMessage(cause)}`);
-    }
-  }
-  setTimeout(() => void learnMyLogin(), 0);
-
-  function isMine(row: ReviewRow): boolean {
-    return authorPipeline && myLogin !== null && row.author === myLogin;
-  }
-
-  function toFixRun(r: FixRunRow): FixRun {
-    return {
-      run: r.run,
-      kind: r.kind,
-      trigger: r.trigger,
-      status: r.status,
-      summary: r.summary,
-      items: parseJson<FixRun["items"]>(r.items_json, []),
-      error: r.error,
-      headBefore: r.head_before,
-      headAfter: r.head_after,
-      threadId: q.fixer.get(r.review_id)?.thread_id ?? null,
-      phase: r.status === "running" ? r.phase : null,
-      check: parseJson<FixRun["check"]>(r.check_json, null),
-      startedAt: r.started_at,
-      finishedAt: r.finished_at,
-    };
-  }
-
-  function fixSummary(row: ReviewRow): NonNullable<ReviewSummary["factory"]>["fix"] {
-    const last = q.fixRuns.all(row.id).at(-1);
-    if (last === undefined) return null;
-    const items = parseJson<FixRun["items"]>(last.items_json, []);
-    const count = (v: string) => items.filter((i) => i.verdict === v).length;
-    const rejected = parseJson<FixRun["check"]>(last.check_json, null)?.verdicts.filter((v) => v.verdict === "REJECT").length ?? 0;
-    return { run: last.run, kind: last.kind, status: last.status, phase: last.status === "running" ? last.phase : null, rejected, fix: count("FIX"), skip: count("SKIP"), ask: count("ASK") };
-  }
-
-  /** The worktree with your PR's branch checked out (found or created) and its push remote; every thread of your PR works there. */
-  async function ensureBranchWorktree(row: ReviewRow): Promise<{ worktree: string; remote: string; baseRemote: string }> {
-    const known = fixerTargets.get(row.id);
-    if (known !== undefined) return known;
-    const pr = await host.call("gh_pr", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
-    if (pr.headOwner === null || pr.headRepo === null) throw new Error("GitHub did not say which repository the PR's branch lives in");
-    const target = await host.call(
-      "branch_worktree",
-      { repoPath: row.repo_path, branch: row.head_ref, headOwner: pr.headOwner, headRepo: pr.headRepo, baseOwner: row.owner, baseRepo: row.repo, worktreesDir: worktreesDir.trim(), key: `${row.owner}__${row.repo}__${row.number}` },
-      { ...hostOptions(row), timeoutMs: 5 * 60_000 },
-    );
-    const resolved = { worktree: target.worktree, remote: target.remote, baseRemote: target.baseRemote };
-    fixerTargets.set(row.id, resolved);
-    return resolved;
-  }
-
-  /**
-   * The thread that keeps your PR's folder in the sidebar. bb folds threads into
-   * a folder only when two or more visible ones share a worktree environment,
-   * and agent threads come, go, and get archived; this one stays. It is also a
-   * place to talk to an agent on the PR's branch. One short turn on the
-   * babysitter's model creates it.
-   */
-  async function ensurePrAnchor(row: ReviewRow, environmentId: string, worktree: string): Promise<void> {
-    const key = `anchor:${worktree}`;
-    const known = q.sharedEnv.get(key)?.environment_id ?? null;
-    if (known !== null) {
-      const alive = await bb.sdk.threads.get({ threadId: known }).then((t) => t.archivedAt === null && t.deletedAt === null, () => false);
-      if (alive) return;
-    }
-    const thread = await bb.sdk.threads.spawn({
-      projectId: await chatProjectId(row),
-      environment: { type: "reuse", environmentId },
-      providerId: fixerProvider.trim() || defaultProvider,
-      ...(fixerModel.trim() !== "" ? { model: fixerModel.trim() } : {}),
-      title: `#${row.number} · PR`,
-      sectionId: await sectionId(),
-      visibility: "hidden",
-      input: [{ type: "text", text: `This thread holds the Review Desk folder for ${prLabel(row)}: "${row.title}" (${row.url}). Its worktree is ${worktree}, on the PR's branch; ask here about the PR. Reply with only: ok`, mentions: [] }],
-    });
-    q.setSharedEnv.run(key, thread.id);
-    // Its one-word reply is not news.
-    setTimeout(() => void bb.sdk.threads.markRead({ threadId: thread.id }).catch(() => undefined), 90_000);
-  }
-
-  /** After a restart: every PR of yours whose worktree environment is known keeps its folder thread. */
-  async function anchorSweep(): Promise<void> {
-    for (const row of q.reviews.all()) {
-      if (row.state !== "OPEN" || !isMine(row) || q.pipeline.get(row.id) === undefined) continue;
-      try {
-        const target = await ensureBranchWorktree(row);
-        const environmentId = q.sharedEnv.get(`path:${target.worktree}`)?.environment_id;
-        if (environmentId !== undefined) await ensurePrAnchor(row, environmentId, target.worktree);
-      } catch (cause) {
-        bb.log.warn(`folder thread for ${prLabel(row)}: ${errorMessage(cause)}`);
-      }
-    }
-  }
-
-  /**
-   * Start the author's agent on a fix (after a round, or after your comments),
-   * the deslop pass, or a sync (bring the base branch in, resolving conflicts;
-   * the trigger then says why). A sync leaves the PR in Babysit.
-   */
-  async function startFixRun(row: ReviewRow, kind: "fix" | "deslop" | "sync", trigger: string): Promise<void> {
-    // You have the PR: nothing writes to its branch until you hand it back.
-    if (q.pipeline.get(row.id)?.taken_at != null) return;
-    if (q.fixRuns.all(row.id).at(-1)?.status === "running") return;
-    // Look before writing: work in your worktree that the factory did not do means you picked the PR up.
-    const where = await ensureBranchWorktree(row).catch(() => undefined);
-    if (where !== undefined && !where.worktree.endsWith("__branch") && (await worktreeTick(row))) return;
-    // The look took a moment: someone may have taken the PR, or another run may have started, meanwhile.
-    if (q.pipeline.get(row.id)?.taken_at != null || q.fixRuns.all(row.id).at(-1)?.status === "running") return;
-    const run = (q.fixRuns.all(row.id).at(-1)?.run ?? 0) + 1;
-    // A sync pushes its merge itself; every other run commits first and pushes after the check.
-    q.insertFixRun.run(row.id, run, kind, trigger, row.head_sha, Date.now(), kind === "sync" ? null : "work");
-    // You asked for this run (the board, the CLI, or Slack): the round cap counts from here.
-    if (trigger === "manual") q.setLoopRounds.run(0, row.id);
-    // A merge of the base and a CI fix are babysitting: the card stays in its column.
-    if (kind !== "sync" && !trigger.startsWith("ci:")) setStage(row, "fixing");
-    try {
-      const target = await ensureBranchWorktree(row);
-      const last = q.rounds.all(row.id).filter((r) => r.status === "posted").at(-1);
-      const jobId = `${row.id}:fix:${run}`;
-      const pr = { owner: row.owner, repo: row.repo, number: row.number, baseSha: row.base_sha, headSha: row.head_sha };
-      let prompt: string;
-      if (kind === "sync") {
-        // A run that failed (rejected by the check, stopped, lost to a reload) may have left commits in the worktree. A merge on top would push them unchecked.
-        const local = await host.call("git_range", { worktree: target.worktree, from: row.head_sha, to: "HEAD" }, hostOptions(row));
-        if (local.commits.length > 0) throw new Error(`${local.commits.length} unpushed commit${local.commits.length === 1 ? "" : "s"} in ${target.worktree} (${local.commits.map((c) => c.sha.slice(0, 10)).join(", ")}); push or drop them before the base is merged`);
-      }
-      if (kind === "sync") prompt = syncPrompt({ owner: row.owner, repo: row.repo, number: row.number, baseRef: row.base_ref, baseRemote: target.baseRemote, reason: trigger.replace(/^sync:/, "") });
-      else {
-        const skills = (await stageSkills(row, "fix", [], jobId)).block;
-        prompt = kind === "deslop"
-          ? deslopPrompt(factoryFiles, { ...pr, skills })
-          : trigger.startsWith("ci:")
-          ? ciFixPrompt(factoryFiles, { ...pr, skills, diagnosis: trigger.slice(3), failing: ciFailing(row) })
-          : fixPrompt(factoryFiles, {
-              ...pr,
-              skills,
-              source: trigger === "human" ? "a reviewer's comments on the PR" : trigger === "threads" ? "the bot reviews and the AI review's NITs that are still open" : trigger.startsWith("round:") ? `AI review round ${last?.round ?? 0}` : "your request",
-              reviewUrl: trigger.startsWith("round:") ? last?.review_url ?? null : null,
-            });
-      }
-      noteJobPrompt(jobId, prompt, fixerLane.intro(row));
-      await laneSend(fixRunLane(kind), row, `fix:${run}`, prompt);
-      // An environment bb made for this worktree before Review Desk tracked it is recorded and named now.
-      const environmentId = q.fixer.get(row.id)?.environment_id ?? null;
-      if (environmentId !== null && q.sharedEnv.get(`path:${target.worktree}`) === undefined) {
-        q.setSharedEnv.run(`path:${target.worktree}`, environmentId);
-        await bb.sdk.environments.update({ environmentId, name: `#${row.number} · ${row.title}`.slice(0, 60) }).catch(() => undefined);
-      }
-      if (environmentId !== null) void ensurePrAnchor(row, environmentId, target.worktree).catch((cause: unknown) => bb.log.warn(`folder thread for ${prLabel(row)}: ${errorMessage(cause)}`));
-      // The thread is visible: title it by PR and job so it reads in the sidebar.
-      const threadId = q.fixer.get(row.id)?.thread_id;
-      if (threadId !== undefined) await bb.sdk.threads.update({ threadId, title: `#${row.number} · ${kind === "deslop" ? "Deslop" : kind === "sync" ? `Merging ${row.base_ref}` : "Fixing"}` }).catch(() => undefined);
-      slackFixRun(row, run);
-      publish(row.id, "board");
-    } catch (cause) {
-      await failFixRun(row, run, errorMessage(cause));
-    }
-  }
-
-  /** The author's agent's run in the PR's Slack thread, one message edited from working to done. */
-  function slackFixRun(row: ReviewRow, run: number): void {
-    const r = q.fixRun.get(row.id, run);
-    if (r !== undefined) void slackReply(row.id, fixRunReply(toFixRun(r), row.number), `fix:${run}`);
-  }
-
-  async function failFixRun(row: ReviewRow, run: number, message: string): Promise<void> {
-    q.setFixRunFailed.run(message, Date.now(), row.id, run);
-    slackFixRun(row, run);
-    const failed = q.fixRun.get(row.id, run);
-    recordJob({ jobId: `${row.id}:fix:${run}`, stage: fixStage(failed), row, lane: fixRunLane(failed?.kind), threadId: q.fixer.get(row.id)?.thread_id ?? null, startedAt: failed?.started_at, status: "failed", error: message, run });
-    // What a failed run left in the worktree is the factory's doing, not you picking the PR up.
-    void notYours(row);
-    // Stopped because you took the PR over: nothing to tell you, and the run starts again at the hand-back.
-    if (message === TAKEN_STOP) {
-      publish(row.id, "board");
-      return;
-    }
-    const why = `the agent stopped: ${message.slice(0, 300)}`;
-    // A failed merge of the base or CI fix leaves the card in its column; the rest of the loop cannot go on without you.
-    if (failed?.kind === "sync" || failed?.trigger.startsWith("ci:")) {
-      if (sitsInBabysit(row)) q.setNeedsYou.run(why, Date.now(), row.id);
-      publish(row.id, "board");
-      await ciPing(row, `${failed.kind} run failed: ${message.slice(0, 80)}`, why);
-      return;
-    }
-    setStage(row, "human_review", why);
-    await letYouKnow(row, q.fixer.get(row.id)?.thread_id, "needs_you", why);
-  }
-
-  async function completeFixRun(reviewId: string, run: number, text: string | null, error: string | null): Promise<void> {
-    const row = q.review.get(reviewId);
-    const r = q.fixRun.get(reviewId, run);
-    if (row === undefined || r === undefined || r.status !== "running") return;
-    let reply: ReturnType<typeof parseFixReply>;
-    try {
-      if (error !== null || text === null) throw new Error(error ?? "the author's agent returned nothing");
-      reply = parseFixReply(text);
-    } catch (cause) {
-      await failFixRun(row, run, errorMessage(cause));
-      return;
-    }
-    // A sync and the publish step end here.
-    if (r.phase !== "work" && r.phase !== "revise") return finishFixRun(row, r, reply, text);
-    // The commits are local. Nothing is pushed until the check has read them.
-    q.setFixRunWork.run(reply.head || null, reply.summary, JSON.stringify(reply.items), reviewId, run);
-    let commits: { sha: string; title: string }[] = [];
-    try {
-      const target = await ensureBranchWorktree(row);
-      commits = (await host.call("git_range", { worktree: target.worktree, from: r.head_before, to: "HEAD" }, hostOptions(row))).commits;
-    } catch (cause) {
-      bb.log.warn(`commits of run ${run} on ${prLabel(row)}: ${errorMessage(cause)}`);
-      // The range could not be read: go by the head the agent reported, so its commits are still checked.
-      if (reply.head !== "" && !r.head_before.startsWith(reply.head) && !reply.head.startsWith(r.head_before)) commits = [{ sha: reply.head, title: "" }];
-    }
-    const current = q.fixRun.get(reviewId, run) ?? r;
-    if (commits.length === 0) {
-      // Nothing to push. A deslop or a CI fix that changed nothing is done; a fix run still owes its replies on the threads.
-      if (r.kind === "deslop" || r.trigger.startsWith("ci:")) return finishFixRun(row, current, reply, text);
-      return publishFixRun(row, current, "none");
-    }
-    // It pushed anyway, or the check is off: go straight to the replies. The next review round still reads these commits.
-    if (reply.pushed || !checkCommits) return publishFixRun(row, current, "unchecked");
-    return startCheck(row, current, commits);
-  }
-
-  /** Start the check on the commits the author's agent left unpushed. A check that cannot start does not hold the push. */
-  async function startCheck(row: ReviewRow, r: FixRunRow, commits: { sha: string; title: string }[]): Promise<void> {
-    q.setFixRunPhase.run("check", row.id, r.run);
-    publish(row.id, "board");
-    const jobId = `${row.id}:check:${r.run}:${r.checks + 1}`;
-    try {
-      const skills = await stageSkills(row, "check", [], jobId);
-      const prompt = checkPrompt(factoryFiles, {
-        owner: row.owner, repo: row.repo, number: row.number, baseSha: row.base_sha, headBefore: r.head_before, head: commits.at(-1)?.sha ?? "HEAD",
-        items: parseJson<FixRun["items"]>(r.items_json, []), skills: skills.block,
-      });
-      // Fresh context means a new thread every time.
-      const old = q.checker.get(row.id);
-      if (old !== undefined) {
-        q.deleteChecker.run(row.id);
-        await bb.sdk.threads.archive({ threadId: old.thread_id }).catch(() => undefined);
-      }
-      noteJobPrompt(jobId, prompt, checkerLane.intro(row));
-      await laneSend(checkerLane, row, `check:${r.run}`, prompt);
-      const threadId = q.checker.get(row.id)?.thread_id;
-      if (threadId !== undefined) await bb.sdk.threads.update({ threadId, title: `#${row.number} · Check` }).catch(() => undefined);
-    } catch (cause) {
-      bb.log.warn(`check of run ${r.run} on ${prLabel(row)} could not start: ${errorMessage(cause)}`);
-      // On your own PR a check that cannot run does not hold the push (a review round reads the commits next). On someone else's, nothing is pushed unchecked.
-      if (isMine(row)) await publishFixRun(row, r, "unchecked");
-      else await failFixRun(row, r.run, `the check could not start, so nothing was pushed: ${errorMessage(cause)}`);
-    }
-  }
-
-  async function completeCheck(reviewId: string, run: number, text: string | null, error: string | null): Promise<void> {
-    const row = q.review.get(reviewId);
-    const r = q.fixRun.get(reviewId, run);
-    if (row === undefined || r === undefined || r.status !== "running" || r.phase !== "check") return;
-    const jobId = `${reviewId}:check:${run}:${r.checks + 1}`;
-    const threadId = q.checker.get(reviewId)?.thread_id ?? null;
-    let verdict: { summary: string; verdicts: CheckVerdict[] };
-    try {
-      if (error !== null || text === null) throw new Error(error ?? "the check returned nothing");
-      verdict = parseCheckReply(text);
-    } catch (cause) {
-      // A check that broke does not hold the push; the next review round reads the commits.
-      recordJob({ jobId, stage: "check", row, lane: checkerLane, threadId, status: "failed", error: errorMessage(cause), reply: text, run });
-      bb.log.warn(`check of run ${run} on ${prLabel(row)}: ${errorMessage(cause)}`);
-      if (isMine(row)) await publishFixRun(row, r, "unchecked");
-      else await failFixRun(row, run, `the check broke, so nothing was pushed: ${errorMessage(cause)}`);
-      return;
-    }
-    q.setFixRunCheck.run(JSON.stringify(verdict), reviewId, run);
-    const rejected = verdict.verdicts.filter((v) => v.verdict === "REJECT");
-    recordJob({ jobId, stage: "check", row, lane: checkerLane, threadId, status: "ok", reply: text, run, result: { attempt: r.checks + 1, commits: verdict.verdicts.length, rejected: rejected.length, verdicts: verdict.verdicts } });
-    emitOutcome(`${reviewId}:fix:${run}`, "check_rejected", rejected.length, rejected.map((v) => `${v.commit.slice(0, 10)}: ${v.reason}`).join(" | ").slice(0, 1_000));
-    if (rejected.length === 0) return publishFixRun(row, r, "passed");
-    if (r.checks === 0) {
-      // Once: the agent revises or drops what was rejected, and the check reads the result.
-      q.setFixRunPhase.run("revise", reviewId, run);
-      publish(reviewId, "board");
-      try {
-        await laneSend(fixRunLane(r.kind), row, `fix:${run}`, revisePrompt(factoryFiles, { rejections: rejected }));
-      } catch (cause) {
-        await failFixRun(row, run, errorMessage(cause));
-      }
-      return;
-    }
-    const worktree = fixerTargets.get(reviewId)?.worktree ?? "the PR branch's worktree";
-    await failFixRun(row, run, `the check rejected ${rejected.length} commit${rejected.length === 1 ? "" : "s"} twice, so nothing was pushed (the commits are local in ${worktree}): ${rejected.map((v) => `${v.commit.slice(0, 10)} ${v.reason}`).join("; ").slice(0, 600)}`);
-  }
-
-  /** The last step of a run: the agent pushes (when there is something to push) and replies on the threads. */
-  async function publishFixRun(row: ReviewRow, r: FixRunRow, checked: "passed" | "none" | "unchecked"): Promise<void> {
-    q.setFixRunPhase.run("publish", row.id, r.run);
-    publish(row.id, "board");
-    try {
-      const target = await ensureBranchWorktree(row);
-      const checkLine = checked === "passed" ? "The check passed your commits. Publish them now."
-        : checked === "none" ? "You made no commits, so there is nothing to push: skip step 1 and reply on the threads."
-        : "The check did not run on these commits. If they are not pushed yet, publish them now; the next review round reads them.";
-      await laneSend(fixRunLane(r.kind), row, `fix:${r.run}`, publishPrompt(factoryFiles, { checkLine, push: `git push ${target.remote} HEAD:${row.head_ref}` }));
-    } catch (cause) {
-      await failFixRun(row, r.run, errorMessage(cause));
-    }
-  }
-
-  /** A run is over: record it, read the new head, and decide what the loop does next. */
-  async function finishFixRun(row: ReviewRow, r: FixRunRow, reply: ReturnType<typeof parseFixReply>, text: string): Promise<void> {
-    const reviewId = row.id;
-    const run = r.run;
-    // The publish step may answer with only what it pushed; the verdicts are the ones from the work step.
-    const items = reply.items.length > 0 ? reply.items : parseJson<FixRun["items"]>(r.items_json, []);
-    q.setFixRunDone.run(reply.head || r.head_after || null, reply.summary || r.summary || "", JSON.stringify(items), Date.now(), reviewId, run);
-    slackFixRun(row, run);
-    const count = (v: string) => items.filter((i) => i.verdict === v).length;
-    const fixJob = `${reviewId}:fix:${run}`;
-    recordJob({
-      jobId: fixJob, stage: fixStage(r), row, lane: fixRunLane(r.kind), threadId: q.fixer.get(reviewId)?.thread_id ?? null, startedAt: r.started_at,
-      status: "ok", reply: text, run,
-      result: { trigger: r.trigger, pushed: reply.pushed, headBefore: r.head_before, headAfter: reply.head || null, fix: count("FIX"), skip: count("SKIP"), ask: count("ASK"), items, checks: r.checks, check: parseJson<FixRun["check"]>(r.check_json, null) },
-    });
-    emitOutcome(fixJob, "pushed", reply.pushed);
-    if (r.kind === "deslop") emitOutcome(fixJob, "cleanups", items.filter((i) => (i.commit ?? "") !== "").length);
-    if (r.kind === "sync") emitOutcome(fixJob, "conflicts_resolved", items.filter((i) => i.verdict === "FIX").length, r.trigger);
-    // The author's agent judging a round's findings is the best signal of that round's precision.
-    const raised = /^round:(\d+)$/.exec(r.trigger);
-    if (r.kind === "fix" && raised !== null) {
-      const roundJob = `${reviewId}:round:${raised[1]}`;
-      emitOutcome(roundJob, "author_fix", count("FIX"));
-      emitOutcome(roundJob, "author_skip", count("SKIP"));
-      emitOutcome(roundJob, "author_ask", count("ASK"));
-    }
-    // Its push moved the head: read it before deciding what runs next.
-    await syncReview(reviewId).catch((cause: unknown) => bb.log.warn(`sync after the author's agent on ${prLabel(row)}: ${errorMessage(cause)}`));
-    // It says it pushed and GitHub still shows the old head: GitHub can lag a push by a few seconds.
-    if (reply.pushed && requireReview(reviewId).head_sha === r.head_before && r.kind !== "sync") {
-      await new Promise((resolve) => setTimeout(resolve, 8_000));
-      await syncReview(reviewId).catch(() => undefined);
-    }
-    const fresh = requireReview(reviewId);
-    const asks = count("ASK");
-    const done = { ...reply, items };
-    // The check passed commits that never reached GitHub: the PR must not be called ready with them still local.
-    if (r.phase === "publish" && r.kind !== "sync" && r.head_after !== null && r.head_after !== r.head_before && fresh.head_sha === r.head_before) {
-      return failFixRun(fresh, run, `it did not push its commits (they are local in ${fixerTargets.get(reviewId)?.worktree ?? "the PR branch's worktree"})`);
-    }
-    if (r.kind === "sync") return afterSync(fresh, r, done, asks);
-    if (r.trigger.startsWith("ci:")) return afterCiFix(fresh, r, done, asks);
-    if (r.kind === "deslop") await postDeslopReport(fresh, run).catch((cause: unknown) => bb.log.warn(`deslop report on ${prLabel(fresh)}: ${errorMessage(cause)}`));
-    if (fresh.head_sha !== r.head_before) {
-      // Its own push, so no settling: the next round reviews these commits now. After the deslop that round is the whole-PR pass.
-      if (r.kind === "deslop" && needsFullLook(fresh)) q.setWantFull.run(1, reviewId);
-      setStage(fresh, "ai_review");
-      void advanceFactory(reviewId, true).catch(() => undefined);
-      return;
-    }
-    // Nothing pushed, so there is nothing new to review.
-    if (asks > 0) {
-      const why = `the author's agent has ${asks} question${asks === 1 ? "" : "s"} for you`;
-      setStage(fresh, "human_review", why);
-      await letYouKnow(fresh, q.fixer.get(reviewId)?.thread_id, "needs_you", why);
-      return;
-    }
-    return converged(fresh, r.kind === "deslop" ? "AI review, fixes, and deslop are done" : r.trigger === "human" ? "the author's agent worked through the review comments" : "AI review and fixes are done");
-  }
-
-  /**
-   * A round is posted at this head, and what follows it never ran: the plugin
-   * reloaded between the two, or its perf turn was lost. Run that step now.
-   */
-  async function roundCatchUp(row: ReviewRow, p: PipelineRow): Promise<boolean> {
-    const last = q.lastRound.get(row.id);
-    if (last === undefined || last.status !== "posted" || last.perf === "running" || last.head_sha !== row.head_sha) return false;
-    // The step ran (this head is recorded as reviewed), a whole-PR pass is already due, or the step is running right now.
-    if (p.reviewed_head === last.head_sha || p.want_full === 1 || settlingRounds.has(row.id)) return false;
-    if (q.fixRuns.all(row.id).some((r) => r.trigger === `round:${last.round}`)) return false;
-    await afterRound(row, last.round);
-    return true;
-  }
-
-  /** Say on the PR what the factory did to keep CI green: a short conversation comment, details folded. */
-  async function postBabysitComment(row: ReviewRow, headline: string, detail: string, lines: string[] = []): Promise<void> {
-    void slackReply(row.id, babysitReply(headline, [detail, ...lines].filter((l) => l !== "").join("\n")), "babysit");
-    try {
-      await host.call("gh_comment", { owner: row.owner, repo: row.repo, number: row.number, body: babysitComment({ headline, detail, lines }) }, hostOptions(row));
-    } catch (cause) {
-      bb.log.warn(`babysit comment on ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-  }
-
-  /** After the author's agent fixed a CI failure: say so on the PR and babysit the new head, or hand the PR to you. */
-  async function afterCiFix(row: ReviewRow, r: FixRunRow, reply: ReturnType<typeof parseFixReply>, asks: number): Promise<void> {
-    const moved = row.head_sha !== r.head_before && (reply.pushed || (reply.head.length >= 7 && row.head_sha.startsWith(reply.head)));
-    const inBabysit = sitsInBabysit(row);
-    if (moved && asks === 0) {
-      await postBabysitComment(row, `an agent fixed a CI failure the PR caused (\`${row.head_sha.slice(0, 7)}\`)`, reply.summary, reply.items.map((i) => `- ${i.verdict}: ${i.reason.trim().replace(/\n+/g, " ")}`));
-      if (inBabysit) q.setNeedsYou.run(null, Date.now(), row.id);
-      publish(row.id, "board");
-      void advanceFactory(row.id).catch(() => undefined);
-      return;
-    }
-    const why = moved ? `the agent pushed a CI fix and has ${asks} question${asks === 1 ? "" : "s"} for you` : `the agent did not fix the CI failure: ${reply.summary.slice(0, 300)}`;
-    if (inBabysit) q.setNeedsYou.run(why, Date.now(), row.id);
-    publish(row.id, "board");
-    await ciPing(row, `ci fix: ${why.slice(0, 80)}`, why);
-  }
-
-  /** After the base was merged in: say so on the PR and go back to watching CI, in the column the card was in. Only a merge that needs a decision reaches you. */
-  async function afterSync(row: ReviewRow, r: FixRunRow, reply: ReturnType<typeof parseFixReply>, asks: number): Promise<void> {
-    const reason = r.trigger.replace(/^sync:/, "");
-    const resolved = reply.items.filter((i) => i.verdict === "FIX");
-    const moved = row.head_sha !== r.head_before && (reply.pushed || (reply.head.length >= 7 && row.head_sha.startsWith(reply.head)));
-    const inBabysit = sitsInBabysit(row);
-    // Merging the base in is not the PR's own change: a head that was reviewed before the merge stays reviewed after it.
-    if (moved && q.pipeline.get(row.id)?.reviewed_head === r.head_before) q.setReviewedHead.run(row.head_sha, row.id);
-    const now = Date.now();
-    if (moved) {
-      const headline = `merged \`${row.base_ref}\` into the branch (\`${row.head_sha.slice(0, 7)}\`)${resolved.length > 0 ? `, resolving ${resolved.length} conflict${resolved.length === 1 ? "" : "s"}` : ""}`;
-      await postBabysitComment(row, headline, `Why: ${reason}. ${reply.summary}`, resolved.map((i) => `- ${i.reason.trim().replace(/\n+/g, " ")}`));
-    }
-    if (asks > 0 || !moved) {
-      // Nothing pushed, or a conflict only you can settle: the PR waits for you at this head.
-      const why = asks > 0 ? `merging ${row.base_ref} needs your call: ${reply.items.filter((i) => i.verdict === "ASK").map((i) => i.reason).join("; ")}` : `merging ${row.base_ref} changed nothing: ${reply.summary}`;
-      q.setBabysit.run(row.head_sha, null, q.pipeline.get(row.id)?.babysit_passes ?? 0, "needs_human", now, row.id);
-      if (inBabysit) q.setNeedsYou.run(why.slice(0, 500), now, row.id);
-      publish(row.id, "board");
-      await ciPing(row, `merge of ${row.base_ref}: ${why.slice(0, 80)}`, why.slice(0, 300));
-      return;
-    }
-    // A new head: CI starts over, and the babysitter looks at it fresh.
-    if (inBabysit) q.setNeedsYou.run(null, now, row.id);
-    const sitter = q.babysitter.get(row.id)?.thread_id;
-    if (sitter !== undefined) await bb.sdk.threads.update({ threadId: sitter, title: `#${row.number} · Babysit` }).catch(() => undefined);
-    publish(row.id, "board");
-    void advanceFactory(row.id).catch(() => undefined);
-  }
-
-  /** Post a deslop run's report on the PR, folded, as a COMMENT review at the current head. */
-  async function postDeslopReport(row: ReviewRow, run: number): Promise<string | null> {
-    const r = q.fixRun.get(row.id, run);
-    if (r === undefined || r.kind !== "deslop" || r.status !== "done") throw new Error(`deslop run ${run} is not done`);
-    const body = deslopReportBody({ run, summary: r.summary ?? "", items: parseJson<FixRun["items"]>(r.items_json, []), headBefore: r.head_before, headAfter: r.head_after });
-    const posted = await host.call("gh_submit_review", { owner: row.owner, repo: row.repo, number: row.number, commitId: row.head_sha, event: "COMMENT", body, comments: [] }, hostOptions(row));
-    return posted.url;
-  }
-
-  /**
-   * After a round on your own PR, the author's agent works while it can make
-   * progress: the round found something new, or fewer findings are open than
-   * after the round before. Findings it already judged and left open (SKIP,
-   * ASK) would be judged the same way again, so they end the loop. People's
-   * unresolved threads always go to it. NITs and bots' threads do not keep the
-   * loop going; they are answered once, at the gate before the PR is ready.
-   */
-  async function afterMyRound(row: ReviewRow, round: number, high: number, newHigh: number, prevHigh: number | null): Promise<void> {
-    const peoplesThreads = cachedThreads(row).filter((t) => !t.isResolved && !agentThread(t)).length;
-    const progress = newHigh > 0 || (high > 0 && (prevHigh === null || high < prevHigh));
-    const capped = (q.pipeline.get(row.id)?.loop_rounds ?? 0) >= maxRounds;
-    if (!capped && (progress || peoplesThreads > 0)) return startFixRun(row, "fix", `round:${round}`);
-    const why = capped ? `${maxRounds} AI rounds in this loop; ${high} finding${high === 1 ? "" : "s"} above a nit still open`
-      : high === 0 ? `AI round ${round} found nothing above a nit`
-      : `AI round ${round} found nothing new; ${high} finding${high === 1 ? "" : "s"} the author's agent already judged stay open`;
-    return converged(row, why);
-  }
-
-  /** A thread a person did not open: the AI review's, or a bot's. */
-  const agentThread = (t: GhThread) => FACTORY_THREAD.test(t.comments[0]?.body ?? "") || isBot(t.comments[0]?.author ?? "");
-  /**
-   * Threads that must be answered before your PR is ready: a bot's (CodeRabbit
-   * and the like; the PR is not ready until each is resolved) and the AI
-   * review's NITs. The author's agent judges each, fixes or says why not, and
-   * resolves it.
-   */
-  function threadsToAnswer(row: ReviewRow): { bots: number; nits: number } {
-    const open = cachedThreads(row).filter((t) => !t.isResolved);
-    return {
-      bots: open.filter((t) => isBot(t.comments[0]?.author ?? "")).length,
-      nits: open.filter((t) => /^\*\*\[NIT\]/.test(t.comments[0]?.body ?? "") && FACTORY_THREAD.test(t.comments[0]?.body ?? "")).length,
-    };
-  }
-
-  /** In Babysit, and a bot has since opened a thread: once the bot has been quiet for the settle time, the author's agent answers its threads (once per head). */
-  async function botThreadsTick(row: ReviewRow): Promise<boolean> {
-    const runs = q.fixRuns.all(row.id);
-    if (runs.at(-1)?.status === "running") return false;
-    // Threads the agent already answered at this head and left open came to you then; only ones opened since count.
-    const answeredAt = runs.filter((r) => r.trigger === "threads" && r.head_before === row.head_sha).at(-1)?.started_at ?? 0;
-    const open = cachedThreads(row).filter((t) => !t.isResolved && isBot(t.comments[0]?.author ?? "") && (Date.parse(t.comments[0]?.createdAt ?? "") || 0) > answeredAt);
-    if (open.length === 0) return false;
-    const newest = Math.max(...open.map((t) => Date.parse(t.comments[0]?.createdAt ?? "") || 0));
-    if (Date.now() - newest < Math.max(0, botSettleMinutes) * 60_000) return false;
-    await startFixRun(row, "fix", "threads");
-    return true;
-  }
-
-  /** Bot reviewers post a few minutes after a push; a check of theirs that is still running says they are not done. */
-  function botsStillReviewing(row: ReviewRow, p: PipelineRow): number | null {
-    const settle = Math.max(0, botSettleMinutes) * 60_000;
-    if (settle === 0) return null;
-    const age = Date.now() - (p.head_seen_at ?? 0);
-    const checks = parseJson<Review["checks"]>(row.checks_json, []);
-    // A bot's check is named after it, give or take a suffix ("CodeRabbit" for coderabbitai).
-    const botCheck = (name: string) => {
-      const n = name.toLowerCase().replace(/[^a-z0-9]/g, "");
-      return n.length >= 4 && [...bots].some((b) => b.replace(/[^a-z0-9]/g, "").startsWith(n) || n.startsWith(b.replace(/[^a-z0-9]/g, "")));
-    };
-    const running = checks.some((c) => botCheck(c.name) && !CHECK_OK.has((c.conclusion ?? "").toLowerCase()) && !CHECK_FAILED.has((c.conclusion ?? "").toLowerCase()));
-    if (age < settle) return (p.head_seen_at ?? Date.now()) + settle;
-    // A bot's check that never finishes does not hold the PR for more than three settle times.
-    if (running && age < 3 * settle) return Date.now() + Math.min(settle, 5 * 60_000);
-    return null;
-  }
-
-  // -- the sidebar: one folder per PR -------------------------------------------
-  //
-  // A PR's threads share its worktree: the `#N · PR` thread and one current
-  // thread per lane (AI review, the author's agent, its check, CI babysit).
-  // They are hidden from the main sidebar and listed in the PR threads panel,
-  // one folder per PR under its repository. Threads a lane replaced are
-  // archived when it replaces them.
-
-  /** The PR's `#N · PR` thread: the anchor of the worktree its lanes work in. */
-  function prAnchor(row: ReviewRow): string | null {
-    const known = prWorkspace(row);
-    if (known !== null) return q.sharedEnv.get(`anchor:${known}`)?.environment_id ?? null;
-    // Before the branch worktree is resolved after a load: find it through a lane's environment.
-    const envs = [q.aiReviewer.get(row.id), q.fixer.get(row.id), q.babysitter.get(row.id)].map((h) => h?.environment_id).filter((e): e is string => e != null);
-    const path = q.allSharedEnvs.all().find((e) => e.key.startsWith("path:") && envs.includes(e.environment_id))?.key.slice("path:".length);
-    return path === undefined ? null : q.sharedEnv.get(`anchor:${path}`)?.environment_id ?? null;
-  }
-
-  const THREAD_KINDS = [
-    ["pr", "PR"],
-    ["review", "AI review"],
-    ["author", "Author's agent"],
-    ["check", "Check"],
-    ["babysit", "CI babysit"],
-  ] as const;
-
-  /** Every open PR the factory works on, with its live threads, for the PR threads panel. */
-  async function prThreads(): Promise<PrThreads[]> {
-    const out: PrThreads[] = [];
-    for (const row of q.reviews.all()) {
-      const p = q.pipeline.get(row.id);
-      if (row.state !== "OPEN" || p === undefined) continue;
-      const ids: Record<(typeof THREAD_KINDS)[number][0], string | undefined> = {
-        pr: prAnchor(row) ?? undefined,
-        review: q.aiReviewer.get(row.id)?.thread_id,
-        author: q.fixer.get(row.id)?.thread_id,
-        check: q.checker.get(row.id)?.thread_id,
-        babysit: q.babysitter.get(row.id)?.thread_id,
-      };
-      const threads: PrThreads["threads"] = [];
-      for (const [kind, label] of THREAD_KINDS) {
-        const id = ids[kind];
-        if (id === undefined) continue;
-        const t = await bb.sdk.threads.get({ threadId: id }).catch(() => null);
-        if (t === null || t.archivedAt !== null || t.deletedAt !== null) continue;
-        threads.push({ id, kind, label, status: t.status, unread: t.latestAttentionAt > (t.lastReadAt ?? 0), updatedAt: t.updatedAt });
-      }
-      if (threads.length === 0) continue;
-      const card = summarize(row);
-      out.push({ reviewId: row.id, owner: row.owner, repo: row.repo, number: row.number, title: row.title, mine: isMine(row), stage: card.stage, needsYou: p.needs_you, threads });
-    }
-    return out;
-  }
-
-  const tidyTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  function tidySoon(reviewId: string): void {
-    if (tidyTimers.has(reviewId)) return;
-    tidyTimers.set(reviewId, setTimeout(() => {
-      tidyTimers.delete(reviewId);
-      void tidyThreads(reviewId).catch((cause: unknown) => bb.log.warn(`tidying ${reviewId}'s threads: ${errorMessage(cause)}`));
-    }, 2_000));
-  }
-
-  // -- waiting on the author: a section at the bottom of your own PR's description --
-
-  const needsYouOn = needsYouInDescription && authorPipeline;
-  const needsYouTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  /** What the factory last wrote, so a burst of changes does not ask GitHub again before the next sync refreshes the cached description. */
-  const needsYouWritten = new Map<string, { block: string | null; at: number }>();
-
-  function needsYouSoon(reviewId: string): void {
-    if (!needsYouOn || needsYouTimers.has(reviewId)) return;
-    needsYouTimers.set(reviewId, setTimeout(() => {
-      needsYouTimers.delete(reviewId);
-      void syncNeedsYou(reviewId).catch((cause: unknown) => bb.log.warn(`the waiting-on-the-author section of ${reviewId}: ${errorMessage(cause)}`));
-    }, 30_000));
-  }
-
-  /** What only you can settle on your PR: why the factory stopped (when it did), and one item per open question. */
-  function needsYou(row: ReviewRow, p: PipelineRow): { why: string | null; items: NeedsYouItem[] } {
-    const threads = cachedThreads(row);
-    const threadOf = new Map<string, GhThread>();
-    for (const t of threads) for (const c of t.comments) if (c.url !== null) threadOf.set(c.url, t);
-    // As in ready(): what the agent asked before you last answered (a run your comment started) is settled.
-    const finished = q.fixRuns.all(row.id).filter((r) => r.status !== "running");
-    const runs = finished.slice(Math.max(0, finished.map((r) => r.trigger).lastIndexOf("human"))).map((r) => parseJson<FixRun["items"]>(r.items_json, []));
-    // The author's agent's latest word on each thread.
-    const latest = new Map<string, { verdict: string; reason: string }>();
-    for (const run of runs) for (const i of run) {
-      const t = threadOf.get(i.url);
-      if (t !== undefined) latest.set(t.id, { verdict: i.verdict, reason: i.reason });
-    }
-    const items: NeedsYouItem[] = [];
-    for (const t of threads) {
-      const said = latest.get(t.id);
-      const first = t.comments[0];
-      if (said === undefined || first === undefined) continue;
-      // The comment's first line of text: bots open with HTML comments and badges; a bold line, when there is one, is the title.
-      const lines = first.body.split("\n").map((l) => l.replace(/<!--.*?-->/g, "").replace(/<[^>]+>/g, "").trim()).filter((l) => l !== "");
-      const firstLine = lines[0] ?? "";
-      const finding = FACTORY_THREAD.test(firstLine) ? /^\*\*\[(\w+)\] (.+?)\*\*/.exec(firstLine) : null;
-      const bot = isBot(first.author);
-      // A question for you. The agent resolves a bot's thread and an AI NIT once it has replied, so those still wait on you
-      // when resolved; any other thread is resolved by a person, and that settles it.
-      const asked = said.verdict === "ASK" && (!t.isResolved || bot || finding?.[1] === "NIT");
-      // Or a bot's thread that is still open after the agent answered it.
-      if (!asked && !(bot && !t.isResolved)) continue;
-      const bold = lines.slice(0, 6).map((l) => /^\*\*(.+?)\*\*/.exec(l)?.[1]).find((l) => l !== undefined);
-      items.push({
-        title: finding !== null ? `${finding[1]}: ${finding[2]}` : `${first.author}: ${bold ?? firstLine}`,
-        url: first.url ?? "",
-        note: said.verdict === "ASK" ? said.reason : `still open after the author's agent answered: ${said.reason}`,
-      });
-    }
-    // Questions on what is not a thread (a review's summary, a conversation comment) are left out: they mostly repeat a thread's question.
-    if (p.babysit_head === row.head_sha && p.babysit_outcome === "needs_human") items.push({ title: "CI", url: `${row.url}/checks`, note: ciState(p)?.note || "still failing, and the factory cannot fix it" });
-    // The card's reason was written for you. A stopped job's reason is an error message, which stays on the card.
-    const why = p.stage !== "human_review" || p.needs_you === null ? null : p.needs_you.startsWith("the agent stopped:") ? "the author's agent stopped before it finished" : p.needs_you;
-    return { why, items };
-  }
-
-  /** Make the section in the PR's description say what waits on you now; remove it when nothing does, or when the PR is closed or off the factory. */
-  async function syncNeedsYou(reviewId: string): Promise<void> {
-    const row = q.review.get(reviewId);
-    if (row === undefined || !isMine(row)) return;
-    const p = q.pipeline.get(reviewId);
-    // The PR's threads are not loaded yet (just added, or just after a reload): the list would come out empty, so wait for them.
-    if (row.state === "OPEN" && p !== undefined && q.threadsCache.get(reviewId) === undefined) return;
-    const want = row.state === "OPEN" && p !== undefined ? needsYouBlock({ ...needsYou(row, p), head: row.head_sha }) : null;
-    const wrote = needsYouWritten.get(reviewId);
-    const have = wrote !== undefined && Date.now() - wrote.at < 20 * 60_000 ? wrote.block : needsYouIn((row.body ?? "").replace(/\r\n/g, "\n"));
-    if (have === want) return;
-    // Recorded first: a write GitHub refuses (a description at its size limit) is not tried again on every change.
-    needsYouWritten.set(reviewId, { block: want, at: Date.now() });
-    const done = await host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: want }, hostOptions(row));
-    if (done.changed) bb.log.info(`${prLabel(row)}: the waiting-on-the-author section ${want === null ? "was removed" : "was updated"}`);
-  }
-
-  /** Take the section out of a PR's description: the PR is leaving the desk, or the setting is off. */
-  async function dropNeedsYou(row: ReviewRow): Promise<void> {
-    if (!isMine(row) || needsYouIn((row.body ?? "").replace(/\r\n/g, "\n")) === null) return;
-    await host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: null }, hostOptions(row));
-  }
-  // The setting was turned off: sections written while it was on go, once.
-  if (!needsYouOn) setTimeout(() => { for (const row of q.reviews.all()) void dropNeedsYou(row).catch(() => undefined); }, 60_000);
-
-  async function tidyThreads(reviewId: string): Promise<void> {
-    const row = q.review.get(reviewId);
-    const p = q.pipeline.get(reviewId);
-    if (row === undefined || p === undefined) return;
-    const anchor = prAnchor(row);
-    const lanes = [q.aiReviewer.get(reviewId), q.fixer.get(reviewId), q.babysitter.get(reviewId), q.checker.get(reviewId), ...(anchor === null ? [] : [{ thread_id: anchor }])];
-    for (const h of lanes) {
-      if (h === undefined) continue;
-      const thread = await bb.sdk.threads.get({ threadId: h.thread_id }).catch(() => null);
-      if (thread === null || thread.archivedAt !== null || thread.deletedAt !== null || thread.visibility === "hidden") continue;
-      await bb.sdk.threads.update({ threadId: h.thread_id, visibility: "hidden" }).catch(() => undefined);
-    }
-    // The folder's own thread, so every PR in the factory has one row to open.
-    const worktree = prWorkspace(row);
-    const environmentId = worktree === null ? undefined : q.sharedEnv.get(`path:${worktree}`)?.environment_id;
-    if (row.state === "OPEN" && worktree !== null && environmentId !== undefined) await ensurePrAnchor(row, environmentId, worktree);
-  }
-
-  // Once after a load: every PR in the factory gets tidied.
-  setTimeout(() => { for (const r of q.reviews.all()) if (q.pipeline.get(r.id) !== undefined) tidySoon(r.id); }, 15_000);
-
-  // -- takeover: you have the PR ---------------------------------------------------
-  //
-  // The factory and you must not write to one branch at the same time, and
-  // your sessions work in the same worktree the factory's agents use. So a PR
-  // has one holder. It becomes yours when you say so (the card, `bb review-desk
-  // hold`, "hold" in the PR's Slack thread; your agent sessions should run the
-  // command when they pick a PR up), or when the factory finds work in the
-  // worktree that it did not do: uncommitted changes, or commits it did not
-  // make. While it is yours the agent that was writing to the branch is
-  // stopped, and nothing starts on the PR (no round, fix, check, merge of the
-  // base, or CI pass). A round or CI pass that was already running finishes
-  // and posts, and what would follow it waits. A takeover the factory noticed
-  // ends by itself once the worktree has had nothing uncommitted and nothing
-  // unpushed for takeoverIdleMinutes: finished means your work is on GitHub.
-  // One you asked for lasts until you hand the PR back.
-
-  interface WorktreeNow { gone: boolean; text: string; clean: boolean; dirty: boolean; unpushed: number; yours: boolean; signature: string }
-  /**
-   * The branch worktree as it stands, and whether it holds work the factory did
-   * not do. Null when the PR has no branch worktree yet or the read failed.
-   * `gone` when the folder is no longer there or has another branch checked out
-   * (the path is then forgotten and found again on the next job).
-   */
-  async function worktreeNow(row: ReviewRow): Promise<WorktreeNow | null> {
-    const target = fixerTargets.get(row.id);
-    if (target === undefined) return null;
-    try {
-      const state = await host.call("worktree_state", { worktree: target.worktree, pushed: row.head_sha, base: `${target.baseRemote}/${row.base_ref}` }, hostOptions(row));
-      if (!state.exists || (state.branch !== row.head_ref && !state.branch.endsWith(`/${row.head_ref}`))) {
-        fixerTargets.delete(row.id);
-        return { gone: true, text: `${target.worktree} is gone or on another branch`, clean: true, dirty: false, unpushed: 0, yours: false, signature: "" };
-      }
-      // Commits the factory's own agent left there (a run the check rejected, or one that was stopped) are not yours.
-      const factoryHeads = q.fixRuns.all(row.id).map((r) => r.head_after).filter((h): h is string => h !== null && h.length >= 7);
-      const ahead = state.unpushed > 0 || state.rebased;
-      const ownCommits = ahead && factoryHeads.some((h) => state.head.startsWith(h) || h.startsWith(state.head));
-      const signature = `${state.head}:${state.status}`;
-      // A state the factory itself left (a failed or stopped run), or one you handed back, is not you picking the PR up.
-      const known = handedBackAt.get(row.id) === signature;
-      const parts = [
-        state.unpushed > 0 ? `${state.unpushed} unpushed commit${state.unpushed === 1 ? "" : "s"}${ownCommits ? " the factory's agent left" : ""}` : "",
-        state.rebased ? `a rebase that is not pushed${ownCommits && state.unpushed === 0 ? ", by the factory's agent" : ""}` : "",
-        state.dirty ? "uncommitted changes" : "",
-      ].filter((x) => x !== "");
-      const clean = !state.dirty && !ahead;
-      return {
-        gone: false,
-        text: clean ? `${target.worktree} is clean at ${state.head.slice(0, 10)}` : `${target.worktree} has ${parts.join(" and ")}`,
-        clean, dirty: state.dirty, unpushed: state.unpushed,
-        yours: !known && (state.dirty || (ahead && !ownCommits)),
-        signature,
-      };
-    } catch (cause) {
-      bb.log.warn(`worktree of ${prLabel(row)}: ${errorMessage(cause)}`);
-      return null;
-    }
-  }
-
-  /** Record the worktree's state as the factory's own doing (after a run of its agent failed or was stopped), so it is not read as your work. */
-  async function notYours(row: ReviewRow): Promise<void> {
-    const target = fixerTargets.get(row.id);
-    if (target === undefined) return;
-    try {
-      const state = await host.call("worktree_state", { worktree: target.worktree, pushed: row.head_sha, base: `${target.baseRemote}/${row.base_ref}` }, hostOptions(row));
-      if (state.exists) handedBackAt.set(row.id, `${state.head}:${state.status}`);
-    } catch {
-      // The next look decides.
-    }
-  }
-
-  /** The PR is yours from now. Stops the agent that is writing to its branch; returns what you find there. */
-  async function takeOver(row: ReviewRow, by: string, note: string): Promise<string> {
-    const p = q.pipeline.get(row.id);
-    if (p === undefined) throw new Error(`${prLabel(row)} is not in the factory`);
-    if (p.taken_at !== null) {
-      // Saying so yourself outranks a takeover the factory noticed: it then lasts until you hand the PR back.
-      if (by === "you" && p.taken_by !== "you") q.setTaken.run(p.taken_at, "you", note, row.id);
-      publish(row.id, "board");
-      return `you already have ${prLabel(row)}`;
-    }
-    q.setTaken.run(Date.now(), by, note, row.id);
-    pendingStarts.delete(row.id);
-    cleanSince.delete(row.id);
-    const run = q.fixRuns.all(row.id).at(-1);
-    const stopped = run?.status === "running";
-    if (run !== undefined && stopped) {
-      q.setFixRunFailed.run(TAKEN_STOP, Date.now(), row.id, run.run);
-      for (const lane of [{ row: q.fixer.get(row.id), clear: q.setFixerJob }, { row: q.checker.get(row.id), clear: q.setCheckerJob }]) {
-        if (lane.row === undefined || lane.row.job === null) continue;
-        lane.clear.run(null, row.id);
-        await bb.sdk.threads.stop({ threadId: lane.row.thread_id }).catch(() => undefined);
-      }
-      slackFixRun(row, run.run);
-    }
-    // What the stopped agent left is not your work; the worktree as it is now is where you start from.
-    if (stopped) await notYours(row);
-    const left = (await worktreeNow(row)) ?? { text: "" };
-    emitTelemetry({ type: "takeover", reviewId: row.id, pr: prLabel(row), by, stage: p.stage, stoppedRun: stopped ? `${run?.kind}:${run?.trigger}:${run?.phase ?? ""}` : null });
-    publish(row.id, "board");
-    return [`The factory is off ${prLabel(row)} until it is handed back.`, stopped ? `It stopped its ${run?.kind === "sync" ? "merge of the base" : "agent"} mid-run (${run?.phase ?? "working"}).` : "", left.text === "" ? "" : `${left.text}.`].filter((x) => x !== "").join(" ");
-  }
-
-  /** The factory has the PR again and carries on from the head you left. */
-  async function handBack(row: ReviewRow, why: string): Promise<string> {
-    const p = q.pipeline.get(row.id);
-    if (p === undefined || p.taken_at === null) return `the factory already has ${prLabel(row)}`;
-    // What is in the worktree now is what you chose to hand back; only a later change reads as you picking the PR up again.
-    const state = await worktreeNow(row);
-    if (state !== null && !state.gone) handedBackAt.set(row.id, state.signature);
-    q.setTaken.run(null, null, null, row.id);
-    cleanSince.delete(row.id);
-    emitTelemetry({ type: "handback", reviewId: row.id, pr: prLabel(row), by: p.taken_by ?? "you", why, heldMs: Date.now() - p.taken_at });
-    await syncReview(row.id).catch((cause: unknown) => bb.log.warn(`sync of ${prLabel(row)} on hand-back: ${errorMessage(cause)}`));
-    const fresh = requireReview(row.id);
-    const lastRun = q.fixRuns.all(row.id).at(-1);
-    const interrupted = lastRun !== undefined && lastRun.status === "failed" && lastRun.error === TAKEN_STOP;
-    const last = q.lastRound.get(row.id);
-    const moved = last !== undefined && last.head_sha !== fresh.head_sha;
-    const looping = p.stage === "ai_review" || p.stage === "fixing";
-    let next: string;
-    if (looping && moved) {
-      // You pushed: that head is reviewed now, with no settling; you said you are done.
-      setStage(fresh, "ai_review");
-      void advanceFactory(row.id, true).catch(() => undefined);
-      next = "a review round starts on the head you left";
-    } else if (interrupted && !moved) {
-      // Same head, and an agent was stopped mid-run (a fix, a deslop, a merge of the base, a CI fix): it starts that job again.
-      await startFixRun(fresh, lastRun.kind === "deslop" ? "deslop" : lastRun.kind === "sync" ? "sync" : "fix", lastRun.trigger);
-      next = "the agent starts its interrupted job again";
-    } else if (looping) {
-      setStage(fresh, "ai_review");
-      const now = q.pipeline.get(row.id);
-      const picked = last !== undefined && q.fixRuns.all(row.id).some((r) => r.trigger === `round:${last.round}`);
-      const posted = last !== undefined && last.status === "posted" && last.perf !== "running";
-      const warn = (cause: unknown) => bb.log.warn(`resuming ${prLabel(fresh)}: ${errorMessage(cause)}`);
-      if (now?.hold_until != null || !posted) {
-        // Waiting for bot reviews, or a round still queued or running: the next look carries on.
-        void advanceFactory(row.id).catch(() => undefined);
-      } else if (!picked && last !== undefined) {
-        // A round posted at this head whose findings no agent picked up gets its next step. If that step already ran once (its fix could not start), the round is not counted twice.
-        if (now !== undefined && now.reviewed_head === last.head_sha) q.setLoopRounds.run(Math.max(0, now.loop_rounds - 1), row.id);
-        await afterRound(fresh, last.round).catch(warn);
-      } else {
-        // The round's findings were worked through and nothing is running: the loop was about to decide whether the PR is ready.
-        await converged(fresh, "the loop carried on after you handed the PR back").catch(warn);
-      }
-      next = "the loop carries on from where it stopped";
-    } else {
-      // In Babysit, or waiting on you: a head you pushed goes to review once it has settled, and CI is watched again.
-      void advanceFactory(row.id).catch(() => undefined);
-      next = moved ? "the head you left is reviewed once it has settled" : "CI is watched again";
-    }
-    publish(row.id, "board");
-    return `The factory has ${prLabel(row)} again: ${next}.`;
-  }
-
-  /**
-   * Look at a PR's branch worktree. Work in it that the factory did not do
-   * means you picked the PR up: it becomes yours. A PR the factory took that
-   * way is handed back once the worktree has been clean and pushed for the
-   * idle time. Returns true while the PR is yours. Not run while an agent of
-   * the factory is working there, since what it sees then is that agent's.
-   */
-  async function worktreeTick(row: ReviewRow): Promise<boolean> {
-    const taken = () => q.pipeline.get(row.id)?.taken_at != null;
-    const p = q.pipeline.get(row.id);
-    if (p === undefined || row.state !== "OPEN") return false;
-    if (p.taken_at !== null && p.taken_by === "you") return true;
-    // An agent of the factory is at work in the worktree (a run, a round, a check, a CI pass): what is there now may be its doing.
-    const busy = q.fixRuns.all(row.id).at(-1)?.status === "running" || [q.aiReviewer.get(row.id), q.checker.get(row.id), q.babysitter.get(row.id)].some((lane) => (lane?.job ?? null) !== null);
-    if (busy) return taken();
-    let state = await worktreeNow(row);
-    if (state === null) return taken();
-    if (p.taken_at === null) {
-      if (!state.yours) return taken();
-      // Unpushed commits alone may be a push the board has not read yet: read the PR's head before deciding.
-      if (!state.dirty) {
-        await syncReview(row.id).catch(() => undefined);
-        state = await worktreeNow(requireReview(row.id));
-        if (state === null || !state.yours) return taken();
-      }
-      if (taken() || q.fixRuns.all(row.id).at(-1)?.status === "running") return taken();
-      bb.log.info(await takeOver(row, "worktree", `there is work in its worktree the factory did not do: ${state.text}`));
-      return true;
-    }
-    // Yours, by what the worktree held. Done means your work is on GitHub: read the PR's head again before judging.
-    if (!state.gone && !state.clean && !state.dirty) {
-      await syncReview(row.id).catch(() => undefined);
-      state = (await worktreeNow(requireReview(row.id))) ?? state;
-    }
-    if (!taken()) return false;
-    if (state.gone) {
-      bb.log.info(await handBack(row, "its worktree is gone or on another branch"));
-      return false;
-    }
-    if (state.yours) {
-      cleanSince.delete(row.id);
-      const note = `${state.text}; it is handed back once that is pushed`;
-      if (q.pipeline.get(row.id)?.taken_note !== note) {
-        q.setTaken.run(p.taken_at, p.taken_by, note, row.id);
-        publish(row.id, "board");
-      }
-      return true;
-    }
-    const since = cleanSince.get(row.id) ?? Date.now();
-    cleanSince.set(row.id, since);
-    if (Date.now() - since < Math.max(0, takeoverIdleMinutes) * 60_000) return true;
-    bb.log.info(await handBack(row, `nothing of yours has been left unpushed in its worktree for ${takeoverIdleMinutes} minutes`));
-    return false;
-  }
-
-  // Your own worktrees are looked at every two minutes: that is how soon the factory notices you picked a PR up or finished.
-  // A worktree the factory made for itself is nobody else's, so it is not watched.
-  const watchTimer = setInterval(() => {
-    void (async () => {
-      // After a reload the worktree of a taken PR may not be known yet; find it, so the takeover can end.
-      for (const p of q.takenPipelines.all()) {
-        const row = q.review.get(p.review_id);
-        if (row !== undefined && row.state === "OPEN" && p.taken_by !== "you" && !fixerTargets.has(row.id)) await ensureBranchWorktree(row).catch(() => undefined);
-      }
-      for (const [reviewId, target] of [...fixerTargets]) {
-        if (target.worktree.endsWith("__branch")) continue;
-        const row = q.review.get(reviewId);
-        if (row === undefined || row.state !== "OPEN" || q.pipeline.get(reviewId) === undefined) continue;
-        await worktreeTick(row).catch((cause: unknown) => bb.log.warn(`watching the worktree of ${prLabel(row)}: ${errorMessage(cause)}`));
-      }
-    })();
-  }, 2 * 60_000);
-  bb.onDispose(() => clearInterval(watchTimer));
-
-  // -- learn: after a merge ------------------------------------------------------
-  //
-  // When a PR the factory worked on merges, everything people said on it is
-  // written to telemetry beside what the AI found, and one hidden thread
-  // matches the two: for each human comment, did an AI finding name it first
-  // (found), name it and lose it (demoted), or not see it (missed), and for a
-  // miss, why and where a fix belongs. The result is the PR's recall. A weekly
-  // automation reads these records and proposes skill and prompt changes.
-
-  const learnLane: Lane = {
-    title: "learn",
-    intro: (row) => [
-      `You compare what human reviewers said on merged pull request #${row.number} of ${row.owner}/${row.repo} ("${row.title}") with what the AI review found. Answer with exactly one fenced block tagged ${LEARN_FENCE} containing JSON, and nothing after it.`,
-      `The PR's worktree is ${row.worktree}; run git and gh there when you need the code. You are read-only: never modify files, commit, push, or post to GitHub.`,
-    ].join("\n"),
-    shared: true,
-    visible: false,
-    providerId: aiReviewProvider.trim(),
-    model: aiReviewModel,
-    replaceOnIntroChange: false,
-    // A new thread per PR; the job's row holds its thread.
-    get: () => undefined,
-    upsert: (id, threadId) => {
-      const job = q.learnJob.get(id);
-      if (job !== undefined) q.saveLearnJob.run({ ...job, thread_id: threadId });
-    },
-    setJob: () => undefined,
-    remove: () => undefined,
-  };
-
-  /** Capture a closed PR's human comments and AI findings, and start the match. `force` runs it again. */
-  async function startLearn(row: ReviewRow, force = false): Promise<string> {
-    const rounds = q.rounds.all(row.id).filter((r) => r.status === "posted");
-    if (rounds.length === 0) return "no AI round ran on this PR";
-    const known = q.learnJob.get(row.id);
-    if (known !== undefined && !force) return `already ${known.status}`;
-    const login = await viewerLogin(row);
-    const threads = await refreshThreads(row).catch(() => cachedThreads(row));
-    const conversation = await host.call("gh_conversation", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
-    // The factory's own posts are not reviewer comments, whatever era they are from.
-    const factoryPosted = (body: string) => body.includes(FACTORY_MARKER) || FACTORY_THREAD.test(body.split("\n")[0] ?? "") || /\(AI final check\)/.test(body.split("\n")[0] ?? "");
-    const clip = (text: string, n: number) => (text.length <= n ? text : `${text.slice(0, n)}...`);
-    // The commit each comment was made on. With the rounds' heads and times it says, without a model, whether the
-    // reviewer was looking at code the AI had already reviewed: only those comments measure the review.
-    const commitOf = new Map<string, string>();
-    try {
-      for (const c of (await host.call("gh_comment_commits", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row))).commits) commitOf.set(c.url, c.commitId);
-    } catch (cause) {
-      bb.log.warn(`comment commits of ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-    // A file's text at a commit, read once; null when the commit is gone from the worktree (a rebase) or the file is not there.
-    const shown = new Map<string, Promise<string | null>>();
-    const fileAt = (sha: string, path: string): Promise<string | null> => {
-      const key = `${sha}:${path}`;
-      let hit = shown.get(key);
-      if (hit === undefined) {
-        hit = host.call("git_show", { worktree: row.worktree, sha, path }, hostOptions(row)).then((r) => r.content).catch(() => null);
-        shown.set(key, hit);
-      }
-      return hit;
-    };
-    type Timing = { commit: string | null; timing: "reviewed" | "unreviewed_head" | "before_review"; timingBy?: "content" };
-    const timing = async (url: string | null, at: string | null, path: string | null): Promise<Timing> => {
-      const commit = url === null ? null : commitOf.get(url) ?? null;
-      const when = at === null ? Date.now() : Date.parse(at);
-      const before = rounds.filter((r) => (r.finished_at ?? Infinity) <= when);
-      if (before.length === 0) return { commit, timing: "before_review" };
-      // With no commit recorded (a conversation comment), the newest round before it stands for what the reviewer saw.
-      if (commit === null || before.some((r) => r.head_sha === commit)) return { commit, timing: "reviewed" };
-      // A merge from the base branch gives the PR a new head without touching the commented file. The reviewer was then
-      // looking at code a round had reviewed, so the comment measures the review, not the factory's timing.
-      if (path !== null) {
-        const text = await fileAt(commit, path);
-        if (text !== null) {
-          for (const head of new Set(before.map((r) => r.head_sha).reverse())) {
-            if ((await fileAt(head, path)) === text) return { commit, timing: "reviewed", timingBy: "content" };
-          }
-        }
-      }
-      return { commit, timing: "unreviewed_head" };
-    };
-    // What people said: the first comment of each thread a person opened, and review bodies and conversation comments with text.
-    // The author's agent replies under your login, but only inside threads, so its replies are never a thread's first comment.
-    const humans: Record<string, unknown>[] = [];
-    for (const t of threads) {
-      const first = t.comments[0];
-      if (first === undefined || factoryPosted(first.body) || isBot(first.author)) continue;
-      humans.push({
-        url: first.url, author: first.author, path: t.path, line: t.line ?? t.originalLine, createdAt: first.createdAt, ...(await timing(first.url, first.createdAt, t.path)), resolved: t.isResolved, body: clip(first.body, 4_000),
-        replies: t.comments.slice(1, 6).map((c) => ({ author: c.author, body: clip(c.body, 500) })),
-      });
-    }
-    for (const r of conversation.reviews) {
-      if (r.body.trim() === "" || factoryPosted(r.body) || isBot(r.author) || (r.author === login && isMine(row))) continue;
-      humans.push({ url: r.url, author: r.author, path: null, line: null, createdAt: r.submittedAt, ...(await timing(r.url, r.submittedAt, null)), state: r.state, body: clip(r.body, 4_000) });
-    }
-    for (const c of conversation.comments) {
-      if (factoryPosted(c.body) || isBot(c.author) || (c.author === login && isMine(row))) continue;
-      humans.push({ url: c.url, author: c.author, path: null, line: null, createdAt: c.createdAt, ...(await timing(c.url, c.createdAt, null)), body: clip(c.body, 4_000) });
-    }
-    const all = q.findings.all(row.id);
-    const modelOf = new Map(rounds.map((r) => [r.round, r.model]));
-    const findings = all.map((f) => ({
-      id: f.id, round: f.round, label: f.severity, source: f.source ?? "review", model: modelOf.get(f.round) ?? null, path: f.path, line: f.line, title: f.title, body: clip(f.body, 800),
-      status: f.status, note: f.note, inline: f.inline === 1,
-    }));
-    // Findings no round closed: what became of them is judged once, on the merged code.
-    const open = findings.filter((f) => f.status === "open");
-    const roundRows = rounds.map((r) => ({
-      round: r.round, kind: roundKind(r), model: r.model, headSha: r.head_sha, startedAt: new Date(r.started_at).toISOString(), finishedAt: r.finished_at === null ? null : new Date(r.finished_at).toISOString(),
-      perf: r.perf, reviewUrl: r.review_url, jobId: `${row.id}:round:${r.round}`,
-    }));
-    const fixItems = q.fixRuns.all(row.id).map((r) => ({ run: r.run, kind: r.kind, trigger: r.trigger, status: r.status, headBefore: r.head_before, headAfter: r.head_after, items: toFixRun(r).items, check: toFixRun(r).check }));
-    emitTelemetry({ type: "pr_closed", reviewId: row.id, pr: prLabel(row), url: row.url, mine: isMine(row), state: row.state, headSha: row.head_sha, baseRef: row.base_ref, prBody: clip(withNeedsYou(row.body ?? "", null), 6_000), humans, findings, rounds: roundRows, fixRuns: fixItems });
-    const now = Date.now();
-    if (humans.length === 0 && open.length === 0) {
-      const result = { total: 0, found: 0, demoted: 0, missed: 0, items: [], reviewedFirst: { total: 0, found: 0, demoted: 0, missed: 0 }, addressed: addressedRate(findings, []) };
-      q.saveLearnJob.run({ review_id: row.id, thread_id: null, status: "done", result_json: JSON.stringify(result), error: null, started_at: now, finished_at: now });
-      emitTelemetry({ type: "recall", reviewId: row.id, pr: prLabel(row), mine: isMine(row), ...result, roundJob: roundRows.at(-1)?.jobId ?? null });
-      return "no human comments and no open findings; nothing to judge";
-    }
-    q.saveLearnJob.run({ review_id: row.id, thread_id: null, status: "running", result_json: JSON.stringify({ humans: humans.map((h) => ({ url: h.url, timing: h.timing })), findings }), error: null, started_at: now, finished_at: null });
-    try {
-      const prompt = learnPrompt(factoryFiles, { pr: prLabel(row), humans, findings, fixItems, rounds: roundRows, open, mergedSha: row.head_sha });
-      noteJobPrompt(`${row.id}:learn`, prompt, learnLane.intro(row));
-      await laneSend(learnLane, row, "learn", prompt);
-      return `matching ${humans.length} human comment${humans.length === 1 ? "" : "s"} against ${findings.length} AI finding${findings.length === 1 ? "" : "s"}, and judging ${open.length} that no round closed`;
-    } catch (cause) {
-      q.saveLearnJob.run({ review_id: row.id, thread_id: null, status: "failed", result_json: null, error: errorMessage(cause), started_at: now, finished_at: Date.now() });
-      throw cause;
-    }
-  }
-
-  /**
-   * The addressed rate of a merged PR: of the AI findings posted, how many led to a change. A finding a round marked
-   * fixed counts, and so does one the after-merge look judged addressed. Obsolete and declined are answers without a
-   * change; ignored is no answer. Broken down by label, by the turn that raised it, and by the model the round ran on.
-   */
-  type FindingOutcome = { id: string; label: string; source: string; model: string | null; status: string };
-  function addressedRate(findings: FindingOutcome[], judged: { id: string; outcome: string }[]) {
-    const verdict = new Map(judged.map((j) => [j.id, j.outcome]));
-    const outcome = (f: FindingOutcome) => (f.status === "fixed" ? "addressed" : f.status === "obsolete" ? "declined" : verdict.get(f.id) ?? "unjudged");
-    const tally = (rows: FindingOutcome[]) => {
-      const t = { posted: rows.length, addressed: 0, declined: 0, ignored: 0, unjudged: 0 };
-      for (const f of rows) t[outcome(f) as "addressed" | "declined" | "ignored" | "unjudged"]++;
-      return t;
-    };
-    const by = (key: (f: FindingOutcome) => string) => Object.fromEntries([...new Set(findings.map(key))].map((k) => [k, tally(findings.filter((f) => key(f) === k))]));
-    return { ...tally(findings), byLabel: by((f) => f.label), bySource: by((f) => f.source), byModel: by((f) => f.model ?? "unknown") };
-  }
-
-  async function completeLearn(reviewId: string, text: string | null, error: string | null): Promise<void> {
-    const row = q.review.get(reviewId);
-    const job = q.learnJob.get(reviewId);
-    if (row === undefined || job === undefined || job.status !== "running") return;
-    const jobId = `${reviewId}:learn`;
-    try {
-      if (error !== null || text === null) throw new Error(error ?? "the learn thread returned nothing");
-      const reply = parseLearnReply(text);
-      const captured = parseJson<{ humans?: { url: string; timing: string }[]; findings?: FindingOutcome[] }>(job.result_json, {});
-      const timingOf = new Map((captured.humans ?? []).map((h) => [h.url, h.timing]));
-      const items = reply.items.map((i) => ({ ...i, timing: timingOf.get(i.url) ?? "unknown" }));
-      const tally = (rows: typeof items) => ({ total: rows.length, found: rows.filter((i) => i.match === "found").length, demoted: rows.filter((i) => i.match === "demoted").length, missed: rows.filter((i) => i.match === "missed").length });
-      // The number that measures the review: comments made on a commit an AI round had already reviewed.
-      const reviewedFirst = tally(items.filter((i) => i.timing === "reviewed"));
-      const result = { ...tally(items), reviewedFirst, addressed: addressedRate(captured.findings ?? [], reply.findings), summary: reply.summary, items };
-      q.saveLearnJob.run({ ...job, status: "done", result_json: JSON.stringify(result), finished_at: Date.now() });
-      const roundJob = `${reviewId}:round:${q.rounds.all(reviewId).filter((r) => r.status === "posted").at(-1)?.round ?? 0}`;
-      emitTelemetry({ type: "recall", reviewId, pr: prLabel(row), mine: isMine(row), ...result, roundJob });
-      recordJob({ jobId, stage: "learn", row, lane: learnLane, threadId: job.thread_id, startedAt: job.started_at, status: "ok", reply: text, result: { total: result.total, found: result.found, demoted: result.demoted, missed: result.missed, reviewedFirst, addressed: result.addressed } });
-      if (reviewedFirst.total > 0) emitOutcome(roundJob, "human_recall", reviewedFirst.found / reviewedFirst.total, `${reviewedFirst.found} found, ${reviewedFirst.demoted} demoted, ${reviewedFirst.missed} missed of ${reviewedFirst.total} comments made on a reviewed head`);
-      if (result.addressed.posted > 0) emitOutcome(roundJob, "addressed_rate", result.addressed.addressed / result.addressed.posted, `${result.addressed.addressed} of ${result.addressed.posted} AI findings led to a change`);
-    } catch (cause) {
-      q.saveLearnJob.run({ ...job, status: "failed", error: errorMessage(cause).slice(0, 2_000), finished_at: Date.now() });
-      recordJob({ jobId, stage: "learn", row, lane: learnLane, threadId: job.thread_id, startedAt: job.started_at, status: "failed", error: errorMessage(cause), reply: text });
-      bb.log.warn(`learn on ${prLabel(row)}: ${errorMessage(cause)}`);
-    }
-    if (job.thread_id !== null) await bb.sdk.threads.archive({ threadId: job.thread_id }).catch(() => undefined);
-  }
-
+    newId,
+    simpleHash,
+    errorMessage,
+    parseJson,
+    getReview: (id) => q.review.get(id),
+    requireReview,
+    allReviews: () => q.reviews.all(),
+    syncReview: (id) => syncReview(id),
+    refreshThreads,
+    cachedThreads,
+    hasCachedThreads: (id) => q.threadsCache.get(id) !== undefined,
+    setConversationCache: (id, json, at) => { q.setConversationCache.run(id, json, at); },
+    deleteBoardStage: (id) => { q.deleteBoardStage.run(id); },
+    githubStage,
+    summarizeCard: (row) => summarize(row),
+    publish,
+    chatProjectId,
+    sectionId,
+    primaryHostId,
+    sharedWorkspace,
+    waitForEnvironment,
+    getSharedEnv: (key) => q.sharedEnv.get(key)?.environment_id,
+    setSharedEnv: (key, envId) => { q.setSharedEnv.run(key, envId); },
+    allSharedEnvs: () => q.allSharedEnvs.all(),
+    getSlackKv: (key) => q.slackKv.get(key)?.value,
+    setSlackKv: (key, value) => { q.setSlackKv.run(key, value); },
+    slackReply: (reviewId, message, key) => slackReply(reviewId, message, key),
+    slackMe: () => sc.me || null,
+    isBot,
+    botNames: () => bots,
+    checkOk: CHECK_OK,
+    checkFailed: CHECK_FAILED,
+    mapPromptText: String(mapPrompt),
+  });
   // -- Slack bridge -------------------------------------------------------------
   //
   // One Slack channel is the factory's room. A PR you post there (the PR
@@ -5927,12 +3208,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   /** The bb thread that answers in a PR's Slack thread: on your PR its folder thread on the branch; on others' the analyst. */
   async function prAgentThread(row: ReviewRow): Promise<string | null> {
-    if (!isMine(row)) return null;
-    const target = await ensureBranchWorktree(row);
-    const environmentId = q.sharedEnv.get(`path:${target.worktree}`)?.environment_id;
-    if (environmentId === undefined) return null;
-    await ensurePrAnchor(row, environmentId, target.worktree);
-    return q.sharedEnv.get(`anchor:${target.worktree}`)?.environment_id ?? null;
+    return factory.prAgentThread(row);
   }
 
   const SLACK_NOTE = "Slack renders Markdown; keep answers short and lead with the answer. When a message is not for you, or you have nothing to add, reply with exactly <silent/> and nothing else. Do not @mention other agents or bots unless a person in the thread explicitly asks you to.";
@@ -6013,13 +3289,13 @@ export default async function plugin(bb: BbPluginApi) {
       return "moved to Babysit";
     }
     if (verb === "review") {
-      startFactory(row, true);
+      factory.start(row, true);
       return "AI round queued";
     }
-    if (verb === "hold") return takeOver(row, "you", "you took it over from Slack");
-    if (verb === "release") return handBack(row, "you handed it back from Slack");
-    if ((verb === "fix" || verb === "deslop") && isMine(row)) {
-      await startFixRun(row, verb, "manual");
+    if (verb === "hold") return factory.hold(row, "you", "you took it over from Slack");
+    if (verb === "release") return factory.release(row, "you handed it back from Slack");
+    if ((verb === "fix" || verb === "deslop") && factory.isMine(row)) {
+      await factory.startManualFix(row, verb);
       return verb === "fix" ? "the author's agent is fixing" : "the author's agent is deslopping";
     }
     return `${verb} runs on your own PRs only`;
@@ -6177,14 +3453,10 @@ export default async function plugin(bb: BbPluginApi) {
     await refreshThreads(row).catch(() => undefined);
     publish(row.id, "pending");
     // Your own review from here: a comment or a change request waits on the author; an approval moves to Babysit through GitHub's state.
-    const stageNow = q.pipeline.get(row.id)?.stage;
-    if (event !== "APPROVE" && (stageNow === "human_review" || (isMine(row) && stageNow === "babysit"))) {
-      if (isMine(row)) void startFixRun(row, "fix", "human");
-      else setStage(row, "changes_requested");
-    }
+    factory.onViewerSubmittedReview(row, event);
     // Re-read GitHub now so the card moves (an approval to Babysit) without waiting for the next board refresh.
     void lightSync(requireReview(row.id))
-      .then(() => advanceFactory(row.id))
+      .then(() => factory.advance(row.id))
       .catch((cause: unknown) => bb.log.warn(`sync after review on ${prLabel(row)}: ${errorMessage(cause)}`));
     return { url: result.url, posted: pending.length };
   }
@@ -6208,27 +3480,25 @@ export default async function plugin(bb: BbPluginApi) {
     reviews_list: () => ({ reviews: boardCards() }),
     factory_start: async ({ reviewId }) => {
       const row = requireReview(reviewId);
-      startFactory(row, true);
+      factory.start(row, true);
       return { review: summarize(requireReview(reviewId)) };
     },
-    fix_runs: ({ reviewId }) => ({ runs: q.fixRuns.all(requireReview(reviewId).id).map(toFixRun) }),
+    fix_runs: ({ reviewId }) => ({ runs: factory.fixRuns(requireReview(reviewId).id) }),
     slack_post: ({ reviewId, on }) => setOnSlack(reviewId, on),
-    pr_threads: async () => ({ prs: await prThreads() }),
+    pr_threads: async () => ({ prs: await factory.prThreads() }),
     fix_start: async ({ reviewId, kind }) => {
       const row = requireReview(reviewId);
-      if (q.pipeline.get(row.id) === undefined) setStage(row, "fixing");
-      await startFixRun(row, kind, "manual");
+      await factory.startManualFix(row, kind);
       return { review: summarize(requireReview(reviewId)) };
     },
     factory_hold: async ({ reviewId, on }) => {
       const row = requireReview(reviewId);
-      const note = on ? await takeOver(row, "you", "you took it over") : await handBack(row, "you handed it back");
+      const note = on ? await factory.hold(row, "you", "you took it over") : await factory.release(row, "you handed it back");
       return { review: summarize(requireReview(reviewId)), note };
     },
     factory_stop: ({ reviewId }) => {
       requireReview(reviewId);
-      q.deletePipeline.run(reviewId);
-      publish(reviewId, "board");
+      factory.stop(reviewId);
       return { review: summarize(requireReview(reviewId)) };
     },
     board_move: ({ reviewId, stage }) => ({ review: moveCard(reviewId, stage) }),
@@ -6242,12 +3512,13 @@ export default async function plugin(bb: BbPluginApi) {
     reviews_remove: async ({ reviewId }) => {
       const row = q.review.get(reviewId);
       // The PR leaves the desk: so does the section in its description.
-      if (row !== undefined) await dropNeedsYou(row).catch((cause: unknown) => bb.log.warn(`the waiting-on-the-author section of ${prLabel(row)}: ${errorMessage(cause)}`));
+      if (row !== undefined) await factory.dropNeedsYou(row).catch((cause: unknown) => bb.log.warn(`the waiting-on-the-author section of ${prLabel(row)}: ${errorMessage(cause)}`));
       for (const seat of q.seats.all(reviewId)) await chatReset(reviewId, seat.provider_id);
       q.deleteSimplifier.run(reviewId);
       q.deleteSimple.run(reviewId);
       q.deleteBoardStage.run(reviewId);
-      for (const stmt of [q.deletePipeline, q.deleteRounds, q.deleteFindings, q.deleteAiReviewer, q.deleteBabysitter, q.deleteMap, q.deleteFixRuns, q.deleteFixer, q.deleteChecker]) stmt.run(reviewId);
+      q.deleteMap.run(reviewId);
+      factory.removeReview(reviewId);
       q.deleteReview.run(reviewId);
       publish(reviewId, "removed");
       // The worktree goes with the card, unless it has local changes.
@@ -6528,22 +3799,22 @@ export default async function plugin(bb: BbPluginApi) {
             if (ref === "") return { exitCode: 1, stderr: `usage: bb review-desk ${command} <reviewId | owner/repo#N | PR URL | PR number | an absolute path inside the PR's worktree>` };
             const pr = parsePrRef(ref);
             const number = /^#?\d+$/.test(ref) ? Number(ref.replace("#", "")) : null;
-            const open = q.reviews.all().filter((r) => r.state === "OPEN" && q.pipeline.get(r.id) !== undefined);
+            const open = q.reviews.all().filter((r) => r.state === "OPEN" && factory.hasRun(r.id));
             const matches = open.filter((r) =>
               r.id === ref
               || (pr !== null && r.owner.toLowerCase() === pr.owner.toLowerCase() && r.repo.toLowerCase() === pr.repo.toLowerCase() && r.number === pr.number)
               || (number !== null && r.number === number)
-              || (ref.startsWith("/") && [fixerTargets.get(r.id)?.worktree, r.worktree].some((w) => w !== undefined && (ref === w || ref.startsWith(`${w}/`)))),
+              || (ref.startsWith("/") && [factory.getBranchTarget(r.id)?.worktree, r.worktree].some((w) => w !== undefined && (ref === w || ref.startsWith(`${w}/`)))),
             );
             if (matches.length === 0 && ref.startsWith("/")) {
               // The worktrees are found lazily; after a reload, look them up before saying no.
-              for (const r of open) if (!fixerTargets.has(r.id) && isMine(r)) await ensureBranchWorktree(r).catch(() => undefined);
-              matches.push(...open.filter((r) => [fixerTargets.get(r.id)?.worktree].some((w) => w !== undefined && (ref === w || ref.startsWith(`${w}/`)))));
+              for (const r of open) if (factory.getBranchTarget(r.id) === undefined && factory.isMine(r)) await factory.ensureBranchWorktree(r).catch(() => undefined);
+              matches.push(...open.filter((r) => [factory.getBranchTarget(r.id)?.worktree].some((w) => w !== undefined && (ref === w || ref.startsWith(`${w}/`)))));
             }
             if (matches.length === 0 && !ref.startsWith("/") && (ref.startsWith(".") || ref.includes("/")) && pr === null) return { exitCode: 1, stderr: `give an absolute path (for example "$(pwd)"), a PR number, or owner/repo#N; got ${ref}` };
             if (matches.length !== 1) return { exitCode: 1, stderr: matches.length === 0 ? `no open PR in the factory matches ${ref}` : `${ref} matches ${matches.length} PRs: ${matches.map((r) => prLabel(r)).join(", ")}` };
             const row = matches[0];
-            const note = command === "hold" ? await takeOver(row, "you", "you took it over") : await handBack(row, "you handed it back");
+            const note = command === "hold" ? await factory.hold(row, "you", "you took it over") : await factory.release(row, "you handed it back");
             return ok({ note, card: summarize(requireReview(row.id)) }, note);
           }
           case "move": {
@@ -6556,40 +3827,36 @@ export default async function plugin(bb: BbPluginApi) {
             const [action, reviewId] = rest;
             const row = requireReview(reviewId ?? "");
             if (action === "ping") {
-              const failures = await ping(row, "test", "Review Desk can reach you");
+              const failures = await factory.ping(row, "test", "Review Desk can reach you");
               return failures.length === 0 ? ok({ ok: true }, "Sent a test ping to every configured sink") : { exitCode: 1, stderr: `Ping failed: ${failures.join("; ")}` };
             }
             if (action === "resolve") {
-              const last = q.rounds.all(row.id).filter((r) => r.status === "posted").at(-1);
-              const resolved = last === undefined ? 0 : await resolveFindingThreads(row, last.head_sha);
+              const last = factory.store.q.rounds.all(row.id).filter((r) => r.status === "posted").at(-1);
+              const resolved = last === undefined ? 0 : await factory.resolveFindingThreads(row, last.head_sha);
               return ok({ resolved }, `Resolved ${resolved} thread${resolved === 1 ? "" : "s"} for fixed or obsolete findings`);
             }
             if (action === "report") {
-              const last = q.fixRuns.all(row.id).filter((r) => r.kind === "deslop" && r.status === "done").at(-1);
+              const last = factory.store.q.fixRuns.all(row.id).filter((r) => r.kind === "deslop" && r.status === "done").at(-1);
               if (last === undefined) return { exitCode: 1, stderr: "no finished deslop run on this PR" };
-              const url = await postDeslopReport(row, last.run);
+              const url = await factory.postDeslopReport(row, last.run);
               return ok({ url }, `Posted the report of deslop run ${last.run}: ${url}`);
             }
             if (action === "hold" || action === "release") {
-              const note = action === "hold" ? await takeOver(row, "you", "you took it over") : await handBack(row, "you handed it back");
+              const note = action === "hold" ? await factory.hold(row, "you", "you took it over") : await factory.release(row, "you handed it back");
               return ok({ note, card: summarize(requireReview(row.id)) }, note);
             }
             if (action === "learn") {
-              const started = await startLearn(row, args.includes("--force"));
-              return ok({ started, job: q.learnJob.get(row.id) ?? null }, `Learn on ${row.owner}/${row.repo}#${row.number}: ${started}`);
+              const started = await factory.startLearn(row, args.includes("--force"));
+              return ok({ started, job: factory.getLearnJob(row.id) }, `Learn on ${row.owner}/${row.repo}#${row.number}: ${started}`);
             }
             if (action === "prompt") {
-              // The round-1 review prompt as the reviewer would get it at a head, with nothing started and nothing posted.
-              // For replays: --replay keeps the reviewer off GitHub, --skills-sha freezes the repository's skills at a commit
-              // (the PR's merge base), --description gives the description as it was, --variant bare and --omit measure parts.
               const head = flag("head") ?? row.head_sha;
               const base = flag("base") ?? row.base_sha;
               const variant = flag("variant") === "bare" ? "bare" : "full";
               const omit = (flag("omit") ?? "").split(",").map((x) => x.trim()).filter((x) => x !== "");
               const files = await host.call("git_files", { worktree: row.worktree, baseSha: base, headSha: head }, hostOptions(row));
-              const resolved = await stageSkills(row, "review", files.files.map((f) => f.path), `${row.id}:prompt`, flag("skills-sha") ?? null);
-              jobSkills.delete(`${row.id}:prompt`);
-              // bare keeps only the repository's own skills; --omit drops a source: personal, repo, agents, topic.
+              const resolved = await factory.stageSkills(row, "review", files.files.map((f) => f.path), `${row.id}:prompt`, flag("skills-sha") ?? null);
+              factory.telemetry.deleteSkills(`${row.id}:prompt`);
               const kept = resolved.files.filter((f) => (variant === "bare" ? f.source === "repo" || f.source === "topic" : !omit.includes(f.source)));
               const block = skillsBlock(kept, resolved.found, repoSkills(factoryFiles.skills, row.owner, row.repo));
               const describe = flag("description");
@@ -6609,28 +3876,16 @@ export default async function plugin(bb: BbPluginApi) {
               return ok({ prompt, intro: reviewerIntro(row), version: factoryFiles.versions.review, variant, omit, skillsSha: resolved.found.sha, skills: kept.map((f) => ({ name: f.name, source: f.source, path: f.path, digest: f.digest })) }, prompt);
             }
             if (action === "fix" || action === "deslop") {
-              if (q.pipeline.get(row.id) === undefined) setStage(row, "fixing");
-              await startFixRun(row, action, "manual");
-            } else if (action === "start") startFactory(row, true);
-            else if (action === "stop") {
-              q.deletePipeline.run(row.id);
-              publish(row.id, "board");
-            } else if (action === "needs-you") {
-              // What the section in the PR's description would say now; nothing is written.
-              const p = q.pipeline.get(row.id);
-              const block = p === undefined || !isMine(row) ? null : needsYouBlock({ ...needsYou(row, p), head: row.head_sha });
-              return ok({ block, inDescription: needsYouIn(row.body ?? "") !== null }, block ?? "nothing is waiting on you");
+              await factory.startManualFix(row, action);
+            } else if (action === "start") factory.start(row, true);
+            else if (action === "stop") factory.stop(row.id);
+            else if (action === "needs-you") {
+              const preview = factory.needsYouPreview(row);
+              return ok(preview, preview.block ?? "nothing is waiting on you");
             } else if (action !== "show") return { exitCode: 1, stderr: "usage: bb review-desk factory <start|stop|show|hold|release|ping|resolve|fix|deslop|report|learn|prompt|needs-you> <reviewId> [--head <sha>] [--base <sha>] [--force]" };
             const card = summarize(requireReview(row.id));
-            const rounds = q.rounds.all(row.id);
-            const findings = q.findings.all(row.id);
-            const text = [
-              `${card.owner}/${card.repo}#${card.number} is in ${card.stage === null ? "merged or closed" : BOARD_STAGE_LABEL[card.stage]}${card.factory?.needsYou ? `; needs you: ${card.factory.needsYou}` : ""}${card.factory?.taken ? `; you have it since ${new Date(card.factory.taken.at).toISOString()} (${card.factory.taken.note})` : ""}`,
-              ...rounds.map((r) => `  round ${r.round} (${roundKind(r)}${r.perf === null ? "" : `, perf ${r.perf}`}) ${r.status} at ${r.head_sha.slice(0, 10)}${r.high_value === null ? "" : `, ${r.high_value} above nit`}${r.review_url ? ` ${r.review_url}` : ""}${r.error ? ` (${r.error})` : ""}`),
-              ...findings.map((f) => `    [${f.status}] r${f.round} ${f.severity} ${f.path}:${f.line} ${f.title}`),
-              ...q.fixRuns.all(row.id).map((r) => `  ${r.kind} run ${r.run} (${r.trigger}) ${r.status}${r.status === "running" && r.phase ? ` [${r.phase}]` : ""}${r.checks > 0 ? `, checked ${r.checks}x` : ""}${r.head_after ? ` -> ${r.head_after.slice(0, 10)}` : ""}${r.error ? `: ${r.error}` : ""}${r.summary ? `\n    ${r.summary}` : ""}`),
-            ].join("\n");
-            return ok({ card, rounds, findings }, text);
+            const shown = factory.showSummary(row);
+            return ok({ card, state: shown.state, rounds: shown.rounds, findings: shown.findings }, shown.text);
           }
           case "refresh": {
             const result = await refreshBoard();
@@ -6677,6 +3932,7 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.onDispose(() => {
+    factory.dispose();
     bb.log.info("disposed");
   });
   bb.log.info("loaded");
