@@ -1141,14 +1141,32 @@ export default async function plugin(bb: BbPluginApi) {
 
   // -- repository resolution -------------------------------------------------
 
-  /** A project checkout for owner/repo: one whose origin is it, else one with any remote pointing at it (a fork you push to). */
-  async function findProjectRepo(owner: string, repo: string): Promise<{ repoPath: string; hostId: string; projectId: string } | null> {
-    const projects = await bb.sdk.projects.list();
-    const sourceOf = async (projectId: string) => {
-      const detail = await bb.sdk.projects.get({ projectId });
-      const sources = (detail as { sources?: { type: string; path: string; hostId: string; isDefault: boolean }[] }).sources ?? [];
-      return sources.find((s) => s.type === "local_path" && s.isDefault) ?? sources.find((s) => s.type === "local_path") ?? null;
+  type ProjectSource = { type: string; path: string; hostId: string; isDefault: boolean };
+  /** The bb projects and their local checkouts, each read at most once: one lookup serves every PR of a board refresh. */
+  function projectLookup() {
+    let projects: ReturnType<typeof bb.sdk.projects.list> | null = null;
+    const sources = new Map<string, Promise<ProjectSource | null>>();
+    return {
+      projects: () => (projects ??= bb.sdk.projects.list()),
+      sourceOf: (projectId: string): Promise<ProjectSource | null> => {
+        let source = sources.get(projectId);
+        if (source === undefined) {
+          source = bb.sdk.projects.get({ projectId }).then((detail) => {
+            const all = (detail as { sources?: ProjectSource[] }).sources ?? [];
+            return all.find((s) => s.type === "local_path" && s.isDefault) ?? all.find((s) => s.type === "local_path") ?? null;
+          });
+          sources.set(projectId, source);
+        }
+        return source;
+      },
     };
+  }
+  type ProjectLookup = ReturnType<typeof projectLookup>;
+
+  /** A project checkout for owner/repo: one whose origin is it, else one with any remote pointing at it (a fork you push to). */
+  async function findProjectRepo(owner: string, repo: string, lookup: ProjectLookup = projectLookup()): Promise<{ repoPath: string; hostId: string; projectId: string } | null> {
+    const projects = await lookup.projects();
+    const { sourceOf } = lookup;
     for (const project of projects) {
       if (!remoteMatches(project.gitRemoteUrl, owner, repo)) continue;
       const source = await sourceOf(project.id);
@@ -1254,20 +1272,22 @@ export default async function plugin(bb: BbPluginApi) {
    * A review opened before any project matched its repository runs from a
    * private clone outside every project, so threads cannot start there. Once a
    * project has a checkout with a remote for it, the review moves onto that
-   * checkout (its worktree follows on the next prepare).
+   * checkout (its worktree follows on the next prepare). Every sync tries,
+   * whether or not the head moved. True when the review moved.
    */
-  async function rehome(row: ReviewRow): Promise<void> {
-    if (row.project_id !== null) return;
-    const found = await findProjectRepo(row.owner, row.repo).catch(() => null);
-    if (found === null) return;
+  async function rehome(row: ReviewRow, lookup?: ProjectLookup): Promise<boolean> {
+    if (row.project_id !== null) return false;
+    const found = await findProjectRepo(row.owner, row.repo, lookup).catch(() => null);
+    if (found === null) return false;
     q.setRepoHome.run(found.repoPath, found.hostId, found.projectId, row.id);
     for (const stmt of q.clearEnvironments) stmt.run(row.id);
     factory.clearEnvironments(row.id);
     bb.log.info(`${prLabel(row)} now uses the ${found.repoPath} checkout`);
+    return true;
   }
 
-  async function syncReview(reviewId: string): Promise<{ review: Review; headChanged: boolean }> {
-    await rehome(requireReview(reviewId));
+  async function syncReview(reviewId: string, lookup?: ProjectLookup): Promise<{ review: Review; headChanged: boolean }> {
+    const rehomed = await rehome(requireReview(reviewId), lookup);
     const row = requireReview(reviewId);
     const pr = await host.call("gh_pr", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
     const headChanged = pr.headRefOid !== row.head_sha;
@@ -1286,6 +1306,8 @@ export default async function plugin(bb: BbPluginApi) {
     // A PR someone has a map of gets one at the new head too.
     if (headChanged && autoMap && q.map.get(reviewId)?.markdown) wantMap(fresh, false);
     publish(reviewId, "synced");
+    // The factory sees the project on a tick; a card it stopped for having none carries on from there.
+    if (rehomed) void factory.advance(reviewId).catch((cause: unknown) => bb.log.warn(`factory ${prLabel(fresh)}: ${errorMessage(cause)}`));
     return { review: toReview(fresh), headChanged };
   }
 
@@ -1450,11 +1472,18 @@ export default async function plugin(bb: BbPluginApi) {
     return summarize(row);
   }
 
-  /** Sync one PR with GitHub; the git fetch and file list only run when the head moved. */
-  async function lightSync(row: ReviewRow): Promise<void> {
+  /**
+   * Sync one PR with GitHub; the git fetch and file list only run when the head moved, or when the PR has just moved onto
+   * a project's checkout, which needs the fetch as well. Callers tick the factory afterwards.
+   */
+  async function lightSync(row: ReviewRow, lookup: ProjectLookup = projectLookup()): Promise<void> {
+    if (await rehome(row, lookup)) {
+      await syncReview(row.id, lookup);
+      return;
+    }
     const pr = await host.call("gh_pr", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
     if (pr.headRefOid !== row.head_sha) {
-      await syncReview(row.id);
+      await syncReview(row.id, lookup);
       return;
     }
     // The head did not move, so no fetch; this still keeps the worktree where it belongs.
@@ -1490,6 +1519,8 @@ export default async function plugin(bb: BbPluginApi) {
     boardRefreshing = (async () => {
       const rows = q.reviews.all();
       const queue = rows.filter((r) => r.state === "OPEN");
+      // One projects list for the whole refresh, read only when a PR has no project yet.
+      const lookup = projectLookup();
       const failed: BoardRefreshResult["failed"] = [];
       let synced = 0;
       // Merged and closed PRs are not synced, but their worktrees still follow the setting.
@@ -1500,7 +1531,7 @@ export default async function plugin(bb: BbPluginApi) {
         Array.from({ length: Math.min(4, queue.length) }, async () => {
           for (let row = queue.shift(); row !== undefined; row = queue.shift()) {
             try {
-              await lightSync(row);
+              await lightSync(row, lookup);
               synced++;
               await factory.advance(row.id).catch((cause: unknown) => bb.log.warn(`factory ${row.owner}/${row.repo}#${row.number}: ${errorMessage(cause)}`));
             } catch (cause) {
