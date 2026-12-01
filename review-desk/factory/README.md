@@ -184,6 +184,7 @@ flowchart TD
     SIT -- "fix (< 2 tries)" --> CIF["ci_fix_work → check → publish"]
     SIT -- "blocked" --> BLK["record fixedBy PRs; ping once if fix open"]
     SIT -- "needs_human / cap" --> PING["ci_ping (deduped by cause & 3h cooldown)"]
+    SIT & SYNC & CIF -. "cannot start" .-> NS["CI state: needs_human + reason<br/>column unchanged"] --> PING
 ```
 
 ### 5. Takeover Lifecycle (`hold` / `release`)
@@ -205,6 +206,29 @@ stateDiagram-v2
         - Otherwise -> resume via onRelease / onTick
     end note
 ```
+
+### 6. A Job That Cannot Start (all workflows)
+
+A job cannot start when its thread cannot be created, or when anything else in the executor's `start` throws. The runner reports that as `node_failed` with `atStart`, and the pure code decides the rest.
+
+```mermaid
+flowchart TD
+    ADD["PR added / tick / drag / factory start / factory fix"] --> BS{"beforeStart:<br/>bb project has a checkout?"}
+    BS -- "no (hasProject = false)" --> NP["needs_you / human_review<br/>reason: no bb project has a checkout of owner/repo<br/>notify once, no job tried"]
+    NP -- "tick with hasProject = true" --> RES["carries on by itself:<br/>review_gate (loops) · babysit (babysit_only)"]
+    BS -- "yes" --> START["start_node -> executor.start"]
+    START -- "threw: node_failed { atStart }" --> AB["stop_node: executor.onAbort closes its record<br/>(ai_rounds / fix_runs row -> failed, with the error)"]
+    AB -- "foreground node" --> NY["needs_you / human_review<br/>reason: could not start JOB: error<br/>notify once"]
+    AB -- "background CI node" --> CI["column unchanged<br/>ci.outcome = needs_human, ci.note = reason<br/>ci_ping once"]
+    NY -- "factory start / drag into Review or Fix and check / factory fix" --> START
+```
+
+- **One hook for the record**: a start failure emits the same `stop_node` effect as any stopped node, so `onAbort` closes what the executor opened (`review`: the `ai_rounds` row; `perf`: the round's perf state; `fix_work`, `fix_revise`, `fix_publish`, `fix_check`, `ci_sync`: the `fix_runs` row; `ci_babysit` opens none), the thread slot is freed, and the review queue moves on. Nothing shows as running with no thread behind it.
+- **Where the card goes** (`startFailed()` in `workflows.ts`, through `WorkflowDef.onStartFailed`): the needs-you node of the workflow, `needs_you` in `author_loop` and `babysit_only`, `human_review` in `review_loop`. A job that started and then failed keeps its node's own `onFail`.
+- **No retry on a tick**: the card rests with the reason until you restart the job by hand, the head moves, or a person reviews. A manual restart clears the reason and tries again.
+- **No bb project** (`PrSnapshot.hasProject`, from `reviews.project_id`): no thread can start on a PR that runs from Review Desk's private clone, so none is tried. `WorkflowDef.beforeStart` is asked before every agent node, the entry of each workflow checks it when the PR is added, and each `onTick` checks it first, so a card already on the board stops on its next tick. While it is stopped, ticks start nothing, CI care included.
+- **A project added later**: every sync looks for a project with a checkout of the repository (`rehome()` in `server.ts`, one projects list per board refresh) and ticks the factory. The tick sees `hasProject`, clears the reason, and carries on where the card would have started: the review round in the loops (`resumeLoop()`), Babysit and its CI check in `babysit_only`.
+- **Not in the PR description**: both reasons are about your machine (`isLocalReason()`), so the Waiting-on-the-author section leaves them out.
 
 ---
 
