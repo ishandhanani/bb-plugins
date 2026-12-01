@@ -5,7 +5,7 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { AI_LABELS, AI_LABEL_MEANING, AI_REVIEW_FENCE, FIX_FENCE, type PriorFinding } from "./factory-spec";
+import { AI_LABELS, AI_LABEL_MEANING, AI_REVIEW_FENCE, FIX_FENCE, type PriorFinding } from "./factory-spec.ts";
 
 export type SkillStage = "review" | "perf" | "fix" | "check" | "babysit";
 
@@ -102,6 +102,14 @@ export function repoSkills(config: SkillsConfig, owner: string, repo: string): R
     return { ...repoSkills(config, o ?? owner, r ?? repo), ...Object.fromEntries(Object.entries(entry).filter(([k]) => k !== "sameAs")) };
   }
   return { ...EMPTY, ...entry, source: entry.source ?? key ?? `${owner}/${repo}` };
+}
+
+/** The text of a repository's CI guide (ci.guide in the skills map; a fork reads its upstream's through sameAs), or null when it has none. */
+export function ciGuide(files: FactoryFiles, owner: string, repo: string): string | null {
+  const guide = repoSkills(files.skills, owner, repo).ci.guide;
+  if (guide === "") return null;
+  const path = join(files.dir, guide);
+  return existsSync(path) ? readFileSync(path, "utf8").trim() : null;
 }
 
 /** One file a job is told to read, and where it came from. */
@@ -347,8 +355,6 @@ export interface BabysitContext {
   /** It is your own PR, so a fix of any size goes to the author's agent. */
   mine: boolean;
   skills: string;
-  /** The repository's CI guide file, relative to the plugin's folder; empty when it has none. */
-  guide: string;
 }
 
 export function babysitPrompt(files: FactoryFiles, c: BabysitContext): string {
@@ -357,11 +363,7 @@ export function babysitPrompt(files: FactoryFiles, c: BabysitContext): string {
     c.conflicting ? "GitHub reports merge conflicts with the base branch." : "",
     c.failing.length === 0 ? "No failing checks are reported." : `Failing checks:\n${c.failing.map((f) => `  ${f.name}${f.url ? ` ${f.url}` : ""}`).join("\n")}`,
   ].filter((l) => l !== "").join("\n");
-  let guide = "(this repository has no CI guide; go by its skills and its contribution guide)";
-  if (c.guide !== "") {
-    const path = join(files.dir, c.guide);
-    if (existsSync(path)) guide = readFileSync(path, "utf8").trim();
-  }
+  const guide = ciGuide(files, c.owner, c.repo) ?? "(this repository has no CI guide; go by its skills and its contribution guide)";
   const actions = c.canAct
     ? [
         `- \`merge_base\`: the branch conflicts with ${c.baseRef}, or a fix has landed on ${c.baseRef} since the merge base (check git log <merge-base>..origin/${c.baseRef}), or a test fails only against an old base. The base is merged into the branch and pushed for you; do not merge yourself. A conflict is never a reason for needs_human.`,

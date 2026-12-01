@@ -1,6 +1,6 @@
 // Pluggable CI Babysitter node executor.
 import { BABYSIT_FENCE, babysitIntro, parseBabysitReply } from "../../factory-spec.ts";
-import { babysitPrompt, repoSkills } from "../../factory-prompts.ts";
+import { babysitPrompt } from "../../factory-prompts.ts";
 import type { FactoryStore } from "../store.ts";
 import type { FactoryTelemetry } from "../telemetry.ts";
 import type { FactoryHostDeps, NodeExecContext, NodeExecutor, SlotSpec } from "../types.ts";
@@ -36,7 +36,6 @@ export function createBabysitExecutor(deps: FactoryHostDeps, store: FactoryStore
       const failing = (ctx.params.failing as { name: string; url: string | null }[] | undefined) ?? ctx.ciFailing(ctx.row);
       const conflicting = Boolean(ctx.params.conflicting ?? ctx.row.mergeable === "CONFLICTING");
       const jobId = `${ctx.reviewId}:babysit:${ctx.headSha}:${pass}`;
-      const map = repoSkills(deps.factoryFiles.skills, ctx.row.owner, ctx.row.repo);
       const skills = await ctx.stageSkills("babysit", [], jobId);
       const prompt = babysitPrompt(deps.factoryFiles, {
         owner: ctx.row.owner,
@@ -51,7 +50,6 @@ export function createBabysitExecutor(deps: FactoryHostDeps, store: FactoryStore
         canAct: ctx.canAct(ctx.row),
         mine: ctx.isMine(ctx.row),
         skills: skills.block,
-        guide: map.ci.guide,
       });
       const spec = babysitSpec(ctx);
       telemetry.notePrompt(jobId, prompt, spec.intro(ctx.row));
