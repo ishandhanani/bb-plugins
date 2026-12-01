@@ -126,6 +126,8 @@ flowchart TD
 
 `projectColumn()` shows the card in Babysit only while a person's approval stands and the factory's review of the current head is posted (`reviewedAtHead()`); until then the card is in the factory's stage. A PR that is not in the factory keeps GitHub's column.
 
+A card that rests in Your review with no round at all (added while an approval still skipped review) is reviewed on the next tick.
+
 ### 3. `babysit_only` (CI care you choose, no AI review)
 
 You set it: drag the card into Babysit by hand, or add the PR with `bb review-desk open <PR> --babysit`. You clear it: drag the card to any other column, which returns it to the normal loop at that column's node. The factory's own Babysit at the end of `author_loop` (`ready_gate`) does not set it. The card carries a **CI only** badge (`factory.babysitOnly`, from `isBabysitOnly()`); the mode is the run's `workflowId` in `factory_runs`.

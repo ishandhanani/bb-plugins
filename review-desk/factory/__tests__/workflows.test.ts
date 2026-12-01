@@ -397,6 +397,7 @@ describe("review_loop workflow (teammate PRs)", () => {
     assert.equal(started(s1.effects)[0].nodeId, "review");
     assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "ai_review");
 
+
     const s2 = dispatch(WORKFLOWS, state, { type: "card_moved", to: "changes_requested" }, pr, CONFIG, t + 2000);
     assert.equal(s2.state.currentNode, "changes_requested");
   });
@@ -430,6 +431,39 @@ describe("review_loop workflow (teammate PRs)", () => {
     assert.equal(projectColumn(WORKFLOWS, s2.state, pushed), "changes_requested");
     const s3 = dispatch(WORKFLOWS, s2.state, { type: "tick" }, pushed, CONFIG, t + 5000 + CONFIG.settleMs);
     assert.deepEqual(started(s3.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "delta"]]);
+  });
+
+  it("reviews a PR that rests in Your review with no round at all, and leaves a card parked by hand elsewhere alone", () => {
+    const t = 7_000_000;
+    // The state the old rule left behind: added while approved, so its review was skipped.
+    for (const pr of [approved(), makePr({ mine: false, canAct: false })]) {
+      const skipped = createRunState(WORKFLOWS, "review_loop", pr, CONFIG, t, { entry: "human_review" }).state;
+      assert.equal(skipped.reviewedHead, null);
+      const s1 = dispatch(WORKFLOWS, skipped, { type: "tick" }, pr, CONFIG, t + 1000);
+      assert.deepEqual(started(s1.effects).map((r) => [r.nodeId, r.params.kind, r.params.round]), [["review", "full", 1]]);
+      assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "ai_review");
+      // Reviewed: from here it is a card like any other, and a push is reviewed too.
+      const reviewed = { ...pr, postedRounds: 1, fullRoundCount: 1, lastFullRoundHead: pr.headSha, lastRound: { round: 1, headSha: pr.headSha, status: "posted", kind: "full" as const, highValue: 0 } };
+      const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: started(s1.effects)[0].id, output: round(1, "full", pr.headSha) }, reviewed, CONFIG, t + 2000);
+      assert.equal(s2.state.currentNode, "human_review");
+      assert.equal(started(dispatch(WORKFLOWS, s2.state, { type: "tick" }, reviewed, CONFIG, t + 3000).effects).length, 0);
+      const pushed = { ...reviewed, headSha: "head_2222222" };
+      const s3 = dispatch(WORKFLOWS, s2.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 5000);
+      assert.equal(started(dispatch(WORKFLOWS, s3.state, { type: "tick" }, pushed, CONFIG, t + 5000 + CONFIG.settleMs).effects)[0].nodeId, "review");
+    }
+
+    // Still parked, with nothing reviewed yet, after a push: your own PR dragged to Needs you, and a card dragged to Changes requested.
+    const mine = makePr();
+    const theirs = makePr({ mine: false, canAct: false });
+    const parked = [
+      { pr: mine, state: dispatch(WORKFLOWS, createRunState(WORKFLOWS, "author_loop", mine, CONFIG, t, { entry: "review_idle" }).state, { type: "card_moved", to: "human_review" }, mine, CONFIG, t).state },
+      { pr: theirs, state: dispatch(WORKFLOWS, createRunState(WORKFLOWS, "review_loop", theirs, CONFIG, t, { entry: "review_idle" }).state, { type: "card_moved", to: "changes_requested" }, theirs, CONFIG, t).state },
+    ];
+    for (const { pr, state } of parked) {
+      const pushed = { ...pr, headSha: "head_2222222" };
+      const s1 = dispatch(WORKFLOWS, state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 5000);
+      assert.equal(started(dispatch(WORKFLOWS, s1.state, { type: "tick" }, pushed, CONFIG, t + 5000 + CONFIG.settleMs).effects).length, 0);
+    }
   });
 
   it("hands off to human_review when converged and moves to changes_requested after viewer review", () => {
