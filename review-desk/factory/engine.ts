@@ -195,6 +195,13 @@ function enterNode(
         state.taken.interrupted = { nodeId: node.id, params: evalParams, headSha: pr.headSha, background };
         return;
       }
+      // Every agent node is entered here: the workflow can refuse the start (a PR with no bb project), and the card takes its edge.
+      const refused = workflows[state.workflowId]?.beforeStart?.(ctx) ?? null;
+      if (refused !== null) {
+        if (opts.forkId !== undefined) delete state.forks[opts.forkId];
+        applyEdge(workflows, state, pr, config, now, refused, effects, { hops });
+        return;
+      }
       const slot = typeof node.slot === "function" ? node.slot(ctx) : node.slot;
       const nodeParams = node.params ? { ...evalParams, ...node.params(ctx) } : { ...evalParams };
       const runId = nextId(state, "nr");

@@ -693,6 +693,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       mine: isMine(row),
       loginKnown: myLogin !== null,
       githubStage: deps.githubStage(row),
+      hasProject: row.project_id !== null,
       canAct: canAct(row),
       conflicting: row.mergeable === "CONFLICTING",
       pendingChecks: card.checks.pending,
