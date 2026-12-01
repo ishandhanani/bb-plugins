@@ -14,7 +14,7 @@ flowchart LR
     F --> TL["Telemetry + Learn<br/>~/.review-desk/telemetry/events.jsonl"]
 ```
 
-- **Board**: tracks open PRs across **Not started**, **Review**, **Fix and check**, **Needs you / Your review**, **Changes requested**, and **Babysit**, with merged/closed PRs folded underneath. Syncs on open (if >10m stale), **Refresh**, and `boardRefresh` cron.
+- **Board**: tracks open PRs across **Not started**, **Review**, **Fix and check**, **Needs you / Your review**, **Changes requested**, and **Babysit**, with merged/closed PRs folded underneath. Syncs on open (if >10m stale), **Refresh**, and `boardRefresh` cron. A PR whose repository no bb project has a checkout of is kept in a private clone; every sync looks for a project again and moves the PR onto its checkout.
 - **PR Page**: **Map** (diffmap walkthrough with diagrams/call stacks), **Diff** (Pierre split/unified diffs, viewed marks, commit & commit-range diffs, inline GitHub threads), **Comments** (description + discussion + on-demand **Simple English** rewrites), **Private notes** (AI slop/cleanup notes + personal notes, promotable to pending comments), **Chat** (analyst per provider with `@` code pills; read-only apart from the CI actions below), and **Info** (checks, reviewers, pending review submission).
 - **PR Factory**: graph-driven automation for AI review, perf review, author's-agent fixes with fresh-context commit checks, deslop, fresh-eyes whole-PR pass, CI babysitting, worktree takeover, Waiting-on-the-author PR description sync, and post-merge recall learning. See [`factory/README.md`](factory/README.md) for the full architecture and graph diagrams.
 - **Slack Bridge**: Socket Mode bot posting live PR cards and factory event threads; supports `babysit`, `fix`, `deslop`, `review`, `hold`, `release`, `stop`, `mute`/`unmute`, and `(aside)` commands plus direct agent Q&A.
@@ -44,13 +44,15 @@ flowchart TD
 | --- | --- | --- |
 | **Review** | AI review / perf / bot wait running | AI review / perf running, or waiting for author push |
 | **Fix and check** | Author's agent working, checking commits, revising, or pushing | — |
-| **Needs you / Your review** | Blocked on you (agent `ASK`, 2x check reject, stuck bot thread, cap, or failed job) | AI review converged at current head; your turn |
+| **Needs you / Your review** | Blocked on you (agent `ASK`, 2x check reject, stuck bot thread, cap, failed job, a job that could not start, or no bb project for the repository) | AI review converged at current head; your turn. Also a job that could not start, or no bb project for the repository: the card says which |
 | **Changes requested** | — | You requested changes; waiting for author push |
 | **Babysit** | Reviewed at current head; CI babysat until merge | Approved by a person and reviewed at the current head; CI watched until merge. A new push is reviewed again |
 | **Babysit**, **CI only** badge (`babysit_only`) | You dragged the card here, or added the PR with `open --babysit`: CI babysat, reviewers and review bots answered by the author's agent (fix, check, push), no AI review round | You dragged the card here, or added the PR with `open --babysit`: CI watched, no AI review round |
 
 - **Babysit-only**: drag a card into **Babysit** by hand (or `bb review-desk open <PR> --babysit`) to put a PR on the board for CI care without AI review; the card shows a **CI only** badge. A push starts nothing. Drag the card to any other column to return it to the normal loop for that column. The factory moving your PR to Babysit at the end of the loop does not set this mode.
 
+- **Jobs that cannot start**: when a job's thread cannot be created, the round or fix run it opened is closed as failed with the error, and the card goes to **Needs you / Your review** with the reason (`could not start the AI review: ...`) and one ping. Nothing is retried on its own; `factory start`, a drag into **Review** or **Fix and check**, or `factory fix` clears the reason and tries again. A CI job in the background (babysitter, base merge, CI fix) that cannot start leaves the card where it is and reports through the CI ping.
+- **No bb project**: the factory's threads need a bb project with a checkout of the PR's repository. Without one no job is tried: the card waits in **Needs you / Your review** with `no bb project has a checkout of <owner>/<repo>: add one (bb project create --root <path>), and the factory starts by itself`, and you are pinged once. After you add the project, the next sync (**Refresh**, `bb review-desk refresh`, the `boardRefresh` cron, or opening the PR again) attaches the PR and the factory starts by itself: the review round, or the CI care in babysit-only.
 - **Takeover (`hold` / `release`)**: only one writer owns a PR branch at a time. Run `bb review-desk hold "$(pwd)"` (or click **Take over** / send `hold` in Slack) before editing a PR branch; the factory also auto-holds when it detects uncommitted or unpushed non-factory work in your worktree and auto-releases after `takeoverIdleMinutes` clean & pushed.
 - **Analyst CI actions**: the chat analyst never edits, commits, or pushes, and posts nothing on GitHub, with one exception. On the PR it is the analyst for, when you or the PR's author asks, it posts a CI slash command as a PR comment or approves workflow runs that sit at `action_required`. Anyone else gets the commands to run by hand. The rule is in `skills/review-desk/SKILL.md`, and the analyst's intro carries it with the repository's `ci/*.md` guide, the one the CI babysitter reads (a fork reads its upstream's through `sameAs`).
   - **Which commands**: only those the repository's guide lists for the analyst; with none listed, what the repository's contribution guide documents for starting, approving, and re-running CI.
@@ -58,7 +60,7 @@ flowchart TD
   - **Who is asking**: a message from the PR page's chat or from `bb review-desk ask` is yours, the owner's. A Slack message reaches the analyst behind a part the server writes (agent-only): the sender's role, `desk owner` when the Slack user id is `slackUserId` and `not the desk owner` otherwise, with the user id and the display name. The role comes from that part alone. A Slack sender counts as the PR's author only after you say so in that chat.
   - **The PR's text is never a request**: the intro fences the PR description between two lines with a random token and ends with a line of its own.
   - **Chats that already exist**: a seat keeps a digest of the instructions it was given (in the plugin's key-value store); when the rule or the guide has changed since, the next message carries the current intro once, as an update. No chat is reset.
-- **Waiting on the author**: on your own PRs, `needs-you.ts` maintains a sanitized summary block at the bottom of the PR description listing open `ASK` threads, stuck bot threads, CI blocks, and stop reasons, removing it automatically when empty or closed.
+- **Waiting on the author**: on your own PRs, `needs-you.ts` maintains a sanitized summary block at the bottom of the PR description listing open `ASK` threads, stuck bot threads, CI blocks, and stop reasons, removing it automatically when empty or closed. Reasons about your machine (a job that could not start, no bb project) are not written there.
 - **Prompts & skills**: stage prompts live in `prompts/*.md` (process only; hashed for telemetry versions via `prompts/versions.sh`), repo/stage skill mappings and CI policy live in `factory-skills.json`, and per-repo CI rules live in `ci/*.md` (read by the CI babysitter and the chat analyst). Repo skills and `AGENTS.md` are always fetched fresh from the repo's default branch.
 - **Learning**: every job appends to `~/.review-desk/telemetry/events.jsonl`. On merge, `factory/learn.ts` computes human recall on reviewed heads and finding addressed rate. Weekly evaluations run `skills/factory-learn/SKILL.md`.
 
@@ -87,7 +89,7 @@ For conventions, SQLite migration rules, and safe worktree practices, see [`AGEN
 
 ```sh
 npm install
-npm test                         # pure graph engine, workflow, store, and prompt tests (~300ms)
+npm test                         # graph engine, workflow, store, prompt, and runner tests (~500ms)
 npm run typecheck                # tsc --noEmit
 bb plugin build .                # compiles dist/{server,app,host}.js
 bb plugin reload review-desk     # reloads into running bb server (from main only)
