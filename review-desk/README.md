@@ -15,7 +15,7 @@ flowchart LR
 ```
 
 - **Board**: tracks open PRs across **Not started**, **Review**, **Fix and check**, **Needs you / Your review**, **Changes requested**, and **Babysit**, with merged/closed PRs folded underneath. Syncs on open (if >10m stale), **Refresh**, and `boardRefresh` cron.
-- **PR Page**: **Map** (diffmap walkthrough with diagrams/call stacks), **Diff** (Pierre split/unified diffs, viewed marks, commit & commit-range diffs, inline GitHub threads), **Comments** (description + discussion + on-demand **Simple English** rewrites), **Private notes** (AI slop/cleanup notes + personal notes, promotable to pending comments), **Chat** (read-only analyst per provider with `@` code pills), and **Info** (checks, reviewers, pending review submission).
+- **PR Page**: **Map** (diffmap walkthrough with diagrams/call stacks), **Diff** (Pierre split/unified diffs, viewed marks, commit & commit-range diffs, inline GitHub threads), **Comments** (description + discussion + on-demand **Simple English** rewrites), **Private notes** (AI slop/cleanup notes + personal notes, promotable to pending comments), **Chat** (analyst per provider with `@` code pills; read-only apart from the CI actions below), and **Info** (checks, reviewers, pending review submission).
 - **PR Factory**: graph-driven automation for AI review, perf review, author's-agent fixes with fresh-context commit checks, deslop, fresh-eyes whole-PR pass, CI babysitting, worktree takeover, Waiting-on-the-author PR description sync, and post-merge recall learning. See [`factory/README.md`](factory/README.md) for the full architecture and graph diagrams.
 - **Slack Bridge**: Socket Mode bot posting live PR cards and factory event threads; supports `babysit`, `fix`, `deslop`, `review`, `hold`, `release`, `stop`, `mute`/`unmute`, and `(aside)` commands plus direct agent Q&A.
 
@@ -52,8 +52,9 @@ flowchart TD
 - **Babysit-only**: drag a card into **Babysit** by hand (or `bb review-desk open <PR> --babysit`) to put a PR on the board for CI care without AI review; the card shows a **CI only** badge. A push starts nothing. Drag the card to any other column to return it to the normal loop for that column. The factory moving your PR to Babysit at the end of the loop does not set this mode.
 
 - **Takeover (`hold` / `release`)**: only one writer owns a PR branch at a time. Run `bb review-desk hold "$(pwd)"` (or click **Take over** / send `hold` in Slack) before editing a PR branch; the factory also auto-holds when it detects uncommitted or unpushed non-factory work in your worktree and auto-releases after `takeoverIdleMinutes` clean & pushed.
+- **Analyst CI actions**: the chat analyst never edits, commits, or pushes, and posts nothing on GitHub, with one exception. On the PR it is the analyst for, when you or the PR's author asks (in the PR's chat or its Slack thread), it posts the repository's CI slash commands as a PR comment and approves workflow runs that sit at `action_required`. Before any approval it reads what the commits since the last approved head change, and refuses, naming the file, when a workflow, a CI script, or what a runner executes at install or start changes. Anyone else gets the commands to run by hand. Its intro carries the repository's `ci/*.md` guide, the one the CI babysitter reads (a fork reads its upstream's through `sameAs`); the rule itself is in `skills/review-desk/SKILL.md`.
 - **Waiting on the author**: on your own PRs, `needs-you.ts` maintains a sanitized summary block at the bottom of the PR description listing open `ASK` threads, stuck bot threads, CI blocks, and stop reasons, removing it automatically when empty or closed.
-- **Prompts & skills**: stage prompts live in `prompts/*.md` (process only; hashed for telemetry versions via `prompts/versions.sh`), repo/stage skill mappings and CI policy live in `factory-skills.json`, and per-repo CI rules live in `ci/*.md`. Repo skills and `AGENTS.md` are always fetched fresh from the repo's default branch.
+- **Prompts & skills**: stage prompts live in `prompts/*.md` (process only; hashed for telemetry versions via `prompts/versions.sh`), repo/stage skill mappings and CI policy live in `factory-skills.json`, and per-repo CI rules live in `ci/*.md` (read by the CI babysitter and the chat analyst). Repo skills and `AGENTS.md` are always fetched fresh from the repo's default branch.
 - **Learning**: every job appends to `~/.review-desk/telemetry/events.jsonl`. On merge, `factory/learn.ts` computes human recall on reviewed heads and finding addressed rate. Weekly evaluations run `skills/factory-learn/SKILL.md`.
 
 See [`factory/README.md`](factory/README.md) for detailed workflow diagrams, CI babysit flow, takeover states, and recipes for adding new workflows, parallel `fork`/`join` nodes, and custom node executors.
@@ -81,7 +82,7 @@ For conventions, SQLite migration rules, and safe worktree practices, see [`AGEN
 
 ```sh
 npm install
-npm test                         # pure graph engine, workflow, and store tests (~250ms)
+npm test                         # pure graph engine, workflow, store, and prompt tests (~300ms)
 npm run typecheck                # tsc --noEmit
 bb plugin build .                # compiles dist/{server,app,host}.js
 bb plugin reload review-desk     # reloads into running bb server (from main only)
