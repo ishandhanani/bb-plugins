@@ -17,7 +17,7 @@ import { BOARD_STAGES, BOARD_STAGE_LABEL, isBoardStage, isPipelineStage, type Bo
 import { agentReply, prCard } from "./slack-blocks";
 import { runSocketMode, slackApi, SlackApiError, type SlackEnvelope } from "./slack-client";
 import { reviewerIntro } from "./factory-spec";
-import { loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
+import { analystIntro, loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
 import { createFactory } from "./factory/runner.ts";
 import { pinForDrop } from "./factory/engine.ts";
 import { FACTORY_MIGRATIONS } from "./factory/store.ts";
@@ -1629,20 +1629,6 @@ export default async function plugin(bb: BbPluginApi) {
     return null;
   }
 
-  function seatIntro(row: ReviewRow): string {
-    return [
-      `You are the analyst for pull request #${row.number} of ${row.owner}/${row.repo}: "${row.title}". The reviewer will chat with you about the PR here.`,
-      `Your working directory is a detached worktree at the PR head ${row.head_sha}. The merge base with ${row.base_ref} is ${row.base_sha}.`,
-      `The full diff is: git diff ${row.base_sha} ${row.head_sha}. One file: git diff ${row.base_sha} ${row.head_sha} -- <path>. Base version of a file: git show ${row.base_sha}:<path>.`,
-      "You are read-only: never modify files, never commit, never push. Read files and run read-only commands to verify claims before making them.",
-      "The reviewer attaches code as pills: @-mentions of a line range, a changed file, a commit, a GitHub review thread, or the PR description. Each pill's content arrives with the message as a context block titled \"Context for @<pill>\"; in range excerpts, > marks the selected lines. Treat those blocks as the code the reviewer is pointing at.",
-      "Answer for the reviewer: specific, concise, citing paths and line numbers. When asked to draft a GitHub comment, write ready-to-post Markdown with no preamble.",
-      "",
-      "PR description:",
-      row.body.trim() === "" ? "(none)" : row.body.trim().slice(0, 6000),
-    ].join("\n");
-  }
-
   async function excerpt(row: ReviewRow, selection: SelectionRef): Promise<string> {
     return excerptAt(row, selection.side === "old" ? row.base_sha : row.head_sha, selection.path, selection.startLine, selection.endLine);
   }
@@ -1735,7 +1721,7 @@ export default async function plugin(bb: BbPluginApi) {
       visibility: hideSeatThreads ? "hidden" : "visible",
       // The intro is agent-only context so the chat transcript starts with the
       // reviewer's own question.
-      input: [{ type: "text", text: seatIntro(row), mentions: [], visibility: "agent-only" }, ...blocks],
+      input: [{ type: "text", text: analystIntro(factoryFiles, row), mentions: [], visibility: "agent-only" }, ...blocks],
     });
     const now = Date.now();
     q.upsertSeat.run(row.id, providerId, thread.id, knownEnvironment, now);
@@ -2962,7 +2948,7 @@ export default async function plugin(bb: BbPluginApi) {
   // moves. The factory's events (AI rounds, the author's agent's runs, babysit
   // actions, hand-offs) are replies in that thread; only hand-offs mention
   // you. What is written in a PR thread goes to the PR's agent (on your PR the
-  // "#N · PR" thread on its branch; on others' the read-only analyst), and its
+  // "#N · PR" thread on its branch; on others' the analyst), and its
   // answer comes back. An @mention or DM anywhere else starts a bb thread of its
   // own. Plain words are handled before any model: (aside), mute, unmute, stop,
   // and on a PR babysit / fix / deslop / review. People outside slackSteerers
@@ -3395,8 +3381,8 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
     if (row !== undefined && target === null) {
-      // Someone else's PR: the read-only analyst answers.
-      const seat = await chatSend(row.id, defaultProvider, sc.model || null, `${await slackName(ev.user)} (Slack): ${text}\n\n${SLACK_NOTE}`, null);
+      // Someone else's PR: the analyst answers. It acts on CI only for the desk's owner or the PR's author, so the owner is marked.
+      const seat = await chatSend(row.id, defaultProvider, sc.model || null, `${await slackName(ev.user)} (Slack${ev.user === sc.me ? ", the desk's owner" : ""}): ${text}\n\n${SLACK_NOTE}`, null);
       kvSet(`turn:${seat.threadId}`, { channel: ev.channel, threadTs, ts: ev.ts } satisfies SlackTurn);
       startWorking(seat.threadId, ev.channel, threadTs);
       await react(ev.channel, ev.ts, "eyes");
