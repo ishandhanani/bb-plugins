@@ -45,6 +45,21 @@ describe("a repository's CI guide", () => {
   });
 });
 
+describe("the sglang CI guide", () => {
+  it("names the analyst's commands, and keeps the test-selection commands for the owner", () => {
+    assert.match(SGLANG_GUIDE, /\*\*The chat analyst's commands\.\*\* `\/tag-and-rerun-ci`, `\/approve-ci`, and `\/rerun-failed-ci`; the test-selection commands \(`\/rerun-test`, `\/rerun-group`, `\/run-cpu-ci`\) only when the desk's owner asks/);
+  });
+
+  it("checks the PR's own changes to the CI machinery, so a merge of main is not refused", () => {
+    assert.match(SGLANG_GUIDE, /1\. The PR's own changes: `git diff origin\/main\.\.\.<head> --name-only`/);
+    assert.doesNotMatch(SGLANG_GUIDE, /<last approved head>\.\.HEAD/);
+    for (const path of ["`.github/`", "`scripts/ci/`", "`docker/`", "`.pre-commit-config.yaml`", "`python/setup.py`", "`python/pyproject*.toml`", "`sgl-router/scripts/build.sh`", "`build.rs`", "`test/run_suite.py`"]) assert.ok(SGLANG_GUIDE.includes(path), path);
+    assert.match(SGLANG_GUIDE, /3\. F is empty: approve\. F is not empty, there is a last approved head, and `git diff <last approved head> <head> -- <F>` is empty: approve/);
+    assert.match(SGLANG_GUIDE, /Otherwise do not approve: answer `needs_human` and name the files\./);
+    assert.match(SGLANG_GUIDE, /The last approved head is the newest commit of the PR that carries a `ci\/run-ci-approved` status/);
+  });
+});
+
 describe("the analyst's intro", () => {
   it("carries the CI exception: what it may do, for whom, and the safety check", () => {
     const intro = analystIntro(FILES, PR);
