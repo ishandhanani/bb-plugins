@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRunState, dispatch, pinForDrop, projectColumn } from "../engine.ts";
 import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
-import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, isLocalReason, manualFixRefusal, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
+import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, isLocalReason, manualFixRefusal, noProjectReason, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
   maxRounds: 6,
@@ -29,6 +29,7 @@ function makePr(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
     mine: true,
     loginKnown: true,
     githubStage: "unreviewed",
+    hasProject: true,
     canAct: true,
     conflicting: false,
     pendingChecks: 0,
@@ -891,6 +892,117 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
   });
 });
 
+describe("a PR with no bb project (no agent thread can start on it)", () => {
+  const SETTLED = CONFIG.settleMs + CONFIG.botSettleMs + 60_000;
+  const WHY = "no bb project has a checkout of ai-dynamo/dynamo: add one (bb project create --root <path>), and the factory starts by itself";
+  const notified = (effects: FactoryEffect[]) => effects.flatMap((e) => (e.type === "notify" ? [e.why] : []));
+  const mine = makePr({ hasProject: false });
+  const theirs = makePr({ hasProject: false, mine: false, canAct: false });
+
+  /** The PR added to the board in each workflow, and the node that hands it to you there. */
+  const added = (t: number) => {
+    const babysit = createRunState(WORKFLOWS, "author_loop", mine, CONFIG, t, { entry: "review_idle" });
+    return [
+      { name: "author_loop", pr: mine, restsAt: "needs_you", ...createRunState(WORKFLOWS, "author_loop", mine, CONFIG, t) },
+      { name: "review_loop", pr: theirs, restsAt: "human_review", ...createRunState(WORKFLOWS, "review_loop", theirs, CONFIG, t) },
+      // open --babysit: a new card moved into Babysit before any job.
+      { name: BABYSIT_ONLY, pr: mine, restsAt: "needs_you", ...dispatch(WORKFLOWS, babysit.state, { type: "card_moved", to: "babysit" }, mine, CONFIG, t) },
+    ];
+  };
+
+  it("stops when it is added: no node starts, the needs-you node says why, and you are told once", () => {
+    const t = 1_000_000;
+    assert.equal(noProjectReason(mine), WHY);
+    for (const card of added(t)) {
+      assert.equal(card.state.workflowId, card.name);
+      assert.equal(card.state.currentNode, card.restsAt, card.name);
+      assert.equal(card.state.needsYou, WHY);
+      assert.equal(projectColumn(WORKFLOWS, card.state, card.pr), "human_review");
+      assert.equal(card.effects.some((e) => e.type === "start_node" || e.type === "schedule_timer"), false, `${card.name}: nothing starts or counts down`);
+      assert.deepEqual(card.state.active, {});
+      assert.deepEqual(notified(card.effects), [WHY]);
+
+      // Every later tick: nothing, and no second notify. Failing CI and a conflict start no CI care either.
+      const broken = { ...card.pr, canAct: true, conflicting: true, failingChecks: [{ name: "ci/test", url: null }] };
+      for (const pr of [card.pr, broken]) {
+        const tick = dispatch(WORKFLOWS, card.state, { type: "tick" }, pr, CONFIG, t + SETTLED);
+        assert.deepEqual(tick.effects, [], `${card.name}: a tick does nothing`);
+        assert.equal(tick.state.currentNode, card.restsAt);
+      }
+
+      // Asked for by hand: no agent is tried, the card says why again, and you are not told a second time.
+      const byHand = [
+        dispatch(WORKFLOWS, card.state, { type: "card_moved", to: "ai_review" }, card.pr, CONFIG, t + 1000),
+        dispatch(WORKFLOWS, card.state, { type: "manual_node", nodeId: "review_gate", params: { force: true } }, card.pr, CONFIG, t + 1000),
+        ...(card.pr.mine ? [dispatch(WORKFLOWS, card.state, { type: "manual_node", nodeId: "fix_work", params: { kind: "fix", trigger: "manual" }, resetLoop: true }, card.pr, CONFIG, t + 1000)] : []),
+      ];
+      for (const tried of byHand) {
+        assert.equal(started(tried.effects).length, 0, `${card.name}: no agent starts by hand`);
+        assert.equal(tried.state.needsYou, WHY);
+        assert.deepEqual(notified(tried.effects), []);
+        assert.deepEqual(tried.state.active, {});
+      }
+    }
+  });
+
+  it("stops a card already on the board on its next tick, whichever node it rests in", () => {
+    const t = 2_000_000;
+    // The incident's state: round 1 never started, the card sits in review_idle with nothing active.
+    const idle = createRunState(WORKFLOWS, "author_loop", makePr(), CONFIG, t, { entry: "review_idle" });
+    const stale = { ...mine, lastRound: { round: 1, headSha: mine.headSha, status: "running", kind: "full" as const, highValue: null } };
+    const tick = dispatch(WORKFLOWS, idle.state, { type: "tick" }, stale, CONFIG, t + 1000);
+    assert.deepEqual([tick.state.currentNode, tick.state.needsYou], ["needs_you", WHY]);
+    assert.deepEqual(notified(tick.effects), [WHY]);
+    assert.deepEqual(dispatch(WORKFLOWS, tick.state, { type: "tick" }, stale, CONFIG, t + 2000).effects, []);
+  });
+
+  it("starts by itself once a project has a checkout: the round in the loops, the CI care in babysit-only", () => {
+    const t = 3_000_000;
+    const [author, review, babysit] = added(t);
+
+    for (const card of [author, review]) {
+      const homed = { ...card.pr, hasProject: true };
+      const tick = dispatch(WORKFLOWS, card.state, { type: "tick" }, homed, CONFIG, t + 60_000);
+      const round = started(tick.effects);
+      assert.deepEqual(round.map((r) => [r.nodeId, r.params.kind, r.params.round]), [["review", "full", 1]], `${card.name}: round 1 starts`);
+      assert.equal(tick.state.needsYou, null);
+      assert.equal(projectColumn(WORKFLOWS, tick.state, homed), "ai_review");
+      // Once: the next tick starts nothing more.
+      assert.equal(started(dispatch(WORKFLOWS, tick.state, { type: "tick" }, homed, CONFIG, t + 61_000).effects).length, 0);
+    }
+
+    // A sync that attaches the project and finds a new head at once resumes the same way.
+    const pushed = { ...mine, hasProject: true, headSha: "head_2222222" };
+    const moved = dispatch(WORKFLOWS, author.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 60_000);
+    assert.deepEqual(started(moved.effects).map((r) => [r.nodeId, r.headSha]), [["review", "head_2222222"]]);
+
+    // The incident's leftovers: a round at this head that never posted does not keep the card waiting.
+    const stale = { ...mine, hasProject: true, lastRound: { round: 1, headSha: mine.headSha, status: "failed", kind: "full" as const, highValue: null } };
+    assert.deepEqual(started(dispatch(WORKFLOWS, author.state, { type: "tick" }, stale, CONFIG, t + 60_000).effects).map((r) => r.nodeId), ["review"]);
+
+    // A card stopped after its round posted carries on with what follows that round, not with another round.
+    const posted = { ...mine, hasProject: true, postedRounds: 1, lastRound: { round: 1, headSha: mine.headSha, status: "posted", kind: "full" as const, highValue: 2 } };
+    assert.deepEqual(started(dispatch(WORKFLOWS, author.state, { type: "tick" }, posted, CONFIG, t + 60_000).effects).map((r) => r.nodeId), ["fix_work"]);
+
+    // Babysit-only: back to Babysit, where failing CI starts the babysitter at once; with green CI nothing starts.
+    const green = dispatch(WORKFLOWS, babysit.state, { type: "tick" }, { ...mine, hasProject: true }, CONFIG, t + 60_000);
+    assert.deepEqual([green.state.workflowId, green.state.currentNode, green.state.needsYou], [BABYSIT_ONLY, "babysit", null]);
+    assert.equal(started(green.effects).length, 0);
+    const failing = dispatch(WORKFLOWS, babysit.state, { type: "tick" }, { ...mine, hasProject: true, failingChecks: [{ name: "ci/test", url: null }] }, CONFIG, t + 60_000);
+    assert.deepEqual(started(failing.effects).map((r) => [r.nodeId, r.background]), [["ci_babysit", true]]);
+    assert.equal(failing.state.currentNode, "babysit");
+  });
+
+  it("tells you again when a project that came goes away", () => {
+    const t = 4_000_000;
+    const [author] = added(t);
+    const homed = dispatch(WORKFLOWS, author.state, { type: "tick" }, { ...mine, hasProject: true }, CONFIG, t + 1000);
+    const gone = dispatch(WORKFLOWS, homed.state, { type: "tick" }, mine, CONFIG, t + 2000);
+    assert.deepEqual([gone.state.currentNode, gone.state.needsYou], ["needs_you", WHY]);
+    assert.deepEqual(notified(gone.effects), [WHY]);
+  });
+});
+
 describe("an agent node that cannot start", () => {
   const SETTLED = CONFIG.settleMs + CONFIG.botSettleMs + 60_000;
   const NOW = { ...CONFIG, startDelayMs: 0 };
@@ -1057,7 +1169,8 @@ describe("an agent node that cannot start", () => {
     assert.equal(count(dispatch(WORKFLOWS, b2.state, { type: "tick" }, failing, CONFIG, t + 3000).effects, "start_node"), 0);
   });
 
-  it("marks the reason as local, so it stays out of the PR's public description", () => {
+  it("marks both reasons as local, so they stay out of the PR's public description", () => {
+    assert.equal(isLocalReason(noProjectReason(makePr())), true);
     assert.equal(isLocalReason(`could not start the AI review: ${ERROR}`), true);
     assert.equal(isLocalReason("6 AI rounds without converging"), false);
     assert.equal(isLocalReason("the agent stopped: no reply"), false);

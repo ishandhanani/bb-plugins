@@ -120,6 +120,8 @@ export interface PrSnapshot {
   mine: boolean;
   loginKnown: boolean;
   githubStage: BoardStage | null;
+  /** A bb project has a checkout of the repository. Without one, no agent thread can start. */
+  hasProject: boolean;
   canAct: boolean;
   conflicting: boolean;
   pendingChecks: number;
@@ -271,6 +273,8 @@ export interface WorkflowDef {
   onTick?: (ctx: EvalContext) => EdgeResult | null;
   /** Evaluated when the user drags a card to a column or invokes a manual move. */
   onMove?: (to: BoardStage, ctx: EvalContext) => { action: "remove" } | EdgeResult | null;
+  /** Evaluated before any agent node starts: the edge the card takes instead when no agent may start on this PR now, or null to start it. */
+  beforeStart?: (ctx: EvalContext) => EdgeResult | null;
   /** Evaluated when an agent node could not start (its executor threw before its thread took the turn), in place of the node's onFail. */
   onStartFailed?: (node: AgentNodeDef, error: string, ctx: EvalContext) => EdgeResult;
   /** Evaluated when takeover is released. */

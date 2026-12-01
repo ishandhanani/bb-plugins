@@ -28,6 +28,7 @@ function makePr(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
     mine: true,
     loginKnown: true,
     githubStage: "unreviewed",
+    hasProject: true,
     canAct: true,
     conflicting: false,
     pendingChecks: 0,
@@ -318,6 +319,41 @@ describe("Review Graph engine primitives", () => {
       },
     };
     assert.throws(() => createRunState({ cyclic }, "cyclic", makePr(), CONFIG, 1000), /exceeded/);
+  });
+
+  it("asks the workflow before any agent starts, and takes its edge when it refuses", () => {
+    const gated: WorkflowDef = {
+      id: "gated",
+      entry: "work",
+      nodes: {
+        work: { kind: "agent", id: "work", executor: "review", slot: "r", column: "ai_review", onDone: () => ({ to: "parked" }), onFail: () => ({ to: "parked" }) },
+        sitter: { kind: "agent", id: "sitter", executor: "ci_babysit", slot: "b", column: "keep", background: true, onDone: () => ({ stop: true }), onFail: () => ({ stop: true }) },
+        parked: { kind: "idle", id: "parked", column: "human_review" },
+      },
+      beforeStart: (ctx) => (ctx.pr.hasProject ? null : { to: "parked", mutations: [m.needsYou("no project")] }),
+      onTick: () => ({ to: "sitter", background: true }),
+    };
+    const wf = { gated };
+    const none = makePr({ hasProject: false });
+
+    // Refused at the entry: nothing starts, nothing is left active, and the card rests where the workflow sent it.
+    const r0 = createRunState(wf, "gated", none, CONFIG, 1000);
+    assert.equal(r0.effects.some((e) => e.type === "start_node"), false);
+    assert.deepEqual(r0.state.active, {});
+    assert.deepEqual([r0.state.currentNode, r0.state.needsYou], ["parked", "no project"]);
+
+    // The same for a job asked for by hand, and for a background node.
+    const byHand = dispatch(wf, r0.state, { type: "manual_node", nodeId: "work" }, none, CONFIG, 1100);
+    assert.equal(byHand.effects.some((e) => e.type === "start_node"), false);
+    assert.deepEqual([byHand.state.currentNode, byHand.state.needsYou], ["parked", "no project"]);
+    const tick = dispatch(wf, r0.state, { type: "tick" }, none, CONFIG, 1200);
+    assert.equal(tick.effects.some((e) => e.type === "start_node"), false);
+    assert.deepEqual(tick.state.active, {});
+
+    // Not refused: the agent starts, and a job asked for by hand clears what the card was waiting on you for.
+    const ok = dispatch(wf, r0.state, { type: "manual_node", nodeId: "work" }, makePr(), CONFIG, 1300);
+    assert.deepEqual(ok.effects.flatMap((e) => (e.type === "start_node" ? [e.nodeRun.nodeId] : [])), ["work"]);
+    assert.equal(ok.state.needsYou, null);
   });
 
   it("aborts a node that could not start, and routes it by the workflow's onStartFailed in place of the node's onFail", () => {

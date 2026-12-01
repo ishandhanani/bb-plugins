@@ -30,6 +30,7 @@ const PR: PrSnapshot = {
   mine: true,
   loginKnown: true,
   githubStage: "unreviewed",
+  hasProject: true,
   canAct: true,
   conflicting: false,
   pendingChecks: 0,

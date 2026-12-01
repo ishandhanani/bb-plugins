@@ -9,6 +9,7 @@ import { createFactory } from "../runner.ts";
 import { FACTORY_MIGRATIONS, createFactoryStore } from "../store.ts";
 import type { FactoryTelemetry } from "../telemetry.ts";
 import type { FactoryHostDeps, NodeExecContext, ReviewRow } from "../types.ts";
+import { noProjectReason } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
   maxRounds: 6,
@@ -149,6 +150,35 @@ describe("the runner, when a node cannot start", () => {
       assert.equal(hostCalls.filter((m) => m === "git_files").length, attempts);
       assert.equal(pings.length, 1);
       assert.equal(factory.getState(row.id)!.currentNode, "human_review");
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
+  });
+
+  it("tries no job on a PR with no bb project, and starts the round by itself on the first tick after it has one", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const row = makeRow("rev_unhomed", null);
+    const { db, factory, hostCalls, pings } = setupFactory([row]);
+    try {
+      factory.start(row, true);
+      await settled(() => factory.getState(row.id)?.currentNode === "human_review");
+      assert.equal(factory.getState(row.id)!.needsYou, noProjectReason(row));
+      assert.deepEqual(factory.store.q.rounds.all(row.id), [], "no round was opened");
+      assert.equal(hostCalls.includes("git_files"), false, "no job was tried");
+      assert.equal(pings.length, 1);
+
+      // Ticks while there is still no project: nothing.
+      await factory.advance(row.id);
+      assert.deepEqual(factory.store.q.rounds.all(row.id), []);
+      assert.equal(pings.length, 1);
+
+      // The sync attached a project (rehome sets project_id): the next tick starts round 1 with no command.
+      row.project_id = "proj_1";
+      await factory.advance(row.id);
+      await settled(() => factory.store.q.rounds.all(row.id).length === 1 && hostCalls.includes("git_files"));
+      assert.equal(factory.store.q.rounds.all(row.id)[0].round, 1);
     } finally {
       factory.dispose();
       mock.timers.reset();

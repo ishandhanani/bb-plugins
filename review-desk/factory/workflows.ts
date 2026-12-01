@@ -180,6 +180,9 @@ function needsReviewFromIdle(ctx: EvalContext): boolean {
 
 // -- A job that cannot start --------------------------------------------------
 
+/** Flag: the card is stopped because no bb project has a checkout of the PR's repository. */
+const NO_PROJECT = "noProject";
+const NO_PROJECT_WHY = "no bb project has a checkout of";
 const NO_START_WHY = "could not start";
 
 /** The resting node that hands the card to you: Needs you on your own PR and in babysit-only, Your review on someone else's. */
@@ -187,9 +190,55 @@ function needsYouNode(state: Pick<FactoryRunState, "workflowId">): string {
   return state.workflowId === "review_loop" ? "human_review" : "needs_you";
 }
 
+export function noProjectReason(pr: Pick<PrSnapshot, "owner" | "repo">): string {
+  return `${NO_PROJECT_WHY} ${pr.owner}/${pr.repo}: add one (bb project create --root <path>), and the factory starts by itself`;
+}
+
 /** A reason about this machine's bb setup, not about the PR: for the card and the pings, never for the PR's public description. */
 export function isLocalReason(why: string): boolean {
-  return why.startsWith(NO_START_WHY);
+  return why.startsWith(NO_PROJECT_WHY) || why.startsWith(NO_START_WHY);
+}
+
+/**
+ * No agent thread can start on a PR with no bb project, so none is tried: the card rests at the needs-you node with the
+ * reason, and you are told once. Null when the PR has a project.
+ */
+function stopForNoProject(ctx: EvalContext): EdgeResult | null {
+  const { pr, state } = ctx;
+  if (pr.hasProject) return null;
+  const why = noProjectReason(pr);
+  return {
+    to: needsYouNode(state),
+    mutations: [m.needsYou(why), m.setFlag(NO_PROJECT, true)],
+    effects: state.flags[NO_PROJECT] === true ? [] : [{ type: "notify", event: "needs_you", why }],
+  };
+}
+
+/**
+ * The project fact, first on every tick. Without a project the card stops (once) and nothing else on the tick runs. When
+ * a card stopped that way has a project, it carries on at `resume`. Undefined: the tick goes on as usual.
+ */
+function projectTick(ctx: EvalContext, resume: (ctx: EvalContext) => EdgeResult): EdgeResult | null | undefined {
+  const stopped = ctx.state.flags[NO_PROJECT] === true;
+  if (!ctx.pr.hasProject) return stopped ? null : stopForNoProject(ctx);
+  if (!stopped) return undefined;
+  // A job that already runs (one asked for by hand, or restarted on release) is left alone.
+  if (Object.values(ctx.state.active).some((r) => !r.background)) return { stop: true, mutations: [m.setFlag(NO_PROJECT, false)] };
+  const edge = resume(ctx);
+  return { ...edge, mutations: [m.needsYou(null), m.setFlag(NO_PROJECT, false), ...(edge.mutations ?? [])] };
+}
+
+/** Where a review loop carries on: the round that never ran, or what follows the round that posted at this head. */
+function resumeLoop(ctx: EvalContext): EdgeResult {
+  const { pr, state } = ctx;
+  const last = pr.lastRound;
+  if (last === null || last.headSha !== pr.headSha) return { to: "review_gate" };
+  // A round at this head that did not post (it could not start) runs now.
+  if (last.status !== "posted") return { to: "review_gate", force: true };
+  if (state.reviewedHead !== last.headSha) {
+    return { to: "after_review", params: { round: last.round, kind: last.kind, headSha: last.headSha, high: last.highValue ?? 0, newHigh: 0 } };
+  }
+  return { to: "convergence_gate", params: { why: "AI review is done at this head" } };
 }
 
 /** What a node's job is called in the reason shown when it could not start. */
@@ -312,6 +361,8 @@ function reviewNodes(): Record<string, NodeDef> {
       kind: "decision",
       id: "entry_router",
       decide: (ctx) => {
+        const stopped = stopForNoProject(ctx);
+        if (stopped !== null) return stopped;
         if (ctx.params.force === true || ctx.config.startDelayMs <= 0) return { to: "review_gate", force: ctx.params.force === true };
         return { to: "grace_wait" };
       },
@@ -917,6 +968,8 @@ export const authorLoopWorkflow: WorkflowDef = {
 
   onTick: (ctx) => {
     const { state, pr } = ctx;
+    const project = projectTick(ctx, resumeLoop);
+    if (project !== undefined) return project;
     const fgRunning = Object.values(state.active).some((r) => !r.background);
     // 1. New human review on your PR while waiting/babysit goes straight to author's agent.
     if ((state.currentNode === "babysit" || state.currentNode === "needs_you") && !hasAnyFixRunning(state) && pr.hasFreshHumanReview) {
@@ -953,6 +1006,7 @@ export const authorLoopWorkflow: WorkflowDef = {
   },
 
   onMove: commonMoveHandler,
+  beforeStart: stopForNoProject,
   onStartFailed: startFailed,
   onRelease: commonReleaseHandler,
 };
@@ -1015,6 +1069,8 @@ export const reviewLoopWorkflow: WorkflowDef = {
 
   onTick: (ctx) => {
     const { state, pr } = ctx;
+    const project = projectTick(ctx, resumeLoop);
+    if (project !== undefined) return project;
     const fgRunning = Object.values(state.active).some((r) => !r.background);
 
     // 1. Unreviewed head while waiting -> back into review, approved or not.
@@ -1046,6 +1102,7 @@ export const reviewLoopWorkflow: WorkflowDef = {
   },
 
   onMove: commonMoveHandler,
+  beforeStart: stopForNoProject,
   onStartFailed: startFailed,
   onRelease: commonReleaseHandler,
 };
@@ -1088,11 +1145,14 @@ export const babysitOnlyWorkflow: WorkflowDef = {
     },
 
     needs_you: { kind: "idle", id: "needs_you", column: "human_review", watchCi: (ctx) => ctx.pr.canAct },
-    babysit: { kind: "idle", id: "babysit", column: "babysit", watchCi: true, onEnter: ciTickDecision },
+    babysit: { kind: "idle", id: "babysit", column: "babysit", watchCi: true, onEnter: (ctx) => stopForNoProject(ctx) ?? ciTickDecision(ctx) },
   },
 
   onTick: (ctx) => {
     const { state, pr, config } = ctx;
+    // With a project again, the CI care starts where it would have: entering Babysit runs the CI check.
+    const project = projectTick(ctx, () => ({ to: "babysit" }));
+    if (project !== undefined) return project;
     const resting = state.currentNode === "babysit" || state.currentNode === "needs_you";
     // A person's push (a head that is not the factory's, with no bot-thread run at it yet) starts the count of bot-thread runs again.
     const personPushed = (state.counters[BOT_RUNS] ?? 0) > 0 && isPersonPush(state, pr) && !pr.triedThreadsAtHead;
@@ -1144,6 +1204,7 @@ export const babysitOnlyWorkflow: WorkflowDef = {
     };
   },
 
+  beforeStart: stopForNoProject,
   onStartFailed: startFailed,
 
   onRelease: (_headMoved, interrupted, ctx) => {
