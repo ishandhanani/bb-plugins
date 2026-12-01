@@ -763,7 +763,7 @@ const MIGRATIONS = [
   `ALTER TABLE fix_runs ADD COLUMN phase TEXT`,
   `ALTER TABLE fix_runs ADD COLUMN checks INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE fix_runs ADD COLUMN check_json TEXT`,
-  // reviewed_head: the head the last posted round saw. loop_rounds: rounds in the factory's own loop, counted from the last time the PR was ready, a person pushed, or you moved the card. want_full: the next round is a whole-PR pass. was_ready: it has been handed to you once.
+  // reviewed_head: the head the last posted round saw. loop_rounds: rounds in the factory's own loop, counted from the last time the PR was ready, a person pushed, you moved the card, or the whole-PR pass before ready began. want_full: the next round is a whole-PR pass. was_ready: it has been handed to you once.
   `ALTER TABLE pipeline ADD COLUMN reviewed_head TEXT`,
   `ALTER TABLE pipeline ADD COLUMN loop_rounds INTEGER NOT NULL DEFAULT 0`,
   `ALTER TABLE pipeline ADD COLUMN want_full INTEGER NOT NULL DEFAULT 0`,
@@ -3553,9 +3553,10 @@ export default async function plugin(bb: BbPluginApi) {
     const same = (a: string, b: string) => a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
     const seen = q.pipeline.get(row.id)?.head_seen_at ?? 0;
     // The factory's: a run says it pushed this head, or the head appeared while a run was at work (the run's own word for its head can be wrong).
+    // A run that stopped because you picked the PR up pushed nothing: a head that appeared then is yours.
     return !q.fixRuns.all(row.id).some((r) =>
       (r.head_after !== null && !same(r.head_after, r.head_before) && same(r.head_after, row.head_sha))
-      || (seen >= r.started_at && seen <= (r.finished_at ?? Date.now()) + 60_000));
+      || (r.error !== TAKEN_STOP && seen >= r.started_at && seen <= (r.finished_at ?? Date.now()) + 60_000));
   }
 
   function needsReview(row: ReviewRow, p: PipelineRow, mine: boolean, approved: boolean): boolean {
@@ -3593,6 +3594,8 @@ export default async function plugin(bb: BbPluginApi) {
     // The first round, and the pass before the PR is called ready, cover the whole PR; the rest cover what changed.
     const kind = posted.length === 0 || p.want_full === 1 ? "full" : "delta";
     q.setWantFull.run(0, row.id);
+    // The whole-PR pass before the PR is first ready runs once, after the loop has converged: what it finds gets a full count of its own.
+    if (kind === "full" && posted.length > 0) q.setLoopRounds.run(0, row.id);
     // A failed attempt at this round is replaced.
     q.insertRound.run(row.id, posted.length + 1, row.base_sha, row.head_sha, Date.now(), kind);
     publish(row.id, "board");
