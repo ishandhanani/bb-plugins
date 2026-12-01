@@ -959,6 +959,10 @@ export const reviewLoopWorkflow: WorkflowDef = {
     if (!fgRunning && needsReviewFromIdle(ctx)) {
       return { to: "review_gate" };
     }
+    // 1b. On the board with no round at all (its review was skipped while approved skipped review): review it now.
+    if (!fgRunning && state.currentNode === "human_review" && state.reviewedHead === null && pr.lastRound === null) {
+      return { to: "review_gate" };
+    }
     // 2. Waiting in review_idle.
     if (!fgRunning && state.currentNode === "review_idle") {
       if (pr.lastRound !== null && pr.lastRound.status === "posted" && pr.lastRound.headSha === pr.headSha && state.reviewedHead !== pr.lastRound.headSha && state.flags.wantFull !== true) {
