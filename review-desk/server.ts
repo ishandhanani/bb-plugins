@@ -17,7 +17,7 @@ import { BOARD_STAGES, BOARD_STAGE_LABEL, isBoardStage, isPipelineStage, type Bo
 import { agentReply, prCard } from "./slack-blocks";
 import { runSocketMode, slackApi, SlackApiError, type SlackEnvelope } from "./slack-client";
 import { reviewerIntro } from "./factory-spec";
-import { analystIntro, loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
+import { analystIntro, analystSlackInput, loadFactoryFiles, repoSkills, reviewPrompt, skillsBlock } from "./factory-prompts";
 import { createFactory } from "./factory/runner.ts";
 import { pinForDrop } from "./factory/engine.ts";
 import { FACTORY_MIGRATIONS } from "./factory/store.ts";
@@ -1721,7 +1721,7 @@ export default async function plugin(bb: BbPluginApi) {
       visibility: hideSeatThreads ? "hidden" : "visible",
       // The intro is agent-only context so the chat transcript starts with the
       // reviewer's own question.
-      input: [{ type: "text", text: analystIntro(factoryFiles, row), mentions: [], visibility: "agent-only" }, ...blocks],
+      input: [{ type: "text", text: analystIntro(factoryFiles, row, newId()), mentions: [], visibility: "agent-only" }, ...blocks],
     });
     const now = Date.now();
     q.upsertSeat.run(row.id, providerId, thread.id, knownEnvironment, now);
@@ -3381,8 +3381,9 @@ export default async function plugin(bb: BbPluginApi) {
       return;
     }
     if (row !== undefined && target === null) {
-      // Someone else's PR: the analyst answers. It acts on CI only for the desk's owner or the PR's author, so the owner is marked.
-      const seat = await chatSend(row.id, defaultProvider, sc.model || null, `${await slackName(ev.user)} (Slack${ev.user === sc.me ? ", the desk's owner" : ""}): ${text}\n\n${SLACK_NOTE}`, null);
+      // Someone else's PR: the analyst answers. It acts on CI only for the desk's owner or the PR's author, so the
+      // sender's role goes ahead of the message in a part of our own, where nothing the sender writes can reach it.
+      const seat = await deliver(row, defaultProvider, slackModelArg(), analystSlackInput({ userId: ev.user, name: await slackName(ev.user), owner: sc.me !== "" && ev.user === sc.me, text, note: SLACK_NOTE }));
       kvSet(`turn:${seat.threadId}`, { channel: ev.channel, threadTs, ts: ev.ts } satisfies SlackTurn);
       startWorking(seat.threadId, ev.channel, threadTs);
       await react(ev.channel, ev.ts, "eyes");
