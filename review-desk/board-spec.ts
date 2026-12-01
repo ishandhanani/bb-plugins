@@ -1,11 +1,13 @@
 // The board over tracked pull requests, shared by server.ts and app.tsx.
 //
-// You add a PR to the board; that starts the factory. An open PR then sits in
-// the column its auto stage says: Babysit once anyone approves it on GitHub,
-// otherwise the PR factory's stage, otherwise GitHub's state. You can drag a
-// card somewhere else; a dragged card holds its column until the auto stage
-// changes, then follows it again. A merged or closed PR leaves the columns
-// (stage null) and waits in the "merged or closed" strip until you remove it.
+// You add a PR to the board; that starts the factory, approved or not. An open
+// PR then sits in the column its auto stage says: the PR factory's stage, or
+// GitHub's state when it is not in the factory. Someone else's PR shows in
+// Babysit once a person has approved it and the factory has reviewed its
+// current head. You can drag a card somewhere else; a dragged card holds its
+// column until the auto stage changes, then follows it again. A merged or
+// closed PR leaves the columns (stage null) and waits in the "merged or
+// closed" strip until you remove it.
 //
 // The factory is one loop: Review -> Fix and check -> Review, until the head a
 // round reviewed is the PR's current head and nothing above a nit is open.
@@ -28,14 +30,14 @@ export const BOARD_STAGE_HINT: Record<BoardStage, string> = {
   fixing: "Your PR: the author's agent fixes the feedback, a fresh-context check argues against each commit, and only then is anything pushed",
   human_review: "AI review is done at the current head; your turn to approve or comment",
   changes_requested: "A reviewer asked for changes; waiting on the author",
-  babysit: "Approved by you or others; watch CI until it merges",
+  babysit: "Approved by you or others and reviewed at the current head; watch CI until it merges. A new push sends it back to Review",
 };
 
 export function isBoardStage(value: unknown): value is BoardStage {
   return typeof value === "string" && (BOARD_STAGES as readonly string[]).includes(value);
 }
 
-/** The stages the PR factory drives. Not started comes from GitHub; Babysit comes from an approval, or from the loop finishing on your own PR. */
+/** The stages the PR factory drives. Not started comes from GitHub; Babysit comes from an approval of a reviewed head, or from the loop finishing on your own PR. */
 export const PIPELINE_STAGES = ["ai_review", "fixing", "human_review", "changes_requested", "babysit"] as const;
 export type PipelineStage = (typeof PIPELINE_STAGES)[number];
 

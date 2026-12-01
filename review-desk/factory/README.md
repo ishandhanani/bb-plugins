@@ -104,10 +104,11 @@ flowchart TD
 
 ### 2. `review_loop` (teammates' PRs)
 
+An approval does not skip the loop and does not move the card by itself: an approved PR is reviewed when it is added and after every push, like any other.
+
 ```mermaid
 flowchart TD
-    IN["entry_router"] -- "already approved" --> HR["human_review<br/>(projects to Babysit)"]
-    IN -- "open" --> GW["grace_wait"] --> RG["review_gate"] --> REV["review"]
+    IN["entry_router<br/>(approved or not)"] --> GW["grace_wait"] --> RG["review_gate"] --> REV["review"]
     REV -- "touches hot path" --> PERF["perf"] --> AR["after_review"]
     REV --> AR
     AR -- "findings still moving" --> RI["review_idle<br/>(wait for author push)"]
@@ -117,11 +118,15 @@ flowchart TD
     CG -- "ready" --> HR["human_review (Your review)"]
     HR -- "your non-approval review" --> CR["changes_requested"]
     HR & CR -- "author pushes" --> RG
+    HR & CR & RI -. "approved by a person AND<br/>reviewedHead = current head" .-> BSP["card shows Babysit<br/>(projection only; CI watched)"]
+    BSP -. "author pushes" .-> RG
 ```
+
+`projectColumn()` shows the card in Babysit only while a person's approval stands and the factory's review of the current head is posted (`reviewedAtHead()`); until then the card is in the factory's stage. A PR that is not in the factory keeps GitHub's column.
 
 ### 3. Background CI Babysit Track (both workflows)
 
-Runs as `background: true` whenever a PR is in `babysit`, approved, or waiting in `needs_you`/`human_review` with `canAct`.
+Runs as `background: true` whenever a PR is in `babysit`, approved and reviewed at its current head (your own PR: approved), or waiting in `needs_you`/`human_review` with `canAct`.
 
 ```mermaid
 flowchart TD

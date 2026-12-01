@@ -588,11 +588,16 @@ export function dispatch(
   }
 }
 
+/** True when the factory's review of the current head is posted and it is waiting: nothing runs or counts down in the foreground. */
+export function reviewedAtHead(state: FactoryRunState, pr: Pick<PrSnapshot, "headSha">): boolean {
+  return state.reviewedHead === pr.headSha && !Object.values(state.active).some((r) => !r.background);
+}
+
 /** Pure board-column projection from graph state + PR GitHub state. */
 export function projectColumn(
   workflows: Record<string, WorkflowDef>,
   state: FactoryRunState | null,
-  pr: Pick<PrSnapshot, "state" | "mine" | "githubStage">,
+  pr: Pick<PrSnapshot, "state" | "mine" | "githubStage" | "headSha">,
 ): BoardStage | null {
   if (pr.state !== "OPEN" || pr.githubStage === null) return null;
   if (state === null) return pr.githubStage;
@@ -614,7 +619,8 @@ export function projectColumn(
     }
   }
   if (stage !== null && pr.mine) return stage;
-  if (pr.githubStage === "babysit") return "babysit";
+  // Someone else's PR: a person's approval shows as Babysit only once the factory has reviewed the current head.
+  if (pr.githubStage === "babysit" && reviewedAtHead(state, pr)) return "babysit";
   return stage ?? pr.githubStage;
 }
 

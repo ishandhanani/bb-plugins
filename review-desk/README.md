@@ -23,7 +23,7 @@ flowchart LR
 
 ## PR Factory at a Glance
 
-Adding a PR starts its workflow (`author_loop` for your PRs, `review_loop` for teammates'). The factory never marks a PR ready on GitHub and never requests reviewers.
+Adding a PR starts its workflow (`author_loop` for your PRs, `review_loop` for teammates'), whether or not the PR is already approved: an approval does not skip AI review, so findings are also posted on a teammate's approved PR. The factory never marks a PR ready on GitHub and never requests reviewers.
 
 ```mermaid
 flowchart TD
@@ -46,7 +46,7 @@ flowchart TD
 | **Fix and check** | Author's agent working, checking commits, revising, or pushing | — |
 | **Needs you / Your review** | Blocked on you (agent `ASK`, 2x check reject, stuck bot thread, cap, or failed job) | AI review converged at current head; your turn |
 | **Changes requested** | — | You requested changes; waiting for author push |
-| **Babysit** | Reviewed at current head; CI babysat until merge | Approved; CI watched until merge |
+| **Babysit** | Reviewed at current head; CI babysat until merge | Approved by a person and reviewed at the current head; CI watched until merge. A new push is reviewed again |
 
 - **Takeover (`hold` / `release`)**: only one writer owns a PR branch at a time. Run `bb review-desk hold "$(pwd)"` (or click **Take over** / send `hold` in Slack) before editing a PR branch; the factory also auto-holds when it detects uncommitted or unpushed non-factory work in your worktree and auto-releases after `takeoverIdleMinutes` clean & pushed.
 - **Waiting on the author**: on your own PRs, `needs-you.ts` maintains a sanitized summary block at the bottom of the PR description listing open `ASK` threads, stuck bot threads, CI blocks, and stop reasons, removing it automatically when empty or closed.

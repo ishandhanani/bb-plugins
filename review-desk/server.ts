@@ -1333,8 +1333,8 @@ export default async function plugin(bb: BbPluginApi) {
   /**
    * The column GitHub's state puts a PR in, or null once it is merged or
    * closed. Any approval (the decision, or a reviewer's latest review; gh
-   * reports a missing decision as "") puts the PR in Babysit: approved by
-   * you or others, now watching CI until it merges.
+   * reports a missing decision as "") reads as Babysit: approved by you or
+   * others. A PR in the factory is still reviewed; see autoStage.
    */
   function githubStage(row: ReviewRow): BoardStage | null {
     if (row.state !== "OPEN") return null;
@@ -1349,8 +1349,9 @@ export default async function plugin(bb: BbPluginApi) {
 
   /**
    * The column a card sits in. Your own PR follows the factory's stage, approved or not: it is still reviewed, fixed,
-   * and checked, and it is in Babysit only when the loop says so. Someone else's PR goes to Babysit once a person approves
-   * it; otherwise the factory's stage, when the PR is in the factory; otherwise GitHub's state.
+   * and checked, and it is in Babysit only when the loop says so. Someone else's PR in the factory is reviewed too,
+   * approved or not: it is in Babysit once a person has approved it and the factory has reviewed its current head, and
+   * in the factory's stage until then. A PR that is not in the factory follows GitHub's state.
    */
   function autoStage(row: ReviewRow): BoardStage | null {
     return factory.autoStage(row);
@@ -3452,9 +3453,9 @@ export default async function plugin(bb: BbPluginApi) {
     q.clearPending.run(row.id);
     await refreshThreads(row).catch(() => undefined);
     publish(row.id, "pending");
-    // Your own review from here: a comment or a change request waits on the author; an approval moves to Babysit through GitHub's state.
+    // Your own review from here: a comment or a change request waits on the author; an approval shows as Babysit once the factory has reviewed the head.
     factory.onViewerSubmittedReview(row, event);
-    // Re-read GitHub now so the card moves (an approval to Babysit) without waiting for the next board refresh.
+    // Re-read GitHub now so the card moves without waiting for the next board refresh.
     void lightSync(requireReview(row.id))
       .then(() => factory.advance(row.id))
       .catch((cause: unknown) => bb.log.warn(`sync after review on ${prLabel(row)}: ${errorMessage(cause)}`));
