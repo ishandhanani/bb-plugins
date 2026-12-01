@@ -2,7 +2,7 @@
 // Preserves exact current factory behavior while keeping every transition,
 // budget reset, gate, and CI babysit rule declarative and swappable.
 import type { BoardStage } from "../board-spec.ts";
-import { hasRunningBackground, isPersonPush, reviewedAtHead } from "./engine.ts";
+import { hasRunningBackground, isFactoryHead, isPersonPush, reviewedAtHead } from "./engine.ts";
 import {
   m,
   type EdgeResult,
@@ -91,6 +91,13 @@ export interface BabysitNodeOutput {
 
 // -- Pure domain predicates ---------------------------------------------------
 
+/** The workflow of a PR you put on the board for CI care only: a drag into Babysit by hand, or `open --babysit`. */
+export const BABYSIT_ONLY = "babysit_only";
+
+export function isBabysitOnly(state: Pick<FactoryRunState, "workflowId">): boolean {
+  return state.workflowId === BABYSIT_ONLY;
+}
+
 /** The card rests in Babysit: the factory or you put it there, or a person approved someone else's PR and the factory has reviewed its current head. */
 export function sitsInBabysit(state: FactoryRunState, pr: Pick<PrSnapshot, "githubStage" | "mine" | "headSha">): boolean {
   return state.currentNode === "babysit" || (!pr.mine && pr.githubStage === "babysit" && reviewedAtHead(state, pr));
@@ -137,6 +144,12 @@ function hasAnyFixRunning(state: FactoryRunState): boolean {
       r.nodeId === "ci_fix_publish" ||
       r.nodeId === "ci_sync",
   );
+}
+
+/** Review bots opened threads that are not answered yet, and have been quiet for the settle time. */
+function botThreadsSettled(ctx: EvalContext): boolean {
+  const { pr, config, now } = ctx;
+  return pr.unansweredBotThreads > 0 && pr.newestUnansweredBotAt !== null && now - pr.newestUnansweredBotAt >= config.botSettleMs;
 }
 
 function needsReviewFromIdle(ctx: EvalContext): boolean {
@@ -695,10 +708,17 @@ function commonMoveHandler(to: BoardStage, ctx: EvalContext): { action: "remove"
       params: { kind: "fix", trigger: "manual" },
     };
   }
-  if (to === "babysit") return { to: "babysit", mutations: [m.needsYou(null)] };
+  // Babysit by hand is the babysit-only mode; the loop's own Babysit (ready_gate) is not.
+  if (to === "babysit") return { switchWorkflow: BABYSIT_ONLY, mutations: [m.needsYou(null)] };
   if (to === "human_review") return { to: ctx.pr.mine ? "needs_you" : "human_review", mutations: [m.needsYou(null)] };
   if (to === "changes_requested") return { to: "changes_requested", mutations: [m.needsYou(null)] };
   return null;
+}
+
+/** Restart interrupted multi-step fix/ci_fix runs cleanly from their work step. */
+function restartInterrupted(interrupted: NonNullable<TakeoverState["interrupted"]>): EdgeResult {
+  const restartNode = interrupted.nodeId.startsWith("fix_") ? "fix_work" : interrupted.nodeId.startsWith("ci_fix_") ? "ci_fix_work" : interrupted.nodeId;
+  return { to: restartNode, background: interrupted.background, params: interrupted.params };
 }
 
 function commonReleaseHandler(headMoved: boolean, interrupted: TakeoverState["interrupted"], ctx: EvalContext): EdgeResult | null {
@@ -708,11 +728,7 @@ function commonReleaseHandler(headMoved: boolean, interrupted: TakeoverState["in
     // Push made during takeover counts as the author's push: review immediately and reset round cap.
     return { to: "review_gate", force: true, mutations: [m.setCounter("review_loop", 0)] };
   }
-  if (interrupted !== null && !headMoved) {
-    // Restart interrupted multi-step fix/ci_fix runs cleanly from their work step.
-    const restartNode = interrupted.nodeId.startsWith("fix_") ? "fix_work" : interrupted.nodeId.startsWith("ci_fix_") ? "ci_fix_work" : interrupted.nodeId;
-    return { to: restartNode, background: interrupted.background, params: interrupted.params };
-  }
+  if (interrupted !== null && !headMoved) return restartInterrupted(interrupted);
   if (looping) {
     const last = pr.lastRound;
     const posted = last !== null && last.status === "posted";
@@ -839,7 +855,7 @@ export const authorLoopWorkflow: WorkflowDef = {
   },
 
   onTick: (ctx) => {
-    const { state, pr, config, now } = ctx;
+    const { state, pr } = ctx;
     const fgRunning = Object.values(state.active).some((r) => !r.background);
     // 1. New human review on your PR while waiting/babysit goes straight to author's agent.
     if ((state.currentNode === "babysit" || state.currentNode === "needs_you") && !hasAnyFixRunning(state) && pr.hasFreshHumanReview) {
@@ -854,9 +870,7 @@ export const authorLoopWorkflow: WorkflowDef = {
       state.currentNode === "babysit" &&
       state.reviewedHead === pr.headSha &&
       !hasAnyFixRunning(state) &&
-      pr.unansweredBotThreads > 0 &&
-      pr.newestUnansweredBotAt !== null &&
-      now - pr.newestUnansweredBotAt >= config.botSettleMs
+      botThreadsSettled(ctx)
     ) {
       return { to: "fix_work", params: { kind: "fix", trigger: "threads" } };
     }
@@ -935,7 +949,6 @@ export const reviewLoopWorkflow: WorkflowDef = {
 
     human_review: { kind: "idle", id: "human_review", column: "human_review", watchCi: (ctx) => ctx.pr.canAct },
     changes_requested: { kind: "idle", id: "changes_requested", column: "changes_requested" },
-    babysit: { kind: "idle", id: "babysit", column: "babysit", watchCi: true, onEnter: ciTickDecision },
   },
 
   onTick: (ctx) => {
@@ -970,9 +983,91 @@ export const reviewLoopWorkflow: WorkflowDef = {
   onRelease: commonReleaseHandler,
 };
 
+/**
+ * Babysit-only, the mode you choose by hand: CI care, and on your own PR the author's agent answers reviewers, with no
+ * AI review round. No round cap, deslop pass, or whole-PR fresh pass. A drag to any other column leaves the mode.
+ */
+export const babysitOnlyWorkflow: WorkflowDef = {
+  id: BABYSIT_ONLY,
+  entry: "babysit",
+  nodes: {
+    ...fixSubgraphNodes({ prefix: "fix", background: false, column: "fixing" }),
+    ...ciBabysitNodes(),
+
+    // The edge that differs from author_loop: a checked and published fix goes straight back to Babysit, with no review round.
+    fix_done: {
+      kind: "decision",
+      id: "fix_done",
+      decide: (ctx) => {
+        const out = ctx.params as unknown as FixPublishOutput;
+        const mutations: StateMutation[] = out.moved && out.headAfter ? [m.factoryHead(out.headAfter)] : [];
+        if (out.asks > 0) {
+          const why = `the author's agent has ${out.asks} question${out.asks === 1 ? "" : "s"} for you`;
+          return {
+            to: "needs_you",
+            mutations: [...mutations, m.needsYou(why)],
+            effects: [{ type: "notify", event: "needs_you", why, slot: "fixer" }],
+          };
+        }
+        return { to: "babysit", mutations: [...mutations, m.needsYou(null)] };
+      },
+    },
+
+    // Asking for an AI round outright (the card's Review action, `factory start`) leaves the mode, like a drag into Review.
+    review_gate: {
+      kind: "decision",
+      id: "review_gate",
+      decide: (ctx) => ({ switchWorkflow: defaultWorkflowId(ctx.pr.mine), entry: "review_gate", params: { force: true } }),
+    },
+
+    needs_you: { kind: "idle", id: "needs_you", column: "human_review", watchCi: (ctx) => ctx.pr.canAct },
+    babysit: { kind: "idle", id: "babysit", column: "babysit", watchCi: true, onEnter: ciTickDecision },
+  },
+
+  onTick: (ctx) => {
+    const { state, pr } = ctx;
+    const resting = state.currentNode === "babysit" || state.currentNode === "needs_you";
+    // 1. Your own PR: a person's review, or settled bot threads, go to the author's agent. A push, anyone's, starts nothing.
+    if (pr.mine && resting && !hasAnyFixRunning(state)) {
+      if (pr.hasFreshHumanReview) return { to: "fix_work", params: { kind: "fix", trigger: "human" } };
+      // At a head the factory pushed, only a thread a bot opened since then counts: the agent does not answer its own answers again.
+      const sincePush = !isFactoryHead(state, pr) || (pr.newestUnansweredBotAt ?? 0) > (state.headSeenAt ?? 0);
+      if (state.currentNode === "babysit" && sincePush && botThreadsSettled(ctx)) {
+        return { to: "fix_work", params: { kind: "fix", trigger: "threads" } };
+      }
+    }
+    // 2. CI babysitting, as in the normal loops.
+    if (state.currentNode === "babysit" || (state.currentNode === "needs_you" && pr.canAct)) {
+      return ciTickDecision(ctx);
+    }
+    return null;
+  },
+
+  onMove: (to, ctx) => {
+    if (to === "babysit") return { to: "babysit", mutations: [m.needsYou(null)] };
+    // Any other column hands the PR back to the normal loop for that column.
+    const edge = commonMoveHandler(to, ctx);
+    if (edge === null || !("to" in edge)) return edge;
+    return {
+      switchWorkflow: defaultWorkflowId(ctx.pr.mine),
+      entry: edge.to,
+      params: edge.force ? { ...edge.params, force: true } : edge.params,
+      mutations: edge.mutations,
+    };
+  },
+
+  onRelease: (_headMoved, interrupted, ctx) => {
+    // Work the takeover stopped starts again at the head it ran on. After your push there is nothing to redo, and no review.
+    if (interrupted !== null && interrupted.headSha === ctx.pr.headSha) return restartInterrupted(interrupted);
+    if (ctx.state.currentNode.startsWith("fix_")) return { to: "babysit" };
+    return null;
+  },
+};
+
 export const WORKFLOWS: Record<string, WorkflowDef> = {
   author_loop: authorLoopWorkflow,
   review_loop: reviewLoopWorkflow,
+  [BABYSIT_ONLY]: babysitOnlyWorkflow,
 };
 
 export function defaultWorkflowId(mine: boolean): string {

@@ -43,7 +43,7 @@ import type {
   ReviewRow,
   SlotSpec,
 } from "./types.ts";
-import { WORKFLOWS, defaultWorkflowId, sameCause } from "./workflows.ts";
+import { WORKFLOWS, defaultWorkflowId, isBabysitOnly, sameCause } from "./workflows.ts";
 
 const EVENT_HEADLINE: Record<FactoryEventKind, string> = {
   ready_for_you: "Ready for you",
@@ -1278,6 +1278,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       ci: st.ci.note === "" ? null : { cause: st.ci.cause, fixedBy: st.ci.fixedBy, note: st.ci.note },
       holdUntil: botWait?.wakeAt ?? null,
       taken: st.taken === null ? null : { at: st.taken.at, by: st.taken.by, note: st.taken.note },
+      babysitOnly: isBabysitOnly(st),
       startsAt: graceWait?.wakeAt ?? null,
       roundKind: last === undefined ? null : last.kind === "full" ? "full" : "delta",
       perf: last?.perf ?? null,

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRunState, dispatch, projectColumn } from "../engine.ts";
 import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
-import { WORKFLOWS, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
+import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
   maxRounds: 6,
@@ -56,6 +56,8 @@ function makePr(overrides: Partial<PrSnapshot> = {}): PrSnapshot {
     ...overrides,
   };
 }
+
+const started = (effects: FactoryEffect[]) => effects.flatMap((e) => (e.type === "start_node" ? [e.nodeRun] : []));
 
 describe("author_loop workflow", () => {
   it("runs full happy path: grace -> review -> perf -> fix -> check -> revise -> check -> publish -> delta -> bot_wait -> deslop -> fresh_pass -> babysit", () => {
@@ -306,7 +308,6 @@ describe("author_loop workflow", () => {
 describe("review_loop workflow (teammate PRs)", () => {
   const approved = (overrides: Partial<PrSnapshot> = {}) => makePr({ mine: false, githubStage: "babysit", canAct: false, ...overrides });
   const round = (n: number, kind: "full" | "delta", headSha: string): ReviewNodeOutput => ({ round: n, kind, headSha, baseSha: "base_0000000", high: 0, newHigh: 0, perfNeeded: false, perfWhy: null });
-  const started = (effects: FactoryEffect[]) => effects.flatMap((e) => (e.type === "start_node" ? [e.nodeRun] : []));
 
   /** An approved teammate PR, added and reviewed at head_1111111: resting in human_review. */
   function approvedAndReviewed(t: number) {
@@ -419,5 +420,312 @@ describe("review_loop workflow (teammate PRs)", () => {
     const s2 = dispatch(WORKFLOWS, s1.state, { type: "tick" }, { ...pr, hasViewerNonApprovalReview: true }, CONFIG, 1_002_000);
     assert.equal(s2.state.currentNode, "changes_requested");
     assert.equal(projectColumn(WORKFLOWS, s2.state, pr), "changes_requested");
+  });
+});
+
+describe("babysit_only workflow (CI care you choose, no AI review)", () => {
+  const SETTLED = CONFIG.settleMs + CONFIG.botSettleMs + 60_000;
+  const workOut = (overrides: Partial<FixWorkOutput> = {}): FixWorkOutput => ({ run: 1, kind: "fix", trigger: "human", headBefore: "head_1111111", headAfter: "local_1", localCommits: [{ sha: "local_1", title: "answer the review" }], pushed: false, summary: "fixed", asks: 0, itemLines: [], ...overrides });
+  const pubOut = (overrides: Partial<FixPublishOutput> = {}): FixPublishOutput => ({ run: 1, kind: "fix", trigger: "human", headBefore: "head_1111111", headAfter: "head_2222222", moved: true, summary: "pushed", asks: 0, itemLines: [], ...overrides });
+
+  /** A card dragged into Babysit by hand from a normal loop: the way the mode is set. */
+  function dragged(pr: PrSnapshot, t: number) {
+    const s0 = createRunState(WORKFLOWS, pr.mine ? "author_loop" : "review_loop", pr, CONFIG, t, { entry: "review_idle" });
+    return dispatch(WORKFLOWS, s0.state, { type: "card_moved", to: "babysit" }, pr, CONFIG, t);
+  }
+
+  it("never starts a round when a PR is added in the mode, by --babysit or by a drag during the start delay", () => {
+    const t = 1_000_000;
+    for (const pr of [makePr(), makePr({ mine: false, canAct: false }), makePr({ mine: false, canAct: false, githubStage: "babysit" })]) {
+      // open --babysit: a new card, moved into Babysit before any job.
+      const added = dragged(pr, t);
+      assert.equal(added.state.workflowId, BABYSIT_ONLY);
+      assert.ok(isBabysitOnly(added.state));
+      assert.equal(added.state.currentNode, "babysit");
+      assert.equal(projectColumn(WORKFLOWS, added.state, pr), "babysit");
+      assert.equal(added.effects.some((e) => e.type === "start_node" || e.type === "schedule_timer"), false);
+      assert.deepEqual(added.state.active, {});
+
+      // Long after the start delay and the settle time, still nothing.
+      const later = dispatch(WORKFLOWS, added.state, { type: "tick" }, pr, CONFIG, t + SETTLED);
+      assert.equal(started(later.effects).length, 0);
+      assert.equal(later.state.workflowId, BABYSIT_ONLY);
+
+      // A card added the normal way and dragged into Babysit while it counts down: the countdown is cancelled.
+      const normal = createRunState(WORKFLOWS, pr.mine ? "author_loop" : "review_loop", pr, CONFIG, t);
+      const timer = normal.effects.find((e) => e.type === "schedule_timer")!;
+      const moved = dispatch(WORKFLOWS, normal.state, { type: "card_moved", to: "babysit" }, pr, CONFIG, t + 2000);
+      assert.ok(moved.effects.some((e) => e.type === "cancel_timer" && e.nodeRunId === timer.nodeRunId));
+      assert.equal(moved.state.workflowId, BABYSIT_ONLY);
+      const fired = dispatch(WORKFLOWS, moved.state, { type: "timer_fired", nodeRunId: timer.nodeRunId }, pr, CONFIG, t + 10_000);
+      assert.equal(started(fired.effects).length, 0);
+    }
+  });
+
+  it("stays put on a push: no review round, CI only", () => {
+    const t = 2_000_000;
+    for (const mine of [true, false]) {
+      const pr = makePr({ mine, canAct: mine });
+      const s0 = dragged(pr, t);
+      const pushed = { ...pr, headSha: "head_2222222" };
+      const s1 = dispatch(WORKFLOWS, s0.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 1000);
+      const s2 = dispatch(WORKFLOWS, s1.state, { type: "tick" }, pushed, CONFIG, t + 1000 + SETTLED);
+      for (const s of [s1, s2]) {
+        assert.equal(started(s.effects).length, 0);
+        assert.equal(s.state.workflowId, BABYSIT_ONLY);
+        assert.equal(s.state.currentNode, "babysit");
+        assert.equal(projectColumn(WORKFLOWS, s.state, pushed), "babysit");
+      }
+      assert.equal(s2.state.ci.head, "head_2222222", "CI is tracked at the new head");
+    }
+  });
+
+  it("answers a person's review with fix -> check -> publish and returns to Babysit with no review round", () => {
+    const t = 3_000_000;
+    const pr = makePr();
+    const s0 = dragged(pr, t);
+
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "tick" }, { ...pr, hasFreshHumanReview: true }, CONFIG, t + 1000);
+    const fix = started(s1.effects)[0];
+    assert.deepEqual([fix.nodeId, fix.params.kind, fix.params.trigger], ["fix_work", "fix", "human"]);
+    assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "fixing");
+
+    // The commit check still argues against the commits before anything is pushed; a rejection is revised and checked again.
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: fix.id, output: workOut() }, pr, CONFIG, t + 2000);
+    const check = started(s2.effects)[0];
+    assert.deepEqual([check.nodeId, check.slot], ["fix_check", "checker"]);
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "node_completed", nodeRunId: check.id, output: { rejected: [{ commit: "local_1", reason: "no test" }], worktree: "/wt" } }, pr, CONFIG, t + 3000);
+    const revise = started(s3.effects)[0];
+    assert.equal(revise.nodeId, "fix_revise");
+    const s4 = dispatch(WORKFLOWS, s3.state, { type: "node_completed", nodeRunId: revise.id, output: workOut({ headAfter: "local_2", localCommits: [{ sha: "local_2", title: "with a test" }] }) }, pr, CONFIG, t + 4000);
+    const check2 = started(s4.effects)[0];
+    assert.equal(check2.nodeId, "fix_check");
+    const s5 = dispatch(WORKFLOWS, s4.state, { type: "node_completed", nodeRunId: check2.id, output: { rejected: [], worktree: "/wt" } }, pr, CONFIG, t + 5000);
+    const publish = started(s5.effects)[0];
+    assert.equal(publish.nodeId, "fix_publish");
+
+    // Published: straight back to Babysit. The push is the factory's, and no round follows it, now or once it settles.
+    const pushed = { ...pr, headSha: "head_2222222" };
+    const s6 = dispatch(WORKFLOWS, s5.state, { type: "node_completed", nodeRunId: publish.id, output: pubOut() }, pushed, CONFIG, t + 6000);
+    assert.equal(s6.state.currentNode, "babysit");
+    assert.equal(s6.state.workflowId, BABYSIT_ONLY);
+    assert.ok(s6.state.factoryHeads.includes("head_2222222"));
+    assert.equal(s6.state.needsYou, null);
+    assert.equal(started(s6.effects).length, 0);
+    assert.equal(projectColumn(WORKFLOWS, s6.state, pushed), "babysit");
+    const s7 = dispatch(WORKFLOWS, s6.state, { type: "tick" }, pushed, CONFIG, t + 6000 + SETTLED);
+    assert.equal(started(s7.effects).length, 0);
+    assert.equal(s7.state.counters.review_loop ?? 0, 0, "no round was counted");
+  });
+
+  it("answers a review bot's threads once the bot is quiet, and not again after the agent's own push", () => {
+    const t = 4_000_000;
+    const pr = makePr({ unansweredBotThreads: 2, newestUnansweredBotAt: t });
+    const s0 = dragged(makePr(), t);
+
+    // The bot is still posting: wait.
+    assert.equal(started(dispatch(WORKFLOWS, s0.state, { type: "tick" }, pr, CONFIG, t + CONFIG.botSettleMs - 1000).effects).length, 0);
+    // Quiet for the settle time: the author's agent answers.
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "tick" }, pr, CONFIG, t + CONFIG.botSettleMs);
+    const fix = started(s1.effects)[0];
+    assert.deepEqual([fix.nodeId, fix.params.trigger], ["fix_work", "threads"]);
+
+    // It pushed. The threads it answered are older than its push and do not start it again; a thread the bot opens on the new head does.
+    const tPush = t + CONFIG.botSettleMs + 60_000;
+    const pushed = { ...pr, headSha: "head_2222222" };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, tPush);
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "node_completed", nodeRunId: fix.id, output: workOut({ trigger: "threads", localCommits: [], pushed: true, headAfter: "head_2222222" }) }, pushed, CONFIG, tPush + 1000);
+    const publish = started(s3.effects)[0];
+    assert.equal(publish.nodeId, "fix_publish");
+    const s4 = dispatch(WORKFLOWS, s3.state, { type: "node_completed", nodeRunId: publish.id, output: pubOut({ trigger: "threads" }) }, pushed, CONFIG, tPush + 2000);
+    assert.equal(s4.state.currentNode, "babysit");
+    assert.equal(started(dispatch(WORKFLOWS, s4.state, { type: "tick" }, pushed, CONFIG, tPush + SETTLED).effects).length, 0);
+    const again = dispatch(WORKFLOWS, s4.state, { type: "tick" }, { ...pushed, unansweredBotThreads: 3, newestUnansweredBotAt: tPush + 5 * 60_000 }, CONFIG, tPush + 5 * 60_000 + CONFIG.botSettleMs);
+    assert.deepEqual(started(again.effects).map((r) => [r.nodeId, r.params.trigger]), [["fix_work", "threads"]]);
+  });
+
+  it("never runs the author's agent on someone else's PR: CI care only", () => {
+    const t = 5_000_000;
+    const pr = makePr({ mine: false, canAct: false, hasFreshHumanReview: true, unansweredBotThreads: 2, newestUnansweredBotAt: t });
+    const s0 = dragged(pr, t);
+    assert.equal(started(dispatch(WORKFLOWS, s0.state, { type: "tick" }, pr, CONFIG, t + SETTLED).effects).length, 0);
+
+    const failing = { ...pr, failingChecks: [{ name: "ci/test", url: null }] };
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "tick" }, failing, CONFIG, t + SETTLED);
+    assert.deepEqual(started(s1.effects).map((r) => [r.nodeId, r.background]), [["ci_babysit", true]]);
+    assert.equal(s1.state.currentNode, "babysit");
+  });
+
+  it("runs the CI babysit track on a failing check or a conflict, unchanged", () => {
+    const t = 6_000_000;
+    const pr = makePr();
+
+    // A failing check: the babysitter, in the background; its fix is checked, published, and not reviewed.
+    const failing = { ...pr, failingChecks: [{ name: "ci/test", url: null }] };
+    const s0 = dragged(pr, t);
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "tick" }, failing, CONFIG, t + 1000);
+    const sitter = started(s1.effects)[0];
+    assert.deepEqual([sitter.nodeId, sitter.background, sitter.slot], ["ci_babysit", true, "babysitter"]);
+    assert.equal(s1.state.currentNode, "babysit");
+    const verdict: BabysitNodeOutput = { outcome: "fix", cause: "unit test", detail: "the PR broke a test", jobs: ["ci/test"], expected: [], fixedBy: [], mergedFixPr: null };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: sitter.id, output: verdict }, failing, CONFIG, t + 2000);
+    const ciFix = started(s2.effects)[0];
+    assert.deepEqual([ciFix.nodeId, ciFix.background], ["ci_fix_work", true]);
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "node_completed", nodeRunId: ciFix.id, output: workOut({ kind: "ci_fix", trigger: "ci:the PR broke a test" }) }, failing, CONFIG, t + 3000);
+    const ciCheck = started(s3.effects)[0];
+    assert.equal(ciCheck.nodeId, "ci_fix_check");
+    const s4 = dispatch(WORKFLOWS, s3.state, { type: "node_completed", nodeRunId: ciCheck.id, output: { rejected: [], worktree: "/wt" } }, failing, CONFIG, t + 4000);
+    const ciPublish = started(s4.effects)[0];
+    assert.equal(ciPublish.nodeId, "ci_fix_publish");
+    const fixed = { ...pr, headSha: "head_2222222" };
+    const s5 = dispatch(WORKFLOWS, s4.state, { type: "node_completed", nodeRunId: ciPublish.id, output: pubOut({ kind: "ci_fix", trigger: "ci:the PR broke a test" }) }, fixed, CONFIG, t + 5000);
+    assert.ok(s5.effects.some((e) => e.type === "post_babysit_comment"));
+    assert.equal(s5.state.currentNode, "babysit");
+    assert.equal(started(dispatch(WORKFLOWS, s5.state, { type: "tick" }, fixed, CONFIG, t + 5000 + SETTLED).effects).length, 0, "the CI fix's push is not reviewed");
+
+    // A conflict with the base: merged at once on entering Babysit, and on a later tick.
+    const conflicting = { ...pr, conflicting: true };
+    assert.deepEqual(started(dragged(conflicting, t).effects).map((r) => [r.nodeId, r.background]), [["ci_sync", true]]);
+    const s6 = dispatch(WORKFLOWS, s0.state, { type: "tick" }, conflicting, CONFIG, t + 1000);
+    assert.deepEqual(started(s6.effects).map((r) => [r.nodeId, r.background]), [["ci_sync", true]]);
+    assert.equal(s6.state.workflowId, BABYSIT_ONLY);
+
+    // Blocked: the ping, as in the normal loop.
+    const blocked: BabysitNodeOutput = { outcome: "needs_human", cause: "infra", detail: "the runner is out of disk", jobs: [], expected: [], fixedBy: [], mergedFixPr: null };
+    const s7 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: sitter.id, output: blocked }, failing, CONFIG, t + 2000);
+    assert.ok(s7.effects.some((e) => e.type === "ci_ping"));
+    assert.equal(s7.state.needsYou, "the runner is out of disk");
+  });
+
+  it("returns to the normal loop for the column when the card is dragged out of Babysit", () => {
+    const t = 7_000_000;
+    const mine = makePr();
+    const theirs = makePr({ mine: false, canAct: false });
+    const inMode = (pr: PrSnapshot) => {
+      const s = dragged(pr, t).state;
+      s.counters.review_loop = 6;
+      return s;
+    };
+
+    // Review: the normal loop's round, at once, with the cap's count started again.
+    const review = dispatch(WORKFLOWS, inMode(mine), { type: "card_moved", to: "ai_review" }, mine, CONFIG, t + 1000);
+    assert.equal(review.state.workflowId, "author_loop");
+    assert.equal(isBabysitOnly(review.state), false);
+    assert.equal(review.state.counters.review_loop, 0);
+    assert.deepEqual(started(review.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "full"]]);
+    const theirReview = dispatch(WORKFLOWS, inMode(theirs), { type: "card_moved", to: "ai_review" }, theirs, CONFIG, t + 1000);
+    assert.equal(theirReview.state.workflowId, "review_loop");
+    assert.equal(started(theirReview.effects)[0].nodeId, "review");
+
+    // Fix and check: the author's agent, and its push is reviewed again.
+    const fixing = dispatch(WORKFLOWS, inMode(mine), { type: "card_moved", to: "fixing" }, mine, CONFIG, t + 1000);
+    assert.equal(fixing.state.workflowId, "author_loop");
+    const fix = started(fixing.effects)[0];
+    assert.deepEqual([fix.nodeId, fix.params.trigger], ["fix_work", "manual"]);
+    const s1 = dispatch(WORKFLOWS, fixing.state, { type: "node_completed", nodeRunId: fix.id, output: workOut({ trigger: "manual", localCommits: [], pushed: true }) }, mine, CONFIG, t + 2000);
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: started(s1.effects)[0].id, output: pubOut({ trigger: "manual" }) }, { ...mine, headSha: "head_2222222" }, CONFIG, t + 3000);
+    assert.equal(started(s2.effects)[0].nodeId, "review");
+
+    // Needs you / Your review, and Changes requested: the normal loop's resting nodes.
+    const needsYou = dispatch(WORKFLOWS, inMode(mine), { type: "card_moved", to: "human_review" }, mine, CONFIG, t + 1000);
+    assert.deepEqual([needsYou.state.workflowId, needsYou.state.currentNode], ["author_loop", "needs_you"]);
+    const yourReview = dispatch(WORKFLOWS, inMode(theirs), { type: "card_moved", to: "human_review" }, theirs, CONFIG, t + 1000);
+    assert.deepEqual([yourReview.state.workflowId, yourReview.state.currentNode], ["review_loop", "human_review"]);
+    const changes = dispatch(WORKFLOWS, inMode(theirs), { type: "card_moved", to: "changes_requested" }, theirs, CONFIG, t + 1000);
+    assert.deepEqual([changes.state.workflowId, changes.state.currentNode], ["review_loop", "changes_requested"]);
+
+    // Not started: out of the factory. Babysit again: still the mode.
+    assert.ok(dispatch(WORKFLOWS, inMode(mine), { type: "card_moved", to: "unreviewed" }, mine, CONFIG, t + 1000).effects.some((e) => e.type === "remove_pipeline"));
+    assert.equal(dispatch(WORKFLOWS, inMode(mine), { type: "card_moved", to: "babysit" }, mine, CONFIG, t + 1000).state.workflowId, BABYSIT_ONLY);
+
+    // Asking for a round outright leaves the mode too.
+    const asked = dispatch(WORKFLOWS, inMode(mine), { type: "manual_node", nodeId: "review_gate", params: { force: true } }, mine, CONFIG, t + 1000);
+    assert.equal(asked.state.workflowId, "author_loop");
+    assert.equal(started(asked.effects)[0].nodeId, "review");
+  });
+
+  it("is not set by the factory's own Babysit at the end of the normal loop: a push there is reviewed", () => {
+    const t = 8_000_000;
+    const pr = makePr({
+      postedRounds: 2,
+      fullRoundCount: 2,
+      lastFullRoundHead: "head_1111111",
+      hasDeslopRun: true,
+      lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "full", highValue: 0 },
+    });
+    // The loop finishes: ready_gate puts the card in Babysit itself.
+    const s0 = createRunState(WORKFLOWS, "author_loop", pr, { ...CONFIG, botSettleMs: 0 }, t, { entry: "after_review", params: { round: 2, kind: "full", headSha: pr.headSha, high: 0, newHigh: 0 } });
+    assert.equal(s0.state.currentNode, "babysit");
+    assert.equal(s0.state.workflowId, "author_loop");
+    assert.equal(isBabysitOnly(s0.state), false);
+
+    const pushed = { ...pr, headSha: "head_person777" };
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 1000);
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "tick" }, pushed, CONFIG, t + 1000 + CONFIG.settleMs);
+    assert.deepEqual(started(s2.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "delta"]]);
+    assert.equal(s2.state.workflowId, "author_loop");
+  });
+
+  it("goes to Needs you when the author's agent has a question or stops, and stays in the mode", () => {
+    const t = 9_000_000;
+    const pr = makePr();
+    const fixing = dispatch(WORKFLOWS, dragged(pr, t).state, { type: "tick" }, { ...pr, hasFreshHumanReview: true }, CONFIG, t + 1000);
+    const fix = started(fixing.effects)[0];
+
+    // A question for you, with nothing pushed.
+    const s1 = dispatch(WORKFLOWS, fixing.state, { type: "node_completed", nodeRunId: fix.id, output: workOut({ localCommits: [], headAfter: null, asks: 1 }) }, pr, CONFIG, t + 2000);
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: started(s1.effects)[0].id, output: pubOut({ moved: false, headAfter: pr.headSha, asks: 1 }) }, pr, CONFIG, t + 3000);
+    assert.deepEqual([s2.state.workflowId, s2.state.currentNode], [BABYSIT_ONLY, "needs_you"]);
+    assert.match(s2.state.needsYou ?? "", /1 question for you/);
+    assert.ok(s2.effects.some((e) => e.type === "notify" && e.event === "needs_you"));
+    assert.equal(projectColumn(WORKFLOWS, s2.state, pr), "human_review");
+
+    // There, a push still starts nothing; a person's next review goes to the author's agent; a drag back to Babysit keeps the mode.
+    const pushed = { ...pr, headSha: "head_2222222" };
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 4000);
+    assert.equal(started(dispatch(WORKFLOWS, s3.state, { type: "tick" }, pushed, CONFIG, t + 4000 + SETTLED).effects).length, 0);
+    assert.equal(started(dispatch(WORKFLOWS, s3.state, { type: "tick" }, { ...pushed, hasFreshHumanReview: true }, CONFIG, t + 5000).effects)[0].nodeId, "fix_work");
+    const back = dispatch(WORKFLOWS, s3.state, { type: "card_moved", to: "babysit" }, pushed, CONFIG, t + 5000);
+    assert.deepEqual([back.state.workflowId, back.state.currentNode, back.state.needsYou], [BABYSIT_ONLY, "babysit", null]);
+
+    // The agent stops: Needs you, with the reason.
+    const failed = dispatch(WORKFLOWS, fixing.state, { type: "node_failed", nodeRunId: fix.id, error: "provider overloaded" }, pr, CONFIG, t + 2000);
+    assert.deepEqual([failed.state.workflowId, failed.state.currentNode], [BABYSIT_ONLY, "needs_you"]);
+    assert.match(failed.state.needsYou ?? "", /the agent stopped: provider overloaded/);
+  });
+
+  it("keeps takeover working: a held fix restarts on release at the same head, and your push during the hold is not reviewed", () => {
+    const t = 10_000_000;
+    const pr = makePr({
+      postedRounds: 1,
+      lastRound: { round: 1, headSha: "head_0000000", status: "posted", kind: "full", highValue: 0 },
+    });
+    const fixing = dispatch(WORKFLOWS, dragged(pr, t).state, { type: "tick" }, { ...pr, hasFreshHumanReview: true }, CONFIG, t + 1000);
+    const fix = started(fixing.effects)[0];
+
+    const held = dispatch(WORKFLOWS, fixing.state, { type: "hold", by: "you", note: "taking over" }, pr, CONFIG, t + 2000);
+    assert.ok(held.effects.some((e) => e.type === "stop_node" && e.nodeRunId === fix.id));
+    assert.equal(held.state.taken?.interrupted?.nodeId, "fix_work");
+    // Held: neither a tick nor a person's review starts anything.
+    assert.equal(dispatch(WORKFLOWS, held.state, { type: "tick" }, { ...pr, hasFreshHumanReview: true, failingChecks: [{ name: "ci/test", url: null }] }, CONFIG, t + 3000).effects.length, 0);
+
+    // Handed back at the same head: the stopped fix starts again (the runner reports headMoved against the last round, which this mode does not go by).
+    const same = dispatch(WORKFLOWS, held.state, { type: "release", headMoved: true }, pr, CONFIG, t + 4000);
+    assert.equal(same.state.taken, null);
+    assert.deepEqual(started(same.effects).map((r) => [r.nodeId, r.params.trigger]), [["fix_work", "human"]]);
+    assert.equal(same.state.workflowId, BABYSIT_ONLY);
+
+    // Handed back after your own push: back to Babysit, with no review and nothing redone.
+    const pushed = { ...pr, headSha: "head_person777" };
+    const moved = dispatch(WORKFLOWS, held.state, { type: "release", headMoved: true }, pushed, CONFIG, t + 4000);
+    assert.equal(moved.state.taken, null);
+    assert.deepEqual([moved.state.workflowId, moved.state.currentNode], [BABYSIT_ONLY, "babysit"]);
+    assert.equal(started(moved.effects).length, 0);
+    assert.equal(started(dispatch(WORKFLOWS, moved.state, { type: "tick" }, pushed, CONFIG, t + 4000 + SETTLED).effects).length, 0);
+
+    // A hold while resting in Babysit: released, CI care carries on.
+    const resting = dispatch(WORKFLOWS, dragged(pr, t).state, { type: "hold", by: "worktree", note: "dirty" }, pr, CONFIG, t + 1000);
+    const released = dispatch(WORKFLOWS, resting.state, { type: "release", headMoved: false }, { ...pr, failingChecks: [{ name: "ci/test", url: null }] }, CONFIG, t + 2000);
+    assert.deepEqual(started(released.effects).map((r) => r.nodeId), ["ci_babysit"]);
   });
 });
