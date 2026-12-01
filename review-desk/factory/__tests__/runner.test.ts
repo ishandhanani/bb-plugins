@@ -1,0 +1,181 @@
+import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
+import { describe, it, mock } from "node:test";
+import Database from "better-sqlite3";
+import { loadFactoryFiles } from "../../factory-prompts.ts";
+import type { FactoryConfig } from "../graph.ts";
+import { createCheckExecutor } from "../nodes/check.ts";
+import { createFactory } from "../runner.ts";
+import { FACTORY_MIGRATIONS, createFactoryStore } from "../store.ts";
+import type { FactoryTelemetry } from "../telemetry.ts";
+import type { FactoryHostDeps, NodeExecContext, ReviewRow } from "../types.ts";
+
+const CONFIG: FactoryConfig = {
+  maxRounds: 6,
+  settleMs: 600_000,
+  botSettleMs: 600_000,
+  startDelayMs: 0,
+  maxBabysitPasses: 10,
+  perfReview: true,
+  deslopStage: true,
+  checkCommits: true,
+  authorPipeline: true,
+};
+
+const ERROR = "HTTP 400: Personal project threads must use a personal workspace";
+
+function setupDb(): Database.Database {
+  const db = new Database(":memory:");
+  db.exec(`
+    CREATE TABLE ai_rounds (review_id TEXT NOT NULL, round INTEGER NOT NULL, base_sha TEXT NOT NULL, head_sha TEXT NOT NULL, status TEXT NOT NULL, summary TEXT, high_value INTEGER, review_url TEXT, raw TEXT, error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, kind TEXT, perf TEXT, perf_url TEXT, skills_json TEXT, model TEXT, PRIMARY KEY (review_id, round));
+    CREATE TABLE ai_findings (id TEXT PRIMARY KEY, review_id TEXT NOT NULL, round INTEGER NOT NULL, path TEXT NOT NULL, line INTEGER NOT NULL, start_line INTEGER, severity TEXT NOT NULL, title TEXT NOT NULL, body TEXT NOT NULL, suggestion TEXT, status TEXT NOT NULL, note TEXT, inline INTEGER NOT NULL DEFAULT 0, updated_at INTEGER NOT NULL, source TEXT);
+    CREATE TABLE fix_runs (review_id TEXT NOT NULL, run INTEGER NOT NULL, kind TEXT NOT NULL, trigger TEXT NOT NULL, head_before TEXT NOT NULL, head_after TEXT, status TEXT NOT NULL, summary TEXT, items_json TEXT, error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER, phase TEXT, checks INTEGER NOT NULL DEFAULT 0, check_json TEXT, PRIMARY KEY (review_id, run));
+    CREATE TABLE learn_jobs (review_id TEXT PRIMARY KEY, thread_id TEXT, status TEXT NOT NULL, result_json TEXT, error TEXT, started_at INTEGER NOT NULL, finished_at INTEGER);
+  `);
+  for (const sql of FACTORY_MIGRATIONS) db.exec(sql);
+  return db;
+}
+
+function makeRow(id: string, projectId: string | null): ReviewRow {
+  return {
+    id,
+    owner: "ai-dynamo",
+    repo: "dynamo",
+    number: 42,
+    title: "Add a scheduler",
+    body: "",
+    state: "OPEN",
+    is_draft: 0,
+    url: "https://github.com/ai-dynamo/dynamo/pull/42",
+    author: "octocat",
+    base_ref: "main",
+    head_ref: "feature",
+    head_sha: "aaaa1111",
+    base_sha: "00001111",
+    additions: 1,
+    deletions: 0,
+    changed_files: 1,
+    review_decision: null,
+    mergeable: "MERGEABLE",
+    labels_json: "[]",
+    checks_json: "[]",
+    reviewers_json: "[]",
+    assignees_json: "[]",
+    commits_json: "[]",
+    gh_created_at: "2026-01-01T00:00:00Z",
+    worktree: "/wt/ai-dynamo__dynamo__42",
+    environment_id: null,
+    host_id: "host_1",
+    repo_path: "/repos/dynamo",
+    project_id: projectId,
+    gh_updated_at: "2026-01-01T00:00:00Z",
+    synced_at: 0,
+    created_at: 0,
+    updated_at: 0,
+  };
+}
+
+/** The factory's runner over an in-memory database, with a host on which no job can start: its first call for a job fails. */
+function setupFactory(rows: ReviewRow[]) {
+  const db = setupDb();
+  const hostCalls: string[] = [];
+  const pings: string[] = [];
+  const byId = new Map(rows.map((r) => [r.id, r]));
+  const log = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
+  const deps = {
+    bb: { log, sdk: {} },
+    host: {
+      call: async (method: string) => {
+        hostCalls.push(method);
+        if (method === "gh_viewer") return { login: "me" };
+        if (method === "gh_conversation") return { reviews: [] };
+        throw new Error(ERROR);
+      },
+    },
+    settings: { config: CONFIG, aiReviewSkills: "", aiReviewConcurrency: 2, needsYouInDescription: false, slackWebhookUrl: "", eventWebhookUrl: "", defaultProvider: "claude-code" },
+    factoryFiles: loadFactoryFiles(fileURLToPath(new URL("../..", import.meta.url))),
+    simpleHash: (text: string) => String(text.length),
+    errorMessage: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
+    parseJson: <T>(json: string | null, fallback: T): T => (json === null ? fallback : (JSON.parse(json) as T)),
+    mapPromptText: "",
+    getReview: (id: string) => byId.get(id),
+    requireReview: (id: string) => byId.get(id)!,
+    allReviews: () => [...byId.values()],
+    cachedThreads: () => [],
+    setConversationCache: () => undefined,
+    githubStage: () => "unreviewed",
+    summarizeCard: () => ({ stage: "unreviewed", checks: { total: 0, passed: 0, failed: 0, pending: 0 }, failingChecks: [], factory: null }),
+    publish: () => undefined,
+    primaryHostId: async () => "host_1",
+    slackReply: async (_reviewId: string, message: { text: string }) => void pings.push(message.text),
+    slackMe: () => null,
+    isBot: () => false,
+    botNames: () => new Set<string>(),
+    checkOk: new Set(["success"]),
+    checkFailed: new Set(["failure"]),
+  } as unknown as FactoryHostDeps;
+  const factory = createFactory(db, deps);
+  return { db, factory, hostCalls, pings };
+}
+
+/** Let the runner's promise chains run; its timers are mocked, so nothing here waits on a clock. */
+async function settled(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 200 && !done(); i++) await new Promise((resolve) => setImmediate(resolve));
+  assert.ok(done(), "the runner did not settle");
+}
+
+describe("the runner, when a node cannot start", () => {
+  it("closes the round the review executor opened, rests the card at the needs-you node, and does not retry on a tick", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const row = makeRow("rev_start", "proj_1");
+    const { db, factory, hostCalls, pings } = setupFactory([row]);
+    try {
+      factory.start(row, true);
+      await settled(() => factory.getState(row.id)?.currentNode === "human_review");
+
+      // The round the executor inserted before its first host call is closed as failed, with the error: nothing shows as running.
+      const rounds = factory.store.q.rounds.all(row.id);
+      assert.deepEqual(rounds.map((r) => [r.round, r.status, r.error]), [[1, "failed", ERROR]]);
+      assert.ok(rounds[0].finished_at !== null);
+      const state = factory.getState(row.id)!;
+      assert.equal(state.needsYou, `could not start the AI review: ${ERROR}`);
+      assert.deepEqual(state.active, {});
+      assert.equal(pings.length, 1, "told once");
+      assert.match(pings[0], /could not start the AI review/);
+
+      // A tick: no second attempt, no second ping.
+      const attempts = hostCalls.filter((m) => m === "git_files").length;
+      await factory.advance(row.id);
+      assert.equal(hostCalls.filter((m) => m === "git_files").length, attempts);
+      assert.equal(pings.length, 1);
+      assert.equal(factory.getState(row.id)!.currentNode, "human_review");
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
+  });
+});
+
+describe("the check executor", () => {
+  it("closes its fix run when it is aborted, as the fixer's steps do", async () => {
+    const db = setupDb();
+    const store = createFactoryStore(db);
+    const check = createCheckExecutor({ settings: {} } as unknown as FactoryHostDeps, store, {} as FactoryTelemetry);
+    const row = makeRow("rev_check", "proj_1");
+    store.q.insertFixRun.run(row.id, 1, "fix", "round:1", row.head_sha, 1000, "check");
+    const told: number[] = [];
+    const ctx = { reviewId: row.id, row, params: { run: 1 }, slackFixRun: (_row: ReviewRow, run: number) => void told.push(run), notYours: async () => undefined } as unknown as NodeExecContext;
+
+    await check.onAbort!(ctx, ERROR);
+    const run = store.q.fixRun.get(row.id, 1)!;
+    assert.deepEqual([run.status, run.error], ["failed", ERROR]);
+    assert.ok(run.finished_at !== null);
+    assert.deepEqual(told, [1]);
+
+    // A run that is already closed keeps its own error.
+    await check.onAbort!(ctx, "a later stop");
+    assert.equal(store.q.fixRun.get(row.id, 1)!.error, ERROR);
+    db.close();
+  });
+});
