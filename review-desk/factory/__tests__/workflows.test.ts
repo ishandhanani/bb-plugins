@@ -401,6 +401,37 @@ describe("review_loop workflow (teammate PRs)", () => {
     assert.equal(s2.state.currentNode, "changes_requested");
   });
 
+  it("reviews a push on an approved PR that waits in review_idle for the author", () => {
+    const t = 5_000_000;
+    // Round 1 found something above a nit: the loop waits in review_idle for the author's push.
+    const s0 = createRunState(WORKFLOWS, "review_loop", approved(), { ...CONFIG, startDelayMs: 0 }, t);
+    const pr = approved({ postedRounds: 1, fullRoundCount: 1, lastFullRoundHead: "head_1111111", lastRound: { round: 1, headSha: "head_1111111", status: "posted", kind: "full", highValue: 2 } });
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: started(s0.effects)[0].id, output: { ...round(1, "full", "head_1111111"), high: 2, newHigh: 2 } }, pr, CONFIG, t + 1000);
+    assert.equal(s1.state.currentNode, "review_idle");
+    assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "babysit", "approved, and its review of this head is posted");
+    assert.equal(started(dispatch(WORKFLOWS, s1.state, { type: "tick" }, pr, CONFIG, t + 2000).effects).length, 0);
+
+    const pushed = { ...pr, headSha: "head_2222222" };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 5000);
+    assert.equal(projectColumn(WORKFLOWS, s2.state, pushed), "ai_review");
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "tick" }, pushed, CONFIG, t + 5000 + CONFIG.settleMs);
+    assert.deepEqual(started(s3.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "delta"]]);
+  });
+
+  it("moves an approved PR to changes_requested on your own comment review, and reviews the author's push from there", () => {
+    const t = 6_000_000;
+    const { pr, state } = approvedAndReviewed(t);
+    const s1 = dispatch(WORKFLOWS, state, { type: "tick" }, { ...pr, hasViewerNonApprovalReview: true }, CONFIG, t + 2000);
+    assert.equal(s1.state.currentNode, "changes_requested");
+    assert.equal(projectColumn(WORKFLOWS, s1.state, pr), "babysit", "the approval of a reviewed head still shows as Babysit");
+
+    const pushed = { ...pr, headSha: "head_2222222" };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 5000);
+    assert.equal(projectColumn(WORKFLOWS, s2.state, pushed), "changes_requested");
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "tick" }, pushed, CONFIG, t + 5000 + CONFIG.settleMs);
+    assert.deepEqual(started(s3.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "delta"]]);
+  });
+
   it("hands off to human_review when converged and moves to changes_requested after viewer review", () => {
     const pr = makePr({ mine: false, githubStage: "unreviewed", canAct: false, fullRoundCount: 1, lastFullRoundHead: "head_1111111" });
     const s0 = createRunState(WORKFLOWS, "review_loop", pr, { ...CONFIG, startDelayMs: 0 }, 1_000_000);
@@ -599,8 +630,10 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
 
   it("returns to the normal loop for the column when the card is dragged out of Babysit", () => {
     const t = 7_000_000;
-    const mine = makePr();
-    const theirs = makePr({ mine: false, canAct: false });
+    // Already reviewed at this head: only a forced round runs, so a drag into Review must carry the force a drag has in the normal loop.
+    const reviewedOnce = { postedRounds: 1, fullRoundCount: 1, lastFullRoundHead: "head_1111111", lastRound: { round: 1, headSha: "head_1111111", status: "posted", kind: "full" as const, highValue: 0 } };
+    const mine = makePr(reviewedOnce);
+    const theirs = makePr({ mine: false, canAct: false, ...reviewedOnce });
     const inMode = (pr: PrSnapshot) => {
       const s = dragged(pr, t).state;
       s.counters.review_loop = 6;
@@ -612,7 +645,7 @@ describe("babysit_only workflow (CI care you choose, no AI review)", () => {
     assert.equal(review.state.workflowId, "author_loop");
     assert.equal(isBabysitOnly(review.state), false);
     assert.equal(review.state.counters.review_loop, 0);
-    assert.deepEqual(started(review.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "full"]]);
+    assert.deepEqual(started(review.effects).map((r) => [r.nodeId, r.params.kind]), [["review", "delta"]]);
     const theirReview = dispatch(WORKFLOWS, inMode(theirs), { type: "card_moved", to: "ai_review" }, theirs, CONFIG, t + 1000);
     assert.equal(theirReview.state.workflowId, "review_loop");
     assert.equal(started(theirReview.effects)[0].nodeId, "review");
