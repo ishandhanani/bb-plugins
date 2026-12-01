@@ -18,6 +18,7 @@
       ]
     },
     "noEmit": true,
+    "allowImportingTsExtensions": true,
     "skipLibCheck": true
   },
   "include": [
@@ -25,6 +26,7 @@
     "host.ts",
     "host-contract.ts",
     "app.tsx",
+    "factory",
     "components",
     "lib",
     "hooks"
