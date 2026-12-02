@@ -103,6 +103,8 @@ export function isBabysitOnly(state: Pick<FactoryRunState, "workflowId">): boole
 
 /** Counter: runs of the author's agent on review-bot threads in a row in babysit-only, where no round cap bounds them. */
 const BOT_RUNS = "bot_runs";
+const LOOP_SYNCS = "loop_sync";
+const MAX_LOOP_SYNCS = 2;
 
 /**
  * Why a fix or deslop asked for by hand is refused, or null when it may start. The author's agent runs on your own PRs
@@ -156,7 +158,8 @@ function hasAnyFixRunning(state: FactoryRunState): boolean {
       r.nodeId === "ci_fix_check" ||
       r.nodeId === "ci_fix_revise" ||
       r.nodeId === "ci_fix_publish" ||
-      r.nodeId === "ci_sync",
+      r.nodeId === "ci_sync" ||
+      r.nodeId === "loop_sync",
   );
 }
 
@@ -168,8 +171,14 @@ function botThreadsSettled(ctx: EvalContext): boolean {
 
 function needsReviewFromIdle(ctx: EvalContext): boolean {
   const { state, pr, config, now } = ctx;
-  // With no head reviewed yet, only a card that rests because its round could not start has a head to compare: a push after it is reviewed.
-  const seen = state.reviewedHead ?? (state.needsYou?.startsWith(NO_START_WHY) ? pr.lastRound?.headSha ?? null : null);
+  // With no head reviewed yet, only a card that stopped at a known head (failed start or loop sync) has a head to compare: a push after it is reviewed.
+  const seen =
+    state.reviewedHead ??
+    (state.needsYou !== null && typeof state.flags.stoppedHead === "string"
+      ? state.flags.stoppedHead
+      : state.needsYou?.startsWith(NO_START_WHY)
+        ? pr.lastRound?.headSha ?? null
+        : null);
   if (seen === null || seen === pr.headSha) return false;
   const waiting = pr.mine
     ? state.currentNode === "babysit" || state.currentNode === "needs_you"
@@ -241,7 +250,7 @@ function jobName(node: AgentNodeDef, pr: Pick<PrSnapshot, "baseRef">): string {
   if (node.id === "review") return "the AI review";
   if (node.id === "perf") return "the performance review";
   if (node.id === "ci_babysit") return "the CI babysitter";
-  if (node.id === "ci_sync") return `the merge of ${pr.baseRef}`;
+  if (node.id === "ci_sync" || node.id === "loop_sync") return `the merge of ${pr.baseRef}`;
   if (node.id.endsWith("_check")) return "the check of the agent's commits";
   return node.id.startsWith("ci_fix_") ? "the agent's CI fix" : "the author's agent";
 }
@@ -356,7 +365,7 @@ function ciTickDecision(ctx: EvalContext): EdgeResult | null {
 // -- Reusable node builders ---------------------------------------------------
 
 /** Shared review nodes: grace wait -> review_gate -> review -> [perf] -> after_review. */
-function reviewNodes(): Record<string, NodeDef> {
+function reviewNodes(opts: { conflictGate?: boolean } = {}): Record<string, NodeDef> {
   return {
     entry_router: {
       kind: "decision",
@@ -395,6 +404,10 @@ function reviewNodes(): Record<string, NodeDef> {
           loops = 0;
           mutations.push(m.setCounter("review_loop", 0));
         }
+        if ((state.counters[LOOP_SYNCS] ?? 0) > 0 && isPersonPush(state, pr) && (last === null || last.headSha !== pr.headSha)) {
+          mutations.push(m.setCounter(LOOP_SYNCS, 0));
+        }
+        if (state.flags.stoppedHead != null) mutations.push(m.setFlag("stoppedHead", null));
         if (!force && loops >= config.maxRounds) {
           const why = `${loops} AI rounds without converging`;
           return {
@@ -402,6 +415,9 @@ function reviewNodes(): Record<string, NodeDef> {
             mutations: [...mutations, m.needsYou(why)],
             effects: [{ type: "notify", event: "needs_you", why, slot: "reviewer" }],
           };
+        }
+        if (opts.conflictGate && pr.mine && pr.canAct && pr.conflicting) {
+          return { to: "sync_gate", mutations, params: { returnTo: "review_gate", returnForce: force } };
         }
         const kind: "full" | "delta" = pr.postedRounds === 0 || state.flags.wantFull === true ? "full" : "delta";
         mutations.push(m.setFlag("wantFull", false));
@@ -619,6 +635,10 @@ function fixSubgraphNodes(opts: { prefix: string; background: boolean; column: B
           };
         }
 
+        if (ctx.state.reviewedHead !== null && ctx.state.reviewedHead !== ctx.pr.headSha) {
+          return { to: "review_gate", force: true, mutations };
+        }
+
         const why =
           out.kind === "deslop"
             ? "AI review, fixes, and deslop are done"
@@ -812,12 +832,12 @@ function ciBabysitNodes(): Record<string, NodeDef> {
 
 function commonMoveHandler(to: BoardStage, ctx: EvalContext): { action: "remove" } | EdgeResult | null {
   if (to === "unreviewed") return { action: "remove" };
-  if (to === "ai_review") return { to: "review_gate", force: true, mutations: [m.setCounter("review_loop", 0), m.needsYou(null)] };
+  if (to === "ai_review") return { to: "review_gate", force: true, mutations: [m.setCounter("review_loop", 0), m.setCounter(LOOP_SYNCS, 0), m.needsYou(null)] };
   if (to === "fixing") {
     if (!ctx.pr.mine) return null;
     return {
       to: "fix_work",
-      mutations: [m.setCounter("review_loop", 0), m.needsYou(null)],
+      mutations: [m.setCounter("review_loop", 0), m.setCounter(LOOP_SYNCS, 0), m.needsYou(null)],
       params: { kind: "fix", trigger: "manual" },
     };
   }
@@ -836,10 +856,10 @@ function restartInterrupted(interrupted: NonNullable<TakeoverState["interrupted"
 
 function commonReleaseHandler(headMoved: boolean, interrupted: TakeoverState["interrupted"], ctx: EvalContext): EdgeResult | null {
   const { state, pr } = ctx;
-  const looping = state.currentNode === "review" || state.currentNode === "perf" || state.currentNode === "review_idle" || state.currentNode === "grace_wait" || state.currentNode === "bot_settle_wait" || state.currentNode.startsWith("fix_");
+  const looping = state.currentNode === "review" || state.currentNode === "perf" || state.currentNode === "review_idle" || state.currentNode === "grace_wait" || state.currentNode === "bot_settle_wait" || state.currentNode === "loop_sync" || state.currentNode.startsWith("fix_");
   if (looping && headMoved) {
     // Push made during takeover counts as the author's push: review immediately and reset round cap.
-    return { to: "review_gate", force: true, mutations: [m.setCounter("review_loop", 0)] };
+    return { to: "review_gate", force: true, mutations: [m.setCounter("review_loop", 0), m.setCounter(LOOP_SYNCS, 0)] };
   }
   if (interrupted !== null && !headMoved) return restartInterrupted(interrupted);
   if (looping) {
@@ -861,9 +881,100 @@ export const authorLoopWorkflow: WorkflowDef = {
   id: "author_loop",
   entry: "entry_router",
   nodes: {
-    ...reviewNodes(),
+    ...reviewNodes({ conflictGate: true }),
     ...fixSubgraphNodes({ prefix: "fix", background: false, column: "fixing" }),
     ...ciBabysitNodes(),
+
+    sync_gate: {
+      kind: "decision",
+      id: "sync_gate",
+      decide: (ctx) => {
+        const { pr, state } = ctx;
+        const returnTo = String(ctx.params.returnTo ?? "review_gate");
+        const returnForce = ctx.params.returnForce === true;
+        const returnParams = (ctx.params.returnParams as Record<string, unknown> | undefined) ?? {};
+        if (!pr.mine || !pr.canAct || !pr.conflicting) {
+          return { to: returnTo, ...(returnForce ? { force: true } : {}), params: returnParams };
+        }
+        const syncs = state.counters[LOOP_SYNCS] ?? 0;
+        if (pr.triedSyncAtHead || syncs >= MAX_LOOP_SYNCS) {
+          const why = pr.triedSyncAtHead
+            ? `the branch still conflicts with ${pr.baseRef} after merging it at this head`
+            : `merged ${pr.baseRef} ${syncs} times in this loop and the branch still conflicts`;
+          return {
+            to: "needs_you",
+            mutations: [m.needsYou(why), m.setFlag("stoppedHead", pr.headSha)],
+            effects: state.currentNode === "needs_you" && state.needsYou === why ? [] : [{ type: "notify", event: "needs_you", why, slot: "fixer" }],
+          };
+        }
+        return {
+          to: "loop_sync",
+          mutations: [m.setCounter(LOOP_SYNCS, syncs + 1)],
+          params: {
+            trigger: `sync:the branch conflicts with ${pr.baseRef}`,
+            returnTo,
+            returnForce,
+            returnParams,
+          },
+        };
+      },
+    },
+
+    loop_sync: {
+      kind: "agent",
+      id: "loop_sync",
+      executor: "ci_sync",
+      slot: "fixer",
+      column: "fixing",
+      writes: true,
+      background: false,
+      onReload: "fail",
+      onDone: (raw, ctx) => {
+        const out = raw as SyncNodeOutput;
+        const mutations: StateMutation[] = [];
+        const effects: NodeSideEffect[] = [];
+        if (out.moved && out.headAfter) {
+          mutations.push(m.factoryHead(out.headAfter));
+          const headline = `merged \`${ctx.pr.baseRef}\` into the branch (\`${out.headAfter.slice(0, 7)}\`)${out.resolvedLines.length > 0 ? `, resolving ${out.resolvedLines.length} conflict${out.resolvedLines.length === 1 ? "" : "s"}` : ""}`;
+          effects.push({ type: "post_babysit_comment", headline, detail: `Why: ${out.reason}. ${out.summary}`, lines: out.resolvedLines });
+        }
+        if (out.asks > 0 || !out.moved) {
+          const why =
+            out.asks > 0
+              ? `merging ${ctx.pr.baseRef} needs your call: ${out.askReasons.join("; ")}`
+              : `merging ${ctx.pr.baseRef} changed nothing: ${out.summary}`;
+          return {
+            to: "needs_you",
+            mutations: [...mutations, m.needsYou(why.slice(0, 500)), m.setFlag("stoppedHead", out.headAfter || ctx.pr.headSha)],
+            effects: [...effects, { type: "notify", event: "needs_you", why: why.slice(0, 300), slot: "fixer" }],
+          };
+        }
+        const returnTo = String(ctx.params.returnTo ?? "review_gate");
+        const returnParams = (ctx.params.returnParams as Record<string, unknown> | undefined) ?? {};
+        if (returnTo === "fix_work") {
+          if (out.resolvedLines.length === 0 && ctx.state.reviewedHead === out.headBefore) {
+            mutations.push(m.reviewedHead(out.headAfter));
+          }
+          return { to: "fix_work", mutations, effects, params: returnParams };
+        }
+        if (returnTo === "ready_gate") {
+          if (out.resolvedLines.length === 0) {
+            if (ctx.state.reviewedHead === out.headBefore) mutations.push(m.reviewedHead(out.headAfter));
+            return { to: "ready_gate", mutations, effects, params: returnParams };
+          }
+          return { to: "review_gate", force: true, mutations, effects };
+        }
+        return { to: "review_gate", force: true, mutations, effects, params: returnParams };
+      },
+      onFail: (err, ctx) => {
+        const why = `the agent stopped: ${err.slice(0, 300)}`;
+        return {
+          to: "needs_you",
+          mutations: [m.needsYou(why), m.setFlag("stoppedHead", ctx.pr.headSha)],
+          effects: [{ type: "notify", event: "needs_you", why, slot: "fixer" }],
+        };
+      },
+    },
 
     after_review: {
       kind: "decision",
@@ -879,7 +990,7 @@ export const authorLoopWorkflow: WorkflowDef = {
         const progress = newHigh > 0 || (high > 0 && (ctx.pr.prevPostedHigh === null || high < ctx.pr.prevPostedHigh));
         const capped = loops >= ctx.config.maxRounds;
         if (!capped && (progress || ctx.pr.openHumanThreads > 0)) {
-          return { to: "fix_work", mutations, params: { kind: "fix", trigger: `round:${round}` } };
+          return { to: "sync_gate", mutations, params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: `round:${round}` } } };
         }
         const why = capped
           ? `${ctx.config.maxRounds} AI rounds in this loop; ${high} finding${high === 1 ? "" : "s"} above a nit still open`
@@ -913,7 +1024,7 @@ export const authorLoopWorkflow: WorkflowDef = {
         if (openBots + openNits > 0) {
           const loops = ctx.state.counters.review_loop ?? 0;
           if (!ctx.pr.triedThreadsAtHead && loops < ctx.config.maxRounds) {
-            return { to: "fix_work", params: { kind: "fix", trigger: "threads" } };
+            return { to: "sync_gate", params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: "threads" } } };
           }
           if (openBots > 0) {
             const stuck = ctx.pr.triedThreadsAtHead
@@ -928,13 +1039,13 @@ export const authorLoopWorkflow: WorkflowDef = {
         }
         if (ctx.state.flags.wasReady !== true) {
           if (ctx.config.deslopStage && !ctx.pr.hasDeslopRun) {
-            return { to: "fix_work", params: { kind: "deslop", trigger: "converged" } };
+            return { to: "sync_gate", params: { returnTo: "fix_work", returnParams: { kind: "deslop", trigger: "converged" } } };
           }
           if (needsFullLook(ctx.pr)) {
             return { to: "review_gate", force: true, mutations: [m.setFlag("wantFull", true)] };
           }
         }
-        return { to: "ready_gate", params: { why } };
+        return { to: "sync_gate", params: { returnTo: "ready_gate", returnParams: { why } } };
       },
     },
 
@@ -945,7 +1056,7 @@ export const authorLoopWorkflow: WorkflowDef = {
         const why = String(ctx.params.why ?? "AI review is done at this head");
         const again = ctx.state.flags.wasReady === true;
         const event = again ? "ready_again" : "ready_for_you";
-        const baseMuts: StateMutation[] = [m.setFlag("wasReady", true), m.setCounter("review_loop", 0)];
+        const baseMuts: StateMutation[] = [m.setFlag("wasReady", true), m.setCounter("review_loop", 0), m.setCounter(LOOP_SYNCS, 0)];
         if (ctx.pr.unresolvedAsks > 0) {
           const withAsks = `${why}; ${ctx.pr.unresolvedAsks} question${ctx.pr.unresolvedAsks === 1 ? "" : "s"} for you from the author's agent`;
           return {
@@ -975,7 +1086,7 @@ export const authorLoopWorkflow: WorkflowDef = {
     const fgRunning = Object.values(state.active).some((r) => !r.background);
     // 1. New human review on your PR while waiting/babysit goes straight to author's agent.
     if ((state.currentNode === "babysit" || state.currentNode === "needs_you") && !hasAnyFixRunning(state) && pr.hasFreshHumanReview) {
-      return { to: "fix_work", params: { kind: "fix", trigger: "human" } };
+      return { to: "sync_gate", mutations: [m.setCounter(LOOP_SYNCS, 0)], params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: "human" } } };
     }
     // 2. Unreviewed head while waiting -> back into review once settled.
     if (!fgRunning && needsReviewFromIdle(ctx)) {
@@ -988,7 +1099,7 @@ export const authorLoopWorkflow: WorkflowDef = {
       !hasAnyFixRunning(state) &&
       botThreadsSettled(ctx)
     ) {
-      return { to: "fix_work", params: { kind: "fix", trigger: "threads" } };
+      return { to: "sync_gate", params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: "threads" } } };
     }
     // 4. Waiting in review_idle (e.g. after push or failed round, or forced tick).
     if (!fgRunning && state.currentNode === "review_idle") {

@@ -1282,3 +1282,163 @@ describe("an agent node that cannot start", () => {
     assert.equal(isLocalReason("the agent stopped: no reply"), false);
   });
 });
+
+describe("in-loop conflict sync gate (author_loop)", () => {
+  const NOW: FactoryConfig = { ...CONFIG, startDelayMs: 0, botSettleMs: 0 };
+  const syncOut = (overrides: Partial<SyncNodeOutput> = {}): SyncNodeOutput => ({
+    run: 1,
+    reason: "the branch conflicts with main",
+    headBefore: "head_1111111",
+    headAfter: "head_merged1",
+    moved: true,
+    summary: "merged main and resolved conflicts",
+    asks: 0,
+    resolvedLines: ["- lib/llm/src/lib.rs: kept both changes"],
+    askReasons: [],
+    ...overrides,
+  });
+
+  it("merges main before starting a review when a PR is already conflicting, without burning a round", () => {
+    const t = 8_000_000;
+    const conflicting = makePr({ conflicting: true });
+    const s0 = createRunState(WORKFLOWS, "author_loop", conflicting, NOW, t);
+    const sync = started(s0.effects)[0];
+    assert.equal(sync.nodeId, "loop_sync");
+    assert.equal(sync.executor, "ci_sync");
+    assert.equal(sync.slot, "fixer");
+    assert.equal(Boolean(sync.background), false);
+    assert.equal(sync.writes, true);
+    assert.equal(projectColumn(WORKFLOWS, s0.state, conflicting), "fixing");
+    assert.equal(s0.state.counters.review_loop ?? 0, 0);
+    assert.equal(s0.state.counters.loop_sync, 1);
+
+    // Once loop_sync pushes the merged head, review starts immediately on the clean head.
+    const clean = makePr({ headSha: "head_merged1", conflicting: false });
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: sync.id, output: syncOut() }, clean, NOW, t + 5000);
+    assert.ok(s1.state.factoryHeads.includes("head_merged1"));
+    assert.ok(s1.effects.some((e) => e.type === "post_babysit_comment"));
+    const rev = started(s1.effects)[0];
+    assert.equal(rev.nodeId, "review");
+    assert.equal(rev.params.round, 1);
+    assert.equal(rev.params.kind, "full");
+    assert.equal(s1.state.counters.review_loop ?? 0, 0);
+  });
+
+  it("merges main before fix_work if conflicts appear during review, and re-reviews resolved conflicts even when fix_work makes 0 commits", () => {
+    const t = 8_100_000;
+    const pr = makePr({ conflicting: true });
+    const s0 = createRunState(WORKFLOWS, "author_loop", pr, NOW, t, {
+      entry: "after_review",
+      params: { round: 1, kind: "full", headSha: pr.headSha, high: 2, newHigh: 2 },
+    });
+    const sync = started(s0.effects)[0];
+    assert.equal(sync.nodeId, "loop_sync");
+    assert.equal(s0.state.reviewedHead, pr.headSha);
+
+    // Conflicts resolved -> reviewedHead stays at head_1111111 so conflict resolutions cannot escape review.
+    const merged = makePr({ headSha: "head_merged1", conflicting: false, postedRounds: 1, lastRound: { round: 1, headSha: pr.headSha, status: "posted", kind: "full", highValue: 2 } });
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: sync.id, output: syncOut() }, merged, NOW, t + 5000);
+    assert.equal(s1.state.reviewedHead, pr.headSha);
+    const fix = started(s1.effects)[0];
+    assert.equal(fix.nodeId, "fix_work");
+    assert.equal(fix.params.trigger, "round:1");
+
+    // If fix_work makes 0 commits -> fix_publish -> fix_done sees reviewedHead !== headSha and routes to review_gate.
+    const noCommits: FixWorkOutput = { run: 2, kind: "fix", trigger: "round:1", headBefore: merged.headSha, headAfter: merged.headSha, localCommits: [], pushed: false, summary: "skipped all", asks: 0, itemLines: [] };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: fix.id, output: noCommits }, merged, NOW, t + 6000);
+    const pub = started(s2.effects)[0];
+    assert.equal(pub.nodeId, "fix_publish");
+    const pubDone: FixPublishOutput = { run: 2, kind: "fix", trigger: "round:1", headBefore: merged.headSha, headAfter: merged.headSha, moved: false, summary: "replied", asks: 0, itemLines: [] };
+    const s3 = dispatch(WORKFLOWS, s2.state, { type: "node_completed", nodeRunId: pub.id, output: pubDone }, merged, NOW, t + 7000);
+    const rev2 = started(s3.effects)[0];
+    assert.equal(rev2.nodeId, "review");
+    assert.equal(rev2.params.round, 2);
+  });
+
+  it("carries reviewedHead across a clean merge before fix_work or ready_gate, and re-reviews a conflicted merge before ready_gate", () => {
+    const t = 8_200_000;
+    const base = makePr({ conflicting: true, postedRounds: 2, fullRoundCount: 2, lastFullRoundHead: "head_1111111", hasDeslopRun: true, lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "full", highValue: 0 } });
+
+    // Clean merge before ready_gate -> straight to babysit with ready_for_you.
+    const sClean0 = createRunState(WORKFLOWS, "author_loop", base, NOW, t, { entry: "after_review", params: { round: 2, kind: "full", headSha: base.headSha, high: 0, newHigh: 0 } });
+    const syncClean = started(sClean0.effects)[0];
+    assert.equal(syncClean.nodeId, "loop_sync");
+    const mergedClean = { ...base, headSha: "head_clean2", conflicting: false };
+    const sClean1 = dispatch(WORKFLOWS, sClean0.state, { type: "node_completed", nodeRunId: syncClean.id, output: syncOut({ headAfter: "head_clean2", resolvedLines: [] }) }, mergedClean, NOW, t + 5000);
+    assert.equal(sClean1.state.currentNode, "babysit");
+    assert.equal(sClean1.state.reviewedHead, "head_clean2");
+    assert.ok(sClean1.effects.some((e) => e.type === "notify" && e.event === "ready_for_you"));
+
+    // Conflicted merge before ready_gate -> routes to review_gate to review conflict resolution instead of saying ready.
+    const sConf0 = createRunState(WORKFLOWS, "author_loop", base, NOW, t, { entry: "after_review", params: { round: 2, kind: "full", headSha: base.headSha, high: 0, newHigh: 0 } });
+    const syncConf = started(sConf0.effects)[0];
+    const mergedConf = { ...base, headSha: "head_conf2", conflicting: false };
+    const sConf1 = dispatch(WORKFLOWS, sConf0.state, { type: "node_completed", nodeRunId: syncConf.id, output: syncOut({ headAfter: "head_conf2" }) }, mergedConf, NOW, t + 5000);
+    assert.equal(started(sConf1.effects)[0].nodeId, "review");
+    assert.equal(sConf1.effects.some((e) => e.type === "notify" && e.event === "ready_for_you"), false);
+  });
+
+  it("stops in needs_you on ASK, no-op, start failure, triedSyncAtHead, or cap hit, and resets cap on a person push", () => {
+    const t = 8_300_000;
+    const conflicting = makePr({ conflicting: true });
+
+    // ASK from sync agent -> needs_you.
+    const s0 = createRunState(WORKFLOWS, "author_loop", conflicting, NOW, t);
+    const sAsk = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: started(s0.effects)[0].id, output: syncOut({ moved: false, asks: 1, askReasons: ["two incompatible router APIs"] }) }, conflicting, NOW, t + 1000);
+    assert.equal(sAsk.state.currentNode, "needs_you");
+    assert.match(sAsk.state.needsYou ?? "", /merging main needs your call: two incompatible router APIs/);
+    assert.ok(sAsk.effects.some((e) => e.type === "notify" && e.event === "needs_you"));
+
+    // Start failure -> needs_you naming the merge of main.
+    const sStartFail = dispatch(WORKFLOWS, s0.state, { type: "node_failed", nodeRunId: started(s0.effects)[0].id, error: "worktree locked", atStart: true }, conflicting, NOW, t + 1000);
+    assert.equal(sStartFail.state.currentNode, "needs_you");
+    assert.equal(sStartFail.state.needsYou, "could not start the merge of main: worktree locked");
+
+    // Cap at 2 syncs in one loop -> 3rd conflict goes to needs_you, then person push resets counter.
+    const s1 = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: started(s0.effects)[0].id, output: syncOut({ headAfter: "head_m1" }) }, makePr({ headSha: "head_m1", conflicting: true }), NOW, t + 2000);
+    assert.equal(started(s1.effects)[0].nodeId, "loop_sync");
+    assert.equal(s1.state.counters.loop_sync, 2);
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: started(s1.effects)[0].id, output: syncOut({ headBefore: "head_m1", headAfter: "head_m2" }) }, makePr({ headSha: "head_m2", conflicting: true }), NOW, t + 4000);
+    assert.equal(s2.state.currentNode, "needs_you");
+    assert.match(s2.state.needsYou ?? "", /merged main 2 times in this loop/);
+
+    // A human push (even before round 1 ever posted) resumes from needs_you and resets loop_sync cap.
+    const pushedClean = makePr({ headSha: "head_human", conflicting: false });
+    const sMoved = dispatch(WORKFLOWS, s2.state, { type: "head_moved", headSha: pushedClean.headSha, baseSha: pushedClean.baseSha }, pushedClean, NOW, t + 5000);
+    // If main drifts again by the time the push settles, loop_sync starts fresh at 1.
+    const sReset = dispatch(WORKFLOWS, sMoved.state, { type: "tick" }, { ...pushedClean, conflicting: true }, NOW, t + 5000 + CONFIG.settleMs);
+    assert.equal(started(sReset.effects)[0].nodeId, "loop_sync");
+    assert.equal(sReset.state.counters.loop_sync, 1);
+
+    // And a clean push after stopping before round 1 starts review directly with cap reset.
+    const sReview = dispatch(WORKFLOWS, sMoved.state, { type: "tick" }, pushedClean, NOW, t + 5000 + CONFIG.settleMs);
+    assert.equal(started(sReview.effects)[0].nodeId, "review");
+    assert.equal(sReview.state.counters.loop_sync, 0);
+  });
+
+  it("handles takeover during loop_sync and leaves teammate review_loop untouched", () => {
+    const t = 8_400_000;
+    const conflicting = makePr({ conflicting: true });
+    const s0 = createRunState(WORKFLOWS, "author_loop", conflicting, NOW, t);
+    assert.equal(started(s0.effects)[0].nodeId, "loop_sync");
+
+    const held = dispatch(WORKFLOWS, s0.state, { type: "hold", by: "you", note: "merging manually" }, conflicting, NOW, t + 1000);
+    assert.equal(held.state.taken?.interrupted?.nodeId, "loop_sync");
+    assert.ok(held.effects.some((e) => e.type === "stop_node"));
+
+    // Release without moving head -> restarts loop_sync.
+    const sameHead = dispatch(WORKFLOWS, held.state, { type: "release", headMoved: false }, conflicting, NOW, t + 2000);
+    assert.equal(started(sameHead.effects)[0].nodeId, "loop_sync");
+
+    // Release after you resolved & pushed -> resets loop_sync cap and reviews immediately.
+    const resolved = makePr({ headSha: "head_manual", conflicting: false });
+    const movedHead = dispatch(WORKFLOWS, held.state, { type: "release", headMoved: true }, resolved, NOW, t + 2000);
+    assert.equal(started(movedHead.effects)[0].nodeId, "review");
+    assert.equal(movedHead.state.counters.loop_sync, 0);
+
+    // Teammate PR in review_loop does not run loop_sync on conflicts.
+    const teammate = makePr({ mine: false, canAct: true, conflicting: true });
+    const t0 = createRunState(WORKFLOWS, "review_loop", teammate, NOW, t);
+    assert.equal(started(t0.effects)[0].nodeId, "review");
+  });
+});

@@ -849,9 +849,9 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       postDeslopReport,
       slackFixRun,
       mergedFix,
-      syncAfterPush: async (r, headBefore, expectedPushed, isSync) => {
+      syncAfterPush: async (r, headBefore, expectedPushed) => {
         await deps.syncReview(r.id).catch((cause: unknown) => deps.bb.log.warn(`sync after agent on ${prLabel(r)}: ${deps.errorMessage(cause)}`));
-        if (expectedPushed && deps.requireReview(r.id).head_sha === headBefore && !isSync) {
+        if (expectedPushed && deps.requireReview(r.id).head_sha === headBefore) {
           await new Promise((resolve) => setTimeout(resolve, 8_000));
           await deps.syncReview(r.id).catch(() => undefined);
         }
@@ -1041,7 +1041,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     });
     return [
       `The factory is off ${prLabel(row)} until it is handed back.`,
-      interrupted ? `It stopped its ${interrupted.nodeId === "ci_sync" ? "merge of the base" : "agent"} mid-run (${interrupted.nodeId}).` : "",
+      interrupted ? `It stopped its ${interrupted.nodeId === "ci_sync" || interrupted.nodeId === "loop_sync" ? "merge of the base" : "agent"} mid-run (${interrupted.nodeId}).` : "",
       left.text === "" ? "" : `${left.text}.`,
     ]
       .filter((x) => x !== "")

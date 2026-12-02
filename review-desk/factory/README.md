@@ -74,12 +74,15 @@ flowchart TD
     IN["entry_router"] --> GW["grace_wait (10s)"]
     GW --> RG["review_gate<br/>(reset cap on person push or fresh pass)"]
     RG -- "cap hit" --> NY["needs_you"]
+    RG -- "conflicting" --> SG["sync_gate → loop_sync<br/>(merge base, cap 2)"]
+    SG -- "merged" --> RG
+    SG -- "ASK / fail / cap" --> NY
     RG --> REV["review<br/>(slot: reviewer | reviewer:fresh)"]
     REV -- "touches hot path" --> PERF["perf"]
     REV -- "no perf" --> AR["after_review<br/>(set reviewedHead, loop_rounds++)"]
     PERF --> AR
 
-    AR -- "progress or human threads<br/>(below cap)" --> FW["fix_work"]
+    AR -- "progress or human threads<br/>(below cap; sync_gate if conflicting)" --> FW["fix_work"]
     FW -- "local commits" --> FC["fix_check<br/>(fresh context)"]
     FW -- "0 commits (fix)" --> FP["fix_publish"]
     FC -- "reject (1st)" --> FR["fix_revise"] --> FC
