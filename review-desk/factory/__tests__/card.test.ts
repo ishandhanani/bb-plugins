@@ -208,6 +208,22 @@ describe("what a card says: stopped, working, and questions are three facts", ()
     }
   });
 
+  it("caps the Questions tooltip, which a browser cuts when it is long", () => {
+    const long = "Keep the second read of the load, which the gate needs for ranks that are not eligible, or fold it into the first read and pass the value down through the three callers that sit between them?";
+    const many = Array.from({ length: 23 }, (_, i) => ({ title: `WARNING: Finding ${i + 1} ${"with a long title ".repeat(6)}`, url: "", note: `${long}\n\nSecond paragraph.` }));
+    const lines = questionsHint(many).split("\n");
+    assert.equal(lines.length, 10);
+    assert.equal(lines[0], "The author's agent asks you:");
+    assert.match(lines[1], /^- WARNING: Finding 1 with a long title .*…: Keep the second read .*…$/);
+    assert.match(lines[8], /^- WARNING: Finding 8 /);
+    assert.equal(lines[9], "and 15 more, listed at the bottom of the PR description");
+    assert.ok(lines.slice(1, 9).every((line) => Array.from(line).length <= 162), "each question is one short line");
+    assert.ok(questionsHint(many).length < 1_500);
+    // Eight or fewer: all of them, and no count.
+    assert.equal(questionsHint(many.slice(0, 8)).split("\n").length, 9);
+    assert.equal(questionsLabel(many.length), "23 questions");
+  });
+
   it("shows 2 questions and Fixing, and no Needs you, for the PR whose fix run started after it stopped with questions", () => {
     // The live card: round 2 ran after a push and its fix run is working, with the reason of the earlier stop still stored.
     const pr = makePr({ githubStage: "unreviewed" });
