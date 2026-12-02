@@ -135,8 +135,11 @@ export function skillFiles(config: SkillsConfig, map: RepoSkills, stage: SkillSt
   }
   const named = stage === "perf" ? [...map.perf, ...map.measure] : map[stage];
   for (const name of named) {
-    const hit = found.repo.find((s) => s.name === name);
-    if (hit !== undefined) out.push({ name: hit.name, path: hit.path, digest: hit.digest, source: "repo" });
+    const repoHit = found.repo.find((s) => s.name === name);
+    const hit = repoHit ?? found.personal.find((s) => s.name === name);
+    if (hit !== undefined && !out.some((o) => o.path === hit.path)) {
+      out.push({ name: hit.name, path: hit.path, digest: hit.digest, source: repoHit !== undefined ? "repo" : "personal" });
+    }
   }
   if (stage === "review" || stage === "perf") {
     for (const a of found.agents) {
