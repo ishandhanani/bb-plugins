@@ -993,6 +993,21 @@ describe("a PR with no bb project (no agent thread can start on it)", () => {
     assert.equal(failing.state.currentNode, "babysit");
   });
 
+  it("leaves a job that already runs alone when the project appears", () => {
+    const t = 3_500_000;
+    const [author] = added(t);
+    const homed = { ...mine, hasProject: true };
+    // The project is there and you drag the card into Review before any tick has seen it.
+    const dragged = dispatch(WORKFLOWS, author.state, { type: "card_moved", to: "ai_review" }, homed, CONFIG, t + 1000);
+    const round = started(dragged.effects)[0];
+    assert.equal(round.nodeId, "review");
+    const tick = dispatch(WORKFLOWS, dragged.state, { type: "tick" }, homed, CONFIG, t + 2000);
+    assert.equal(tick.effects.some((e) => e.type === "stop_node" || e.type === "start_node"), false, "the round is neither stopped nor started again");
+    assert.deepEqual(Object.keys(tick.state.active), [round.id]);
+    // The stop is over: the tick after this one is an ordinary tick.
+    assert.deepEqual(dispatch(WORKFLOWS, tick.state, { type: "tick" }, homed, CONFIG, t + 3000).effects, []);
+  });
+
   it("tells you again when a project that came goes away", () => {
     const t = 4_000_000;
     const [author] = added(t);
