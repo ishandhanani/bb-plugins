@@ -60,11 +60,12 @@ export function nowLine(card: ReviewSummary): string {
   const f = card.factory;
   if (f?.taken) return `you have it; the factory is off this PR until it is handed back${f.taken.note ? ` (${f.taken.note})` : ""}`;
   const jobs = f?.working ?? [];
+  const questions = f?.questions ?? [];
   return [
     f?.needsYou ? `needs you: ${f.needsYou}` : "",
     jobs.length > 0 ? jobLine(jobs[0]) : "",
     f?.needsYou || jobs.some((job) => !job.background) ? "" : restLine(card),
-    f && f.questions.length > 0 ? `${f.questions.length} question${f.questions.length === 1 ? "" : "s"} for you` : "",
+    questions.length > 0 ? `${questions.length} question${questions.length === 1 ? "" : "s"} for you` : "",
   ]
     .filter((part) => part !== "")
     .join(" · ");

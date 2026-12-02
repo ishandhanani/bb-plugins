@@ -80,7 +80,7 @@ function cardStatus(card: ReviewSummary, stage: BoardStage): { label: string; to
   const f = card.factory;
   if (f?.taken) return { label: "You have it", tone: "strong", icon: "CircleCheck", title: `The factory is off this PR until it is handed back. ${f.taken.by === "you" ? "You took it over; hand it back when you are done." : "The factory found work in its worktree that it did not do; it is handed back once that is committed and pushed."}${f.taken.note ? ` (${f.taken.note})` : ""}` };
   if (f?.needsYou) return { label: "Needs you", tone: "bad", icon: "BellDot", title: f.needsYou };
-  if (f?.working.some((job) => !job.background)) return null;
+  if ((f?.working ?? []).some((job) => !job.background)) return null;
   if (f?.holdUntil != null) return { label: "Waiting for bots", tone: "muted", icon: "Clock", title: "The loop is done at this head. It waits for bot reviewers (CodeRabbit and the like) to post, and their threads are answered before the PR is called ready" };
   if (f?.reviewedHead != null && f.reviewedHead !== card.headSha && !f.babysitOnly && (stage === "babysit" || stage === "human_review")) return { label: "New commits", tone: "muted", icon: "Clock", title: "The head moved since the last review round; a round runs once it settles" };
   if (f?.roundStatus === "failed") return { label: "Round failed", tone: "bad", icon: "AlertTriangle", title: f.error ?? undefined };
