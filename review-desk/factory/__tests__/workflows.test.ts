@@ -1074,16 +1074,14 @@ describe("an agent node that cannot start", () => {
     assert.equal(count(ran.effects, "stop_node"), 0);
   });
 
-  it("does the same for every foreground job, and names the job that could not start", () => {
+  it("does the same for every foreground job but the perf turn, and names the job that could not start", () => {
     const t = 2_000_000;
     const jobs: [string, string, Record<string, unknown>, string][] = [
       ["author_loop", "review", { kind: "full", round: 1 }, "the AI review"],
-      ["author_loop", "perf", { kind: "full", round: 1 }, "the performance review"],
       ["author_loop", "fix_work", { kind: "fix", trigger: "round:1" }, "the author's agent"],
       ["author_loop", "fix_check", { run: 1, checkAttempt: 1 }, "the check of the agent's commits"],
       ["author_loop", "fix_revise", { run: 1 }, "the author's agent"],
       ["author_loop", "fix_publish", { run: 1 }, "the author's agent"],
-      ["review_loop", "perf", { kind: "full", round: 1 }, "the performance review"],
       [BABYSIT_ONLY, "fix_work", { kind: "fix", trigger: "human" }, "the author's agent"],
       [BABYSIT_ONLY, "fix_check", { run: 1, checkAttempt: 1 }, "the check of the agent's commits"],
     ];
@@ -1102,6 +1100,37 @@ describe("an agent node that cannot start", () => {
       const tick = dispatch(WORKFLOWS, s1.state, { type: "tick" }, failedRound(pr), NOW, t + SETTLED);
       assert.equal(count(tick.effects, "start_node") + count(tick.effects, "notify"), 0, `${workflow}/${node}: a tick does not retry`);
     }
+  });
+
+  it("carries on from the posted round when the perf turn cannot start, and tells you", () => {
+    const t = 2_500_000;
+    const review = (pr: PrSnapshot, high: number): ReviewNodeOutput => ({ round: 1, kind: "full", headSha: pr.headSha, baseSha: pr.baseSha, high, newHigh: high, perfNeeded: true, perfWhy: "it touches the router" });
+    const posted = (pr: PrSnapshot, high: number): PrSnapshot => ({ ...pr, postedRounds: 1, fullRoundCount: 1, lastFullRoundHead: pr.headSha, lastRound: { round: 1, headSha: pr.headSha, status: "posted", kind: "full", highValue: high } });
+    const perfWhy = (effects: FactoryEffect[]) => effects.flatMap((e) => (e.type === "notify" && e.why.startsWith("could not start the performance review") ? [e.why] : []));
+
+    // Your own PR: the round's findings still reach the author's agent, and the round counts.
+    const mine = makePr();
+    const m0 = createRunState(WORKFLOWS, "author_loop", mine, NOW, t);
+    const m1 = dispatch(WORKFLOWS, m0.state, { type: "node_completed", nodeRunId: started(m0.effects)[0].id, output: review(mine, 2) }, posted(mine, 2), NOW, t + 100);
+    const perf = started(m1.effects)[0];
+    assert.equal(perf.nodeId, "perf");
+    const m2 = dispatch(WORKFLOWS, m1.state, cannotStart(perf.id), posted(mine, 2), NOW, t + 200);
+    assert.equal(m2.state.reviewedHead, mine.headSha, "after_review ran: the head is reviewed");
+    assert.equal(m2.state.counters.review_loop, 1);
+    assert.deepEqual(started(m2.effects).map((r) => [r.nodeId, r.params.trigger]), [["fix_work", "round:1"]]);
+    assert.equal(m2.state.needsYou, null);
+    assert.equal(count(m2.effects, "stop_node"), 1, "the perf run is still aborted");
+    assert.deepEqual(perfWhy(m2.effects), [`could not start the performance review: ${ERROR}; the loop carried on with the round's own findings`]);
+
+    // An approved PR of someone else's: reviewed at its head, so the card shows Babysit, and no second round is due.
+    const approved = theirs({ githubStage: "babysit" });
+    const a0 = createRunState(WORKFLOWS, "review_loop", approved, NOW, t);
+    const a1 = dispatch(WORKFLOWS, a0.state, { type: "node_completed", nodeRunId: started(a0.effects)[0].id, output: review(approved, 0) }, posted(approved, 0), NOW, t + 100);
+    const a2 = dispatch(WORKFLOWS, a1.state, cannotStart(started(a1.effects)[0].id), posted(approved, 0), NOW, t + 200);
+    assert.deepEqual([a2.state.currentNode, a2.state.reviewedHead], ["human_review", approved.headSha]);
+    assert.equal(projectColumn(WORKFLOWS, a2.state, posted(approved, 0)), "babysit");
+    assert.equal(perfWhy(a2.effects).length, 1);
+    assert.equal(started(dispatch(WORKFLOWS, a2.state, { type: "tick" }, posted(approved, 0), NOW, t + SETTLED).effects).length, 0);
   });
 
   it("keeps the card's column when a background CI node cannot start: the CI state is handed to you, with one CI ping", () => {

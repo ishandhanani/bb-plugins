@@ -255,10 +255,16 @@ function jobName(node: AgentNodeDef, pr: Pick<PrSnapshot, "baseRef">): string {
  * An agent node whose thread could not start. In the foreground the card goes to the needs-you node with what could not
  * start and why, and you are told. A background CI node leaves the column alone: the CI state is handed to you with the
  * reason and one CI ping, as for any CI failure the factory cannot settle. Neither is tried again until something changes.
+ * The perf turn is the exception: its round has posted, so the loop carries on from that round.
  */
 function startFailed(node: AgentNodeDef, error: string, ctx: EvalContext): EdgeResult {
   const { pr, state, now } = ctx;
   const why = `${NO_START_WHY} ${jobName(node, pr)}: ${error.slice(0, 300)}`;
+  // The perf turn is an extra on a round that has posted: the loop carries on with that round, as when the turn fails, and you are told.
+  if (node.id === "perf") {
+    const edge = node.onFail(error, ctx);
+    return { ...edge, effects: [...(edge.effects ?? []), { type: "notify", event: "needs_you", why: `${why}; the loop carried on with the round's own findings` }] };
+  }
   if (node.background === true) {
     // CI state of an older head does not carry over to this one.
     const fresh = state.ci.head !== pr.headSha;
