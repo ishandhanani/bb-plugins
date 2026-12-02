@@ -2,7 +2,9 @@
 // Preserves exact current factory behavior while keeping every transition,
 // budget reset, gate, and CI babysit rule declarative and swappable.
 import type { BoardStage } from "../board-spec.ts";
-import { hasRunningBackground, isFactoryHead, isPersonPush, reviewedAtHead } from "./engine.ts";
+import { NO_PROJECT_WHY, NO_START_WHY, hasRunningBackground, isFactoryHead, isPersonPush, reviewedAtHead, isLocalReason } from "./engine.ts";
+
+export { isLocalReason };
 import {
   m,
   type AgentNodeDef,
@@ -182,8 +184,6 @@ function needsReviewFromIdle(ctx: EvalContext): boolean {
 
 /** Flag: the card is stopped because no bb project has a checkout of the PR's repository. */
 const NO_PROJECT = "noProject";
-const NO_PROJECT_WHY = "no bb project has a checkout of";
-const NO_START_WHY = "could not start";
 
 /** The resting node that hands the card to you: Needs you on your own PR and in babysit-only, Your review on someone else's. */
 function needsYouNode(state: Pick<FactoryRunState, "workflowId">): string {
@@ -192,11 +192,6 @@ function needsYouNode(state: Pick<FactoryRunState, "workflowId">): string {
 
 export function noProjectReason(pr: Pick<PrSnapshot, "owner" | "repo">): string {
   return `${NO_PROJECT_WHY} ${pr.owner}/${pr.repo}: add one (bb project create --root <path>), and the factory starts by itself`;
-}
-
-/** A reason about this machine's bb setup, not about the PR: for the card and the pings, never for the PR's public description. */
-export function isLocalReason(why: string): boolean {
-  return why.startsWith(NO_PROJECT_WHY) || why.startsWith(NO_START_WHY);
 }
 
 /**
