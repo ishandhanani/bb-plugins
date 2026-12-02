@@ -87,7 +87,8 @@ function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknow
   const byId = new Map(rows.map((r) => [r.id, r]));
   const log = { info: () => undefined, warn: () => undefined, error: () => undefined, debug: () => undefined };
   const deps = {
-    bb: { log, sdk: {} },
+    // Every bb thread the runner asks about is alive and idle; no job can start, because the host refuses first.
+    bb: { log, sdk: { threads: { get: async () => ({ status: "idle", archivedAt: null, deletedAt: null, latestAttentionAt: 0, lastReadAt: 0, updatedAt: 0 }) } } },
     host: {
       call: async (method: string) => {
         hostCalls.push(method);
@@ -107,6 +108,8 @@ function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknow
     requireReview: (id: string) => byId.get(id)!,
     allReviews: () => [...byId.values()],
     cachedThreads: () => opts.threads ?? [],
+    getSharedEnv: () => undefined,
+    allSharedEnvs: () => [],
     setConversationCache: () => undefined,
     githubStage: () => "unreviewed",
     summarizeCard: () => ({ stage: "unreviewed", checks: { total: 0, passed: 0, failed: 0, pending: 0 }, failingChecks: [], factory: null }),
@@ -315,6 +318,10 @@ describe("the runner's card summary", () => {
       const stopped = factory.factorySummary(row)!;
       assert.deepEqual(stopped.questions, questions);
       assert.deepEqual([stopped.needsYou, stopped.working], [`could not start the AI review: ${ERROR}`, []]);
+      // The threads sidebar's folder for the PR says the same.
+      factory.store.q.upsertThread.run(row.id, "fixer", "thr_fixer", "provider_1", null, null, 0);
+      const folder = async () => (await factory.prThreads()).map((pr) => [pr.reviewId, pr.needsYou, pr.threads.map((t) => t.kind)]);
+      assert.deepEqual(await folder(), [[row.id, `could not start the AI review: ${ERROR}`, ["fixer"]]]);
 
       // The PR description's section is written from the same list: the two questions, and the bot's thread that is still open.
       factory.store.saveState({ ...factory.getState(row.id)!, needsYou: "the author's agent has 2 questions for you" });
@@ -338,6 +345,7 @@ describe("the runner's card summary", () => {
       const shown = factory.showSummary(row).text.split("\n")[0];
       assert.match(shown, /node: fix_work, active: fix_work\[running\]\); 2 questions for you$/);
       assert.doesNotMatch(shown, /needs you/);
+      assert.deepEqual(await folder(), [[row.id, null, ["fixer"]]], "the sidebar does not show the stored reason while the fix run works");
       // The section keeps its questions, and no longer says the factory stopped.
       const during = factory.needsYouPreview(row).block ?? "";
       assert.deepEqual(during.split("\n").filter((line) => line.startsWith("- ")), block.split("\n").filter((line) => line.startsWith("- ")));
