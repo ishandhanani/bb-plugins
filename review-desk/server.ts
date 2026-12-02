@@ -13,7 +13,7 @@ import type Database from "better-sqlite3";
 import { defineRpcContract, type BbPluginApi, type PluginMentionItem, type PluginMentionSearchContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { MENTION_PROVIDER_ID, decodeMentionRef, encodeMentionRef, mentionLabel, type MentionRef } from "./mention-ref";
-import { BOARD_STAGES, BOARD_STAGE_LABEL, isBoardStage, isPipelineStage, type BoardStage } from "./board-spec";
+import { BOARD_STAGES, BOARD_STAGE_LABEL, CARD_JOB_KINDS, CARD_JOB_PHASES, isBoardStage, isPipelineStage, type BoardStage } from "./board-spec";
 import { agentReply, prCard } from "./slack-blocks";
 import { runSocketMode, slackApi, SlackApiError, type SlackEnvelope } from "./slack-client";
 import { reviewerIntro } from "./factory-spec";
@@ -127,8 +127,14 @@ const reviewSummarySchema = z.object({
       /** Findings above a nit still open after the latest round. */
       openFindings: z.number(),
       reviewUrl: z.string().nullable(),
-      /** Why you are needed, when you are. */
+      /** Why the factory cannot go on without you: set only while the card rests in Needs you / Your review or in Babysit with no foreground job. */
       needsYou: z.string().nullable(),
+      /** The jobs running or queued on the PR now, the foreground job first. */
+      working: z.array(
+        z.object({ kind: z.enum(CARD_JOB_KINDS), node: z.string(), phase: z.enum(CARD_JOB_PHASES).nullable(), queued: z.boolean(), background: z.boolean(), round: z.number(), whole: z.boolean(), rejected: z.number() }),
+      ),
+      /** Your own PR: the open questions of the author's agent, the same items the PR description's Waiting-on-the-author section lists. */
+      questions: z.array(z.object({ title: z.string(), url: z.string(), note: z.string() })),
       /** Outcome of the last CI babysit pass. */
       babysit: z.string().nullable(),
       /** Why CI is not green and what is being done about it: the cause, and the pull requests whose merge would fix it. */
@@ -141,13 +147,8 @@ const reviewSummarySchema = z.object({
       babysitOnly: z.boolean(),
       /** A newly added PR's first job starts at this time unless you move the card first. */
       startsAt: z.number().nullable(),
-      /** The latest round: full (the whole PR) or delta (what changed since the last round), and its perf review, when one ran. */
-      roundKind: z.string().nullable(),
-      perf: z.string().nullable(),
       /** The head the last posted round reviewed; the PR is ready only when this is the current head. */
       reviewedHead: z.string().nullable(),
-      /** The author's agent's latest run on your own PR: fix or deslop, its state, its step (work, check, revise, publish), and its verdicts. */
-      fix: z.object({ run: z.number(), kind: z.string(), status: z.string(), phase: z.string().nullable(), rejected: z.number(), fix: z.number(), skip: z.number(), ask: z.number() }).nullable(),
       error: z.string().nullable(),
     })
     .nullable(),

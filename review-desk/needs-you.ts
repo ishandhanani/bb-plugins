@@ -14,7 +14,8 @@ const escapeRe = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "
 // second start marker between them. A description that talks about the markers is not a block.
 const BLOCK = `(?<=^|\\n)${escapeRe(NEEDS_YOU_START)}(?:(?!<!-- review-desk:needs-you)[\\s\\S])*?${escapeRe(NEEDS_YOU_END)}`;
 
-export interface NeedsYouItem { title: string; url: string; note: string }
+/** kind: "question" is an open question of the author's agent, "thread" a bot's thread it answered that is still open, "ci" CI handed to the author. */
+export interface NeedsYouItem { kind: "question" | "thread" | "ci"; title: string; url: string; note: string }
 
 // The description is public and these texts were written for the author. Taken out: paths on the author's machine,
 // addresses on it or its private networks, and thread ids of the author's tools.

@@ -8,7 +8,7 @@ import { createCheckExecutor } from "../nodes/check.ts";
 import { createFactory } from "../runner.ts";
 import { FACTORY_MIGRATIONS, createFactoryStore } from "../store.ts";
 import type { FactoryTelemetry } from "../telemetry.ts";
-import type { FactoryHostDeps, NodeExecContext, ReviewRow } from "../types.ts";
+import type { FactoryHostDeps, GhThread, NodeExecContext, ReviewRow } from "../types.ts";
 import { noProjectReason } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
@@ -80,7 +80,7 @@ function makeRow(id: string, projectId: string | null): ReviewRow {
  * The factory's runner over an in-memory database, with a host on which no job can start: its first call for a job fails.
  * `answers` are host calls that succeed; `workflows` replaces the built-in graphs.
  */
-function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknown>; workflows?: Record<string, WorkflowDef> } = {}) {
+function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknown>; workflows?: Record<string, WorkflowDef>; threads?: GhThread[] } = {}) {
   const db = setupDb();
   const hostCalls: string[] = [];
   const pings: string[] = [];
@@ -106,7 +106,7 @@ function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknow
     getReview: (id: string) => byId.get(id),
     requireReview: (id: string) => byId.get(id)!,
     allReviews: () => [...byId.values()],
-    cachedThreads: () => [],
+    cachedThreads: () => opts.threads ?? [],
     setConversationCache: () => undefined,
     githubStage: () => "unreviewed",
     summarizeCard: () => ({ stage: "unreviewed", checks: { total: 0, passed: 0, failed: 0, pending: 0 }, failingChecks: [], factory: null }),
@@ -114,7 +114,7 @@ function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknow
     primaryHostId: async () => "host_1",
     slackReply: async (_reviewId: string, message: { text: string }) => void pings.push(message.text),
     slackMe: () => null,
-    isBot: () => false,
+    isBot: (author: string) => author.endsWith("[bot]"),
     botNames: () => new Set<string>(),
     checkOk: new Set(["success"]),
     checkFailed: new Set(["failure"]),
@@ -263,6 +263,85 @@ describe("the runner, when a node cannot start", () => {
       // What rehome() calls when the review moves onto a project's checkout.
       factory.clearEnvironments(row.id);
       assert.equal(factory.getBranchTarget(row.id), undefined);
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
+  });
+});
+
+describe("the runner's card summary", () => {
+  it("puts on the card the questions the Waiting-on-the-author section lists, and no reason of an earlier stop while a job runs", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const row = { ...makeRow("rev_asks", "proj_1"), author: "me" };
+    const url = (n: number) => `${row.url}#discussion_r${n}`;
+    const thread = (n: number, author: string, body: string, isResolved = false): GhThread => ({
+      id: `thread_${n}`,
+      isResolved,
+      isOutdated: false,
+      path: "src/gate.rs",
+      line: n,
+      originalLine: n,
+      startLine: null,
+      side: "RIGHT",
+      comments: [{ id: `c_${n}`, databaseId: n, author, body, createdAt: "2026-01-01T00:00:00Z", url: url(n) }],
+    });
+    const threads = [
+      thread(1, "octocat", "Rename this."),
+      thread(2, "me", "**[WARNING] The gate reads the load twice** (AI review, round 1)\n\nIt reads it once per rank."),
+      thread(3, "coderabbitai[bot]", "**Unused import**\n\nRemove it."),
+      thread(4, "octocat", "Should this be a flag?"),
+      thread(5, "octocat", "Is the default right?", true),
+    ];
+    const { db, factory } = setupFactory([row], { threads });
+    try {
+      mock.timers.tick(0);
+      await settled(() => factory.isMine(row));
+      factory.start(row, true);
+      await settled(() => factory.getState(row.id)?.currentNode === "needs_you");
+
+      // Runs since the last one a person's review started count; a question the agent later settled, one on a thread that is resolved, and a run still working do not.
+      const run = db.prepare("INSERT INTO fix_runs (review_id, run, kind, trigger, head_before, status, items_json, started_at) VALUES (?, ?, 'fix', ?, ?, ?, ?, 0)");
+      const item = (n: number, verdict: string, reason: string) => ({ url: url(n), author: "octocat", verdict, reason });
+      run.run(row.id, 1, "round:1", row.head_sha, "done", JSON.stringify([item(1, "ASK", "Rename it to what?")]));
+      run.run(row.id, 2, "human", row.head_sha, "done", JSON.stringify([item(1, "FIX", "renamed"), item(2, "ASK", "Keep the second read, or fold it into the first?"), item(3, "SKIP", "the import is used"), item(4, "ASK", "A flag changes the public API: your call"), item(5, "ASK", "Which default?")]));
+      run.run(row.id, 3, "round:2", row.head_sha, "running", JSON.stringify([item(1, "ASK", "not finished")]));
+
+      const questions = [
+        { title: "WARNING: The gate reads the load twice", url: url(2), note: "Keep the second read, or fold it into the first?" },
+        { title: "octocat: Should this be a flag?", url: url(4), note: "A flag changes the public API: your call" },
+      ];
+      const stopped = factory.factorySummary(row)!;
+      assert.deepEqual(stopped.questions, questions);
+      assert.deepEqual([stopped.needsYou, stopped.working], [`could not start the AI review: ${ERROR}`, []]);
+
+      // The PR description's section is written from the same list: the two questions, and the bot's thread that is still open.
+      factory.store.saveState({ ...factory.getState(row.id)!, needsYou: "the author's agent has 2 questions for you" });
+      const block = factory.needsYouPreview(row).block ?? "";
+      assert.deepEqual(
+        block.split("\n").filter((line) => line.startsWith("- ")),
+        [
+          `- [WARNING: The gate reads the load twice](${url(2)}): Keep the second read, or fold it into the first?`,
+          `- [coderabbitaibot: Unused import](${url(3)}): still open after the author's agent answered: the import is used`,
+          `- [octocat: Should this be a flag?](${url(4)}): A flag changes the public API: your call`,
+        ],
+      );
+      assert.match(block, /The PR factory stopped at `aaaa111`: the author's agent has 2 questions for you\./);
+
+      // A fix run starts with that reason still stored: the card says what runs and what is asked, and nothing needs you.
+      const state = factory.getState(row.id)!;
+      const fix = { id: "nr_9", nodeId: "fix_work", executor: "fix_work", slot: "fixer", status: "running" as const, headSha: row.head_sha, baseSha: row.base_sha, params: { kind: "fix", trigger: "round:2" }, startedAt: 0, writes: true };
+      factory.store.saveState({ ...state, currentNode: "fix_work", active: { [fix.id]: fix } });
+      const working = factory.factorySummary(row)!;
+      assert.deepEqual([working.needsYou, working.working.map((j) => [j.kind, j.phase, j.queued, j.background]), working.questions], [null, [["fix", "work", false, false]], questions]);
+      const shown = factory.showSummary(row).text.split("\n")[0];
+      assert.match(shown, /node: fix_work, active: fix_work\[running\]\); 2 questions for you$/);
+      assert.doesNotMatch(shown, /needs you/);
+      // The section keeps its questions, and no longer says the factory stopped.
+      const during = factory.needsYouPreview(row).block ?? "";
+      assert.deepEqual(during.split("\n").filter((line) => line.startsWith("- ")), block.split("\n").filter((line) => line.startsWith("- ")));
+      assert.doesNotMatch(during, /The PR factory stopped/);
     } finally {
       factory.dispose();
       mock.timers.reset();

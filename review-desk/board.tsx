@@ -7,7 +7,7 @@ import type { DragEvent, FormEvent, ReactNode } from "react";
 import { toast } from "sonner";
 import { UrlLink, useRealtime, useRpc } from "@get-bb/plugin-sdk/app";
 import type { ReviewSummary, rpcContract } from "./server";
-import { BOARD_LANES, BOARD_STAGES, stageHint, stageLabel, type BoardLane, type BoardStage } from "./board-spec";
+import { BOARD_LANES, BOARD_STAGES, jobLabel, questionsHint, questionsLabel, stageHint, stageLabel, workingHint, type BoardLane, type BoardStage } from "./board-spec";
 import { Button } from "@/components/ui/button";
 import { Icon, type IconName } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
@@ -72,28 +72,16 @@ function StartCountdown({ startsAt }: { startsAt: number }) {
   return <Chip icon="Clock" tone="strong" title="Drag the card to another column before this ends and the factory does that instead">starts in {left}s</Chip>;
 }
 
-/** What the author's agent is doing now: its job, and the step of it. */
-function fixLabel(fix: NonNullable<NonNullable<ReviewSummary["factory"]>["fix"]>): string {
-  if (fix.kind === "sync") return "Merging base";
-  const job = fix.kind === "deslop" ? "Deslop" : "Fix";
-  if (fix.phase === "check") return `${job}: checking commits`;
-  if (fix.phase === "revise") return `${job}: revising ${fix.rejected} rejected`;
-  if (fix.phase === "publish") return `${job}: pushing`;
-  return fix.kind === "deslop" ? "Deslopping" : "Fixing";
-}
-
-/** The one thing worth knowing about a card: what needs you, what is running, or what CI says. Null when nothing does. */
+/**
+ * The card's status chip: you have the PR, the factory stopped and needs you, or, when no foreground job runs, a wait,
+ * new commits, or what CI says. Null when nothing does. Running jobs and open questions have chips of their own.
+ */
 function cardStatus(card: ReviewSummary, stage: BoardStage): { label: string; tone: ChipTone; icon: IconName; title?: string } | null {
   const f = card.factory;
   if (f?.taken) return { label: "You have it", tone: "strong", icon: "CircleCheck", title: `The factory is off this PR until it is handed back. ${f.taken.by === "you" ? "You took it over; hand it back when you are done." : "The factory found work in its worktree that it did not do; it is handed back once that is committed and pushed."}${f.taken.note ? ` (${f.taken.note})` : ""}` };
   if (f?.needsYou) return { label: "Needs you", tone: "bad", icon: "BellDot", title: f.needsYou };
-  if (f?.fix?.status === "running") return { label: fixLabel(f.fix), tone: "strong", icon: "Clock", title: "The author's agent commits, a fresh-context check reads each commit, and only then is anything pushed" };
-  if (f?.roundStatus === "running" || f?.roundStatus === "queued") {
-    const whole = f.roundKind === "full";
-    return { label: `Round ${f.round}${whole && f.round > 1 ? " · whole PR" : ""}`, tone: "strong", icon: "Clock", title: whole ? "A review of the whole PR" : "A review of what changed since the last round" };
-  }
+  if (f?.working.some((job) => !job.background)) return null;
   if (f?.holdUntil != null) return { label: "Waiting for bots", tone: "muted", icon: "Clock", title: "The loop is done at this head. It waits for bot reviewers (CodeRabbit and the like) to post, and their threads are answered before the PR is called ready" };
-  if (f?.perf === "running") return { label: `Round ${f.round} · perf`, tone: "strong", icon: "Clock", title: "The diff touches a request path: a performance review with the repository's perf skills" };
   if (f?.reviewedHead != null && f.reviewedHead !== card.headSha && !f.babysitOnly && (stage === "babysit" || stage === "human_review")) return { label: "New commits", tone: "muted", icon: "Clock", title: "The head moved since the last review round; a round runs once it settles" };
   if (f?.roundStatus === "failed") return { label: "Round failed", tone: "bad", icon: "AlertTriangle", title: f.error ?? undefined };
   if (card.mergeable === "CONFLICTING") return { label: "Conflicts", tone: "bad", icon: "AlertTriangle" };
@@ -107,6 +95,8 @@ function cardStatus(card: ReviewSummary, stage: BoardStage): { label: string; to
 function PrCard({ card, stage, onOpen, onRemove, onHold }: { card: ReviewSummary; stage: BoardStage; onOpen: () => void; onRemove: () => void; onHold: (on: boolean) => void }) {
   const [confirm, setConfirm] = useState(false);
   const status = cardStatus(card, stage);
+  const jobs = card.factory?.working ?? [];
+  const questions = card.factory?.questions ?? [];
   const onDragStart = (e: DragEvent<HTMLDivElement>) => {
     e.dataTransfer.setData("text/plain", card.id);
     e.dataTransfer.effectAllowed = "move";
@@ -145,10 +135,12 @@ function PrCard({ card, stage, onOpen, onRemove, onHold }: { card: ReviewSummary
           <Icon name="X" className="size-3.5" />
         </button>
       </div>
-      <div className="mt-1 flex items-center gap-2 text-xs text-muted-foreground">
-        <span className="min-w-0 flex-1 truncate">#{card.number} · {card.repo}{card.isDraft ? " · draft" : ""} · {timeAgo(cardTime(card))}</span>
+      <div className="mt-1 flex flex-wrap items-center justify-end gap-x-2 gap-y-1 text-xs text-muted-foreground">
+        <span className="min-w-[6rem] flex-1 truncate">#{card.number} · {card.repo}{card.isDraft ? " · draft" : ""} · {timeAgo(cardTime(card))}</span>
         {card.factory?.babysitOnly ? <Chip title="Babysit-only: you put this PR in Babysit by hand. CI is cared for and, on your own PR, reviewers are answered; no AI review round runs. Drag the card to another column to return it to the normal loop">CI only</Chip> : null}
+        {questions.length > 0 ? <Chip icon="MessageQuestion" tone="strong" title={questionsHint(questions)}>{questionsLabel(questions.length)}</Chip> : null}
         {card.factory?.startsAt != null ? <StartCountdown startsAt={card.factory.startsAt} /> : status ? <Chip icon={status.icon} tone={status.tone} title={status.title}>{status.label}</Chip> : null}
+        {jobs.length > 0 ? <Chip icon="Clock" tone="strong" title={workingHint(jobs)}>{jobLabel(jobs[0])}</Chip> : null}
       </div>
       {confirm ? (
         <div className="mt-2 flex items-center gap-2 rounded-md border border-destructive/40 bg-background px-2 py-1 text-xs" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
