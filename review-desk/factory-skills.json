@@ -28,8 +28,12 @@
       "measure": [
         "dynamo-frontend-benchmark"
       ],
-      "fix": [],
-      "check": [],
+      "fix": [
+        "dynamo-modal-build"
+      ],
+      "check": [
+        "dynamo-modal-build"
+      ],
       "reviewByTopic": false,
       "babysit": [
         "pr-monitor"

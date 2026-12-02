@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { ANALYST_CI_RULE, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, type AnalystContext, type BabysitContext } from "../../factory-prompts.ts";
+import { ANALYST_CI_RULE, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
 
 const DIR = fileURLToPath(new URL("../..", import.meta.url));
 const FILES = loadFactoryFiles(DIR);
@@ -231,5 +231,36 @@ describe("server.ts", () => {
     assert.ok(server.includes("q.setSlackKv.run(seatRulesKey(thread.id), analystRulesDigest(factoryFiles, row.owner, row.repo))"), "a new seat stores its digest");
     assert.ok(server.includes('analystSlackInput({ userId: ev.user, name: await slackName(ev.user), owner: sc.me !== "" && ev.user === sc.me, text, note: SLACK_NOTE })'), "a Slack message carries the server's role part");
     assert.doesNotMatch(server, /seatIntro|\(Slack, the desk's owner\)/);
+  });
+});
+
+describe("repo-scoped personal skills in factory-skills.json", () => {
+  it("resolves dynamo-modal-build for Dynamo fix and check stages, and not for other repos", () => {
+    const found: ResolvedSkills = {
+      ref: "main",
+      sha: "abcdef123456",
+      root: "/tmp/repo",
+      personal: [
+        { name: "gh-comment-ledger", path: "/home/ubuntu/.claude/skills/gh-comment-ledger/SKILL.md", digest: "d1" },
+        { name: "deep-code-review", path: "/home/ubuntu/.claude/skills/deep-code-review/SKILL.md", digest: "d2" },
+        { name: "dynamo-modal-build", path: "/home/ubuntu/.claude/skills/dynamo-modal-build/SKILL.md", digest: "d3" },
+      ],
+      repo: [],
+      agents: [],
+      perfDirs: [],
+    };
+    const dynamo = repoSkills(FILES.skills, "ai-dynamo", "dynamo");
+    const fork = repoSkills(FILES.skills, "ishandhanani", "dynamo");
+    const sglang = repoSkills(FILES.skills, "sgl-project", "sglang");
+
+    assert.deepEqual(skillFiles(FILES.skills, dynamo, "fix", found, []).map((f) => [f.name, f.source]), [
+      ["gh-comment-ledger", "personal"],
+      ["dynamo-modal-build", "personal"],
+    ]);
+    assert.deepEqual(skillFiles(FILES.skills, fork, "check", found, []).map((f) => [f.name, f.source]), [
+      ["deep-code-review", "personal"],
+      ["dynamo-modal-build", "personal"],
+    ]);
+    assert.deepEqual(skillFiles(FILES.skills, sglang, "fix", found, []).map((f) => f.name), ["gh-comment-ledger"]);
   });
 });
