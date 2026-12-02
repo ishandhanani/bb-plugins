@@ -1,0 +1,24 @@
+{
+  "id": "auto_llno-m1d3ss",
+  "project": "sglang",
+  "name": "Daily: update api.v1 tracking issue #38075",
+  "enabled": true,
+  "trigger": {
+    "triggerType": "schedule",
+    "cron": "0 8 * * *",
+    "timezone": "America/Los_Angeles"
+  },
+  "execution": {
+    "mode": "agent",
+    "promptFile": "prompt.md",
+    "providerId": "claude-code",
+    "model": "claude-opus-5-5",
+    "reasoningLevel": "medium",
+    "permissionMode": "auto",
+    "environment": {
+      "type": "reuse",
+      "environmentId": "env_3a3fr7rfx6",
+      "path": "/home/ubuntu/sglang"
+    }
+  }
+}

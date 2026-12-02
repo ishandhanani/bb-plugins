@@ -1,0 +1,21 @@
+{
+  "id": "auto_zogp9ea7i5w",
+  "project": "work-vault",
+  "name": "memory vault eval (nightly, MLflow memory-vault-eval)",
+  "enabled": true,
+  "trigger": {
+    "triggerType": "schedule",
+    "cron": "15 7 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "execution": {
+    "mode": "script",
+    "scriptFile": "eval-nightly.sh",
+    "interpreter": "bash",
+    "timeoutMs": 900000,
+    "workingDirectory": {
+      "type": "path",
+      "path": "/home/ubuntu/memory-wt/dream"
+    }
+  }
+}

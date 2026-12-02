@@ -1,0 +1,21 @@
+{
+  "id": "auto_by8p-be1-me",
+  "project": "work-vault",
+  "name": "memory dream watchdog (fails if no Dream-Through by 07:00)",
+  "enabled": true,
+  "trigger": {
+    "triggerType": "schedule",
+    "cron": "0 7 * * *",
+    "timezone": "Asia/Shanghai"
+  },
+  "execution": {
+    "mode": "script",
+    "scriptFile": "dream-watchdog.sh",
+    "interpreter": "bash",
+    "timeoutMs": 60000,
+    "workingDirectory": {
+      "type": "path",
+      "path": "/home/ubuntu/memory"
+    }
+  }
+}

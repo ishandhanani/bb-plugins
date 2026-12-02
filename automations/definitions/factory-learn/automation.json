@@ -1,0 +1,22 @@
+{
+  "id": "auto_iic63tdc2vy",
+  "project": "Personal",
+  "name": "Factory learn (weekly)",
+  "enabled": true,
+  "trigger": {
+    "triggerType": "schedule",
+    "cron": "0 8 * * 1",
+    "timezone": "America/Los_Angeles"
+  },
+  "execution": {
+    "mode": "agent",
+    "promptFile": "prompt.md",
+    "providerId": "claude-code",
+    "model": "claude-fable-5-2",
+    "reasoningLevel": "medium",
+    "permissionMode": "auto",
+    "environment": {
+      "type": "project-default"
+    }
+  }
+}
