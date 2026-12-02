@@ -356,6 +356,44 @@ describe("Review Graph engine primitives", () => {
     assert.equal(ok.state.needsYou, null);
   });
 
+  it("clears the reason a card stopped for when a foreground job or wait starts, and not for background work", () => {
+    const stoppable: WorkflowDef = {
+      id: "stoppable",
+      entry: "parked",
+      nodes: {
+        parked: { kind: "idle", id: "parked", column: "human_review" },
+        work: { kind: "agent", id: "work", executor: "fix_work", slot: "f", column: "fixing", writes: true, onDone: () => ({ to: "parked" }), onFail: () => ({ to: "parked" }) },
+        wait: { kind: "wait", id: "wait", column: "ai_review", waitKind: "custom", until: (ctx) => ctx.now + 60_000, onReady: () => ({ to: "parked" }) },
+        sitter: { kind: "agent", id: "sitter", executor: "ci_babysit", slot: "b", column: "keep", background: true, onDone: () => ({ stop: true }), onFail: () => ({ stop: true }) },
+      },
+      onTick: (ctx) => ({ to: String(ctx.pr.baseRef), background: ctx.pr.baseRef === "sitter" }),
+      onMove: () => ({ to: "work" }),
+    };
+    const wf = { stoppable };
+    const stopped = { ...createRunState(wf, "stoppable", makePr(), CONFIG, 1000).state, needsYou: "2 questions for you" };
+    const tick = (to: string, state = stopped) => dispatch(wf, state, { type: "tick" }, makePr({ baseRef: to }), CONFIG, 2000);
+
+    // A foreground job is the factory carrying on: the reason is over. The job that ends writes its own, or none.
+    const work = tick("work");
+    assert.deepEqual([work.state.currentNode, work.state.needsYou, Object.values(work.state.active).map((r) => r.nodeId)], ["work", null, ["work"]]);
+    const run = Object.values(work.state.active)[0];
+    const back = dispatch(wf, work.state, { type: "node_completed", nodeRunId: run.id, output: null }, makePr(), CONFIG, 3000);
+    assert.deepEqual([back.state.currentNode, back.state.needsYou], ["parked", null]);
+
+    // So is a foreground wait.
+    const wait = tick("wait");
+    assert.deepEqual([wait.state.currentNode, wait.state.needsYou, Object.values(wait.state.active).map((r) => r.status)], ["wait", null, ["waiting"]]);
+
+    // Background work leaves the card where it rests, with its reason.
+    const sitter = tick("sitter");
+    assert.deepEqual([sitter.state.currentNode, sitter.state.needsYou, Object.values(sitter.state.active).map((r) => r.background)], ["parked", "2 questions for you", [true]]);
+
+    // A writing job that does not start, because you have the PR, leaves it as well.
+    const held = dispatch(wf, stopped, { type: "hold", by: "you", note: "" }, makePr(), CONFIG, 1500);
+    const refused = dispatch(wf, { ...held.state, needsYou: "2 questions for you" }, { type: "card_moved", to: "fixing" }, makePr(), CONFIG, 1600);
+    assert.deepEqual([refused.state.active, refused.state.needsYou], [{}, "2 questions for you"]);
+  });
+
   it("aborts a node that could not start, and routes it by the workflow's onStartFailed in place of the node's onFail", () => {
     const nodes: WorkflowDef["nodes"] = {
       work: { kind: "agent", id: "work", executor: "review", slot: "r", column: "ai_review", onDone: () => ({ to: "done" }), onFail: () => ({ to: "retry_later" }) },

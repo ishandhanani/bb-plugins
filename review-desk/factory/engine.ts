@@ -185,6 +185,8 @@ function enterNode(
         ...(background ? { background: true } : {}),
       };
       state.active[runId] = run;
+      // A foreground wait is the factory carrying on, as a foreground job is.
+      if (!background) state.needsYou = null;
       effects.push({ type: "schedule_timer", nodeRunId: runId, wakeAt });
       return;
     }
@@ -221,6 +223,8 @@ function enterNode(
         ...(node.concurrencyGroup ? { concurrencyGroup: node.concurrencyGroup } : {}),
       };
       state.active[runId] = run;
+      // A foreground job is the factory carrying on: the reason it stopped for is over. Background CI work leaves it.
+      if (!background) state.needsYou = null;
       effects.push({ type: "start_node", nodeRun: { ...run, params: { ...run.params } } });
       return;
     }
