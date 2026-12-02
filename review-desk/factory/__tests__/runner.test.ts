@@ -190,6 +190,33 @@ describe("the runner, when a node cannot start", () => {
     }
   });
 
+  it("treats an executor that does not exist as a node that could not start", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const row = makeRow("rev_unknown", "proj_1");
+    // Someone else's PR runs the workflow named review_loop; this one has a node no executor is registered for.
+    const custom: WorkflowDef = {
+      id: "review_loop",
+      entry: "work",
+      nodes: {
+        work: { kind: "agent", id: "work", executor: "nope", slot: "r", column: "ai_review", onDone: () => ({ to: "ran" }), onFail: () => ({ to: "ran" }) },
+        ran: { kind: "idle", id: "ran", column: "ai_review" },
+        parked: { kind: "idle", id: "parked", column: "human_review" },
+      },
+      onStartFailed: (_node, error) => ({ to: "parked", mutations: [m.needsYou(error)] }),
+    };
+    const { db, factory } = setupFactory([row], { workflows: { review_loop: custom } });
+    try {
+      factory.start(row, true);
+      await settled(() => Object.keys(factory.getState(row.id)?.active ?? { pending: true }).length === 0);
+      const state = factory.getState(row.id)!;
+      assert.deepEqual([state.currentNode, state.needsYou], ["parked", "unknown executor nope"]);
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
+  });
+
   it("keeps reasons about this machine out of the Waiting-on-the-author section", async () => {
     mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
     const row = { ...makeRow("rev_mine", "proj_1"), author: "me" };
