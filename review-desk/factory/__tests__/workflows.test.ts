@@ -1133,6 +1133,21 @@ describe("an agent node that cannot start", () => {
     assert.equal(started(dispatch(WORKFLOWS, a2.state, { type: "tick" }, posted(approved, 0), NOW, t + SETTLED).effects).length, 0);
   });
 
+  it("leaves a card you parked by hand before any round finished where it is when the author pushes", () => {
+    const t = 2_700_000;
+    for (const [workflow, pr, to] of [["review_loop", theirs(), "human_review"], ["review_loop", theirs(), "changes_requested"], ["author_loop", makePr(), "human_review"]] as const) {
+      const s0 = createRunState(WORKFLOWS, workflow, pr, NOW, t);
+      // Dragged out of Review mid-round 1: the round is stopped (its row is closed as failed), and no head was ever reviewed.
+      const parked = dispatch(WORKFLOWS, s0.state, { type: "card_moved", to }, pr, NOW, t + 100);
+      assert.equal(parked.state.reviewedHead, null);
+      const pushed = { ...failedRound(pr), headSha: "head_2222222" };
+      const moved = dispatch(WORKFLOWS, parked.state, { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, NOW, t + 5000);
+      const later = dispatch(WORKFLOWS, moved.state, { type: "tick" }, pushed, NOW, t + 5000 + SETTLED);
+      assert.equal(started(moved.effects).length + started(later.effects).length, 0, `${workflow} -> ${to}: the push starts nothing`);
+      assert.equal(later.state.currentNode, parked.state.currentNode);
+    }
+  });
+
   it("keeps the card's column when a background CI node cannot start: the CI state is handed to you, with one CI ping", () => {
     const t = 3_000_000;
     const failing = [{ name: "ci/test", url: null }];

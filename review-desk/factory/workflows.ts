@@ -166,8 +166,8 @@ function botThreadsSettled(ctx: EvalContext): boolean {
 
 function needsReviewFromIdle(ctx: EvalContext): boolean {
   const { state, pr, config, now } = ctx;
-  // With no head reviewed yet, the head of a round that was tried counts: a push after a round that could not start is reviewed.
-  const seen = state.reviewedHead ?? pr.lastRound?.headSha ?? null;
+  // With no head reviewed yet, only a card that rests because its round could not start has a head to compare: a push after it is reviewed.
+  const seen = state.reviewedHead ?? (state.needsYou?.startsWith(NO_START_WHY) ? pr.lastRound?.headSha ?? null : null);
   if (seen === null || seen === pr.headSha) return false;
   const waiting = pr.mine
     ? state.currentNode === "babysit" || state.currentNode === "needs_you"
