@@ -1484,6 +1484,8 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
 
   function clearEnvironments(reviewId: string): void {
     q.clearThreadEnvironments.run(reviewId);
+    // The branch worktree was resolved against the checkout or the worktrees dir that just changed: the next job resolves it again.
+    branchTargets.delete(reviewId);
   }
 
   function dispose(): void {

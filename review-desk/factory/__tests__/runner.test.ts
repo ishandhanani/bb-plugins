@@ -224,6 +224,24 @@ describe("the runner, when a node cannot start", () => {
       db.close();
     }
   });
+
+  it("drops the cached branch worktree when a PR's checkout changes, so the next job resolves it against the new one", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const row = makeRow("rev_target", "proj_1");
+    const target = { worktree: "/wt/ai-dynamo__dynamo__42__branch", remote: "origin", baseRemote: "origin" };
+    const { db, factory } = setupFactory([row], { answers: { gh_pr: { headOwner: "octocat", headRepo: "dynamo" }, branch_worktree: target } });
+    try {
+      assert.deepEqual(await factory.ensureBranchWorktree(row), target);
+      assert.deepEqual(factory.getBranchTarget(row.id), target);
+      // What rehome() calls when the review moves onto a project's checkout.
+      factory.clearEnvironments(row.id);
+      assert.equal(factory.getBranchTarget(row.id), undefined);
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
+  });
 });
 
 describe("the check executor", () => {

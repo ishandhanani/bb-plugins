@@ -1278,7 +1278,8 @@ export default async function plugin(bb: BbPluginApi) {
   async function rehome(row: ReviewRow, lookup?: ProjectLookup): Promise<boolean> {
     if (row.project_id !== null) return false;
     const found = await findProjectRepo(row.owner, row.repo, lookup).catch(() => null);
-    if (found === null) return false;
+    // Another sync of the same PR may have moved it while this one looked.
+    if (found === null || requireReview(row.id).project_id !== null) return false;
     q.setRepoHome.run(found.repoPath, found.hostId, found.projectId, row.id);
     for (const stmt of q.clearEnvironments) stmt.run(row.id);
     factory.clearEnvironments(row.id);
@@ -1476,7 +1477,9 @@ export default async function plugin(bb: BbPluginApi) {
    * Sync one PR with GitHub; the git fetch and file list only run when the head moved, or when the PR has just moved onto
    * a project's checkout, which needs the fetch as well. Callers tick the factory afterwards.
    */
-  async function lightSync(row: ReviewRow, lookup: ProjectLookup = projectLookup()): Promise<void> {
+  async function lightSync(listed: ReviewRow, lookup: ProjectLookup = projectLookup()): Promise<void> {
+    // The row as it is now: a refresh lists its rows up front, and the PR may have been synced since.
+    const row = requireReview(listed.id);
     if (await rehome(row, lookup)) {
       await syncReview(row.id, lookup);
       return;
