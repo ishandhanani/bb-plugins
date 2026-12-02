@@ -1126,7 +1126,8 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
         note: said.verdict === "ASK" ? said.reason : `still open after the author's agent answered: ${said.reason}`,
       });
     }
-    if (st.ci.head === row.head_sha && st.ci.outcome === "needs_human") {
+    // CI the factory could not even look at (its job could not start) is about this machine: no item for it.
+    if (st.ci.head === row.head_sha && st.ci.outcome === "needs_human" && !isLocalReason(st.ci.note)) {
       items.push({ title: "CI", url: `${row.url}/checks`, note: st.ci.note || "still failing, and the factory cannot fix it" });
     }
     const why =

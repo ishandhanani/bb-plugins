@@ -3,7 +3,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it, mock } from "node:test";
 import Database from "better-sqlite3";
 import { loadFactoryFiles } from "../../factory-prompts.ts";
-import type { FactoryConfig } from "../graph.ts";
+import { m, type FactoryConfig, type WorkflowDef } from "../graph.ts";
 import { createCheckExecutor } from "../nodes/check.ts";
 import { createFactory } from "../runner.ts";
 import { FACTORY_MIGRATIONS, createFactoryStore } from "../store.ts";
@@ -76,8 +76,11 @@ function makeRow(id: string, projectId: string | null): ReviewRow {
   };
 }
 
-/** The factory's runner over an in-memory database, with a host on which no job can start: its first call for a job fails. */
-function setupFactory(rows: ReviewRow[]) {
+/**
+ * The factory's runner over an in-memory database, with a host on which no job can start: its first call for a job fails.
+ * `answers` are host calls that succeed; `workflows` replaces the built-in graphs.
+ */
+function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknown>; workflows?: Record<string, WorkflowDef> } = {}) {
   const db = setupDb();
   const hostCalls: string[] = [];
   const pings: string[] = [];
@@ -90,10 +93,11 @@ function setupFactory(rows: ReviewRow[]) {
         hostCalls.push(method);
         if (method === "gh_viewer") return { login: "me" };
         if (method === "gh_conversation") return { reviews: [] };
+        if (opts.answers !== undefined && method in opts.answers) return opts.answers[method];
         throw new Error(ERROR);
       },
     },
-    settings: { config: CONFIG, aiReviewSkills: "", aiReviewConcurrency: 2, needsYouInDescription: false, slackWebhookUrl: "", eventWebhookUrl: "", defaultProvider: "claude-code" },
+    settings: { config: CONFIG, aiReviewSkills: "", aiReviewConcurrency: 2, needsYouInDescription: false, slackWebhookUrl: "", eventWebhookUrl: "", worktreesDir: "", defaultProvider: "provider_1" },
     factoryFiles: loadFactoryFiles(fileURLToPath(new URL("../..", import.meta.url))),
     simpleHash: (text: string) => String(text.length),
     errorMessage: (cause: unknown) => (cause instanceof Error ? cause.message : String(cause)),
@@ -115,7 +119,7 @@ function setupFactory(rows: ReviewRow[]) {
     checkOk: new Set(["success"]),
     checkFailed: new Set(["failure"]),
   } as unknown as FactoryHostDeps;
-  const factory = createFactory(db, deps);
+  const factory = createFactory(db, deps, opts.workflows);
   return { db, factory, hostCalls, pings };
 }
 
@@ -179,6 +183,41 @@ describe("the runner, when a node cannot start", () => {
       await factory.advance(row.id);
       await settled(() => factory.store.q.rounds.all(row.id).length === 1 && hostCalls.includes("git_files"));
       assert.equal(factory.store.q.rounds.all(row.id)[0].round, 1);
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
+  });
+
+  it("keeps reasons about this machine out of the Waiting-on-the-author section", async () => {
+    mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+    const row = { ...makeRow("rev_mine", "proj_1"), author: "me" };
+    const { db, factory } = setupFactory([row]);
+    try {
+      // The runner learns the gh login on its first timer; the PR is then your own.
+      mock.timers.tick(0);
+      await settled(() => factory.isMine(row));
+
+      // The round cannot start: the card rests in Needs you with a reason about this machine, and the description gets nothing.
+      factory.start(row, true);
+      await settled(() => factory.getState(row.id)?.currentNode === "needs_you");
+      assert.equal(factory.getState(row.id)!.needsYou, `could not start the AI review: ${ERROR}`);
+      assert.equal(factory.needsYouPreview(row).block, null);
+
+      // A reason about the PR is written, and so is CI the factory looked at and cannot fix.
+      const state = factory.getState(row.id)!;
+      const withCi = (note: string) => ({ ...state, needsYou: "the author's agent has 2 questions for you", ci: { ...state.ci, head: row.head_sha, outcome: "needs_human", note } });
+      factory.store.saveState(withCi("the runner is out of disk"));
+      const block = factory.needsYouPreview(row).block ?? "";
+      assert.match(block, /the author's agent has 2 questions for you/);
+      assert.match(block, /\[CI\]\(https:\/\/github\.com\/ai-dynamo\/dynamo\/pull\/42\/checks\): the runner is out of disk/);
+
+      // A CI job that could not start is about this machine too: no CI item for it.
+      factory.store.saveState(withCi(`could not start the CI babysitter: ${ERROR}`));
+      const local = factory.needsYouPreview(row).block ?? "";
+      assert.match(local, /the author's agent has 2 questions for you/);
+      assert.doesNotMatch(local, /could not start|CI|Personal project/);
     } finally {
       factory.dispose();
       mock.timers.reset();
