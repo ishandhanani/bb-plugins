@@ -660,13 +660,30 @@ function cardJob(run: ActiveNodeRun): CardJob {
 }
 
 /**
+ * Why the factory cannot go on without you, or null. A stored reason counts only while no foreground job runs or waits
+ * and the card rests where the reason was written for:
+ * - in the column of its workflow's needs-you node (Needs you, Your review): the reason of the stop;
+ * - in its Babysit node: only CI care writes a reason there, when it hands CI to you;
+ * - shown in Babysit because a person approved someone else's PR: the stored reason may be the hand-off to Your review,
+ *   so only what CI care said when it handed CI to you at this head counts.
+ * Anywhere else a reason is left over from an earlier stop.
+ */
+function stopReason(workflows: Record<string, WorkflowDef>, state: FactoryRunState, pr: Pick<PrSnapshot, "state" | "mine" | "githubStage" | "headSha">): string | null {
+  if (activeForeground(state).length > 0) return null;
+  const column = projectColumn(workflows, state, pr);
+  if (column === "human_review") return state.needsYou || null;
+  if (column !== "babysit") return null;
+  const node = workflows[state.workflowId]?.nodes[state.currentNode];
+  if (node !== undefined && "column" in node && node.column === "babysit") return state.needsYou || null;
+  return state.ci.head === pr.headSha && state.ci.outcome === "needs_human" ? state.ci.note || null : null;
+}
+
+/**
  * Pure projection of what a card says, next to its column: three facts that do not exclude each other.
- * - needsYou: the factory cannot go on without you. The reason counts only while no foreground job runs or waits and the
- *   card rests in the column of its workflow's needs-you node (Needs you, Your review) or in Babysit, where CI care
- *   writes the reason when it hands CI to you. Anywhere else a reason is left over from an earlier stop.
+ * - needsYou: the factory cannot go on without you (stopReason).
  * - working: every queued or running job, the foreground job first. Background CI work shows next to a stop.
- * - questions: on your own PR, the question items of the Waiting-on-the-author list (`waiting`, the list the PR
- *   description's section is written from), whether or not a job runs.
+ * - questions: on your own open PR, the question items of the Waiting-on-the-author list (`waiting`, the list the PR
+ *   description's section is written from), whether or not a job runs. A merged or closed PR has no section and no questions.
  */
 export function projectCard(
   workflows: Record<string, WorkflowDef>,
@@ -675,12 +692,10 @@ export function projectCard(
   waiting: readonly NeedsYouItem[],
 ): CardFacts {
   const jobs = Object.values(state.active).filter((r) => r.status !== "waiting");
-  const column = projectColumn(workflows, state, pr);
-  const rests = activeForeground(state).length === 0 && (column === "human_review" || column === "babysit");
   return {
-    needsYou: rests ? state.needsYou || null : null,
+    needsYou: stopReason(workflows, state, pr),
     working: [...jobs.filter((r) => !r.background), ...jobs.filter((r) => r.background)].map(cardJob),
-    questions: pr.mine ? waiting.filter((i) => i.kind === "question").map((i) => ({ title: i.title, url: i.url, note: i.note })) : [],
+    questions: pr.mine && pr.state === "OPEN" ? waiting.filter((i) => i.kind === "question").map((i) => ({ title: i.title, url: i.url, note: i.note })) : [],
   };
 }
 
