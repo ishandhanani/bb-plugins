@@ -659,13 +659,21 @@ function cardJob(run: ActiveNodeRun): CardJob {
   return job;
 }
 
+export const NO_PROJECT_WHY = "no bb project has a checkout of";
+export const NO_START_WHY = "could not start";
+
+/** A reason about this machine's bb setup, not about the PR: for the card and the pings, never for the PR's public description. */
+export function isLocalReason(why: string): boolean {
+  return why.startsWith(NO_PROJECT_WHY) || why.startsWith(NO_START_WHY);
+}
+
 /**
  * Why the factory cannot go on without you, or null. A stored reason counts only while no foreground job runs or waits
  * and the card rests where the reason was written for:
  * - in the column of its workflow's needs-you node (Needs you, Your review): the reason of the stop;
  * - in its Babysit node: only CI care writes a reason there, when it hands CI to you;
  * - shown in Babysit because a person approved someone else's PR: the stored reason may be the hand-off to Your review,
- *   so only what CI care said when it handed CI to you at this head counts.
+ *   so only what CI care said when it handed CI to you at this head counts, or a stop on this machine.
  * Anywhere else a reason is left over from an earlier stop.
  */
 function stopReason(workflows: Record<string, WorkflowDef>, state: FactoryRunState, pr: Pick<PrSnapshot, "state" | "mine" | "githubStage" | "headSha">): string | null {
@@ -675,7 +683,9 @@ function stopReason(workflows: Record<string, WorkflowDef>, state: FactoryRunSta
   if (column !== "babysit") return null;
   const node = workflows[state.workflowId]?.nodes[state.currentNode];
   if (node !== undefined && "column" in node && node.column === "babysit") return state.needsYou || null;
-  return state.ci.head === pr.headSha && state.ci.outcome === "needs_human" ? state.ci.note || null : null;
+  if (state.ci.head === pr.headSha && state.ci.outcome === "needs_human" && state.ci.note) return state.ci.note;
+  // A stop on this machine (no bb project, a job that could not start) is a stop wherever the card shows.
+  return state.needsYou !== null && isLocalReason(state.needsYou) ? state.needsYou : null;
 }
 
 /**

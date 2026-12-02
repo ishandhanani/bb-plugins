@@ -337,6 +337,10 @@ describe("what a card says: stopped, working, and questions are three facts", ()
       // CI handed to you with nothing said (the pass cap, reached before the approval): still not the hand-off reason.
       assert.equal(card({ ...handed, ci: { ...handed.ci, head: approved.headSha, outcome: "needs_human", note: "" } }, approved).needsYou, null, node);
     }
+    // A stop on this machine is a stop wherever the card shows: an approved card in Babysit still says it.
+    for (const local of ["no bb project has a checkout of o/r: add one", "could not start the CI babysitter: HTTP 400"]) {
+      assert.equal(card(resting("review_loop", "human_review", approved, local), approved).needsYou, local);
+    }
     // The same card before the approval is in Your review, and says why.
     assert.equal(card(resting("review_loop", "human_review", approved, why), { ...approved, githubStage: "unreviewed" }).needsYou, why);
 
