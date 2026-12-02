@@ -962,7 +962,8 @@ export const authorLoopWorkflow: WorkflowDef = {
         const sha7 = ctx.pr.headSha.slice(0, 7);
         return {
           to: "babysit",
-          mutations: [...baseMuts, m.needsYou(`${why}; reviewed at ${sha7}; CI babysitting`)],
+          // Babysit is not a stop: you are told the PR is ready, and the card carries no reason.
+          mutations: [...baseMuts, m.needsYou(null)],
           effects: [{ type: "notify", event, why: `${why}; reviewed at ${sha7}. Request reviewers when you want; CI is babysat meanwhile`, slot: "reviewer" }],
         };
       },
