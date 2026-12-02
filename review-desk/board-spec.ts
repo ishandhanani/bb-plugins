@@ -147,11 +147,19 @@ export function questionsLabel(count: number): string {
   return `${count} question${count === 1 ? "" : "s"}`;
 }
 
-/** The Questions chip's tooltip: one line for each question, the finding or the thread and what must be decided. */
+/** How many questions the Questions chip's tooltip lists: a browser cuts a long native tooltip. */
+const QUESTIONS_SHOWN = 8;
+
+/** The Questions chip's tooltip: one line for each of the first questions, the finding or the thread and what must be decided, and how many more there are. */
 export function questionsHint(questions: readonly CardQuestion[]): string {
   const clip = (text: string, max: number) => {
     const flat = Array.from(text.replace(/\s+/g, " ").trim());
     return flat.length > max ? `${flat.slice(0, max - 1).join("").trimEnd()}…` : flat.join("");
   };
-  return ["The author's agent asks you:", ...questions.map((q) => `- ${clip(q.title, 100)}: ${clip(q.note, 240)}`)].join("\n");
+  const more = questions.length - QUESTIONS_SHOWN;
+  return [
+    "The author's agent asks you:",
+    ...questions.slice(0, QUESTIONS_SHOWN).map((q) => `- ${clip(`${clip(q.title, 60)}: ${q.note}`, 160)}`),
+    ...(more > 0 ? [`and ${more} more, listed at the bottom of the PR description`] : []),
+  ].join("\n");
 }
