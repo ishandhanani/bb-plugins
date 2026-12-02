@@ -35,7 +35,7 @@ flowchart LR
 | Layer | File | Responsibility |
 | --- | --- | --- |
 | Graph DSL | `graph.ts` | Types for nodes, workflows, `FactoryRunState`, `PrSnapshot`, `FactoryEvent`, `FactoryEffect`, mutations |
-| Pure Engine | `engine.ts` | Deterministic `dispatch()`, `createRunState()`, `projectColumn()`, fork/join barriers, reload policies |
+| Pure Engine | `engine.ts` | Deterministic `dispatch()`, `createRunState()`, `projectColumn()`, `projectCard()`, fork/join barriers, reload policies |
 | Workflows | `workflows.ts` | Composable workflow graphs (`author_loop`, `review_loop`, `babysit_only`) built from shared node builders |
 | Node Executors | `nodes/{review,fix,check,babysit}.ts` | Pluggable `{ fence, start, complete, onAbort }` implementations registered in `nodes/index.ts` |
 | Storage | `store.ts` | Append-only SQLite tables (`factory_runs`, `factory_threads`) + domain history queries |
@@ -61,6 +61,7 @@ Every workflow in `workflows.ts` is a map of named nodes (`WorkflowDef.nodes`) w
 - **Foreground vs. background tracks**: `state.active` holds a map of active `ActiveNodeRun` entries instead of a single stage string. Background nodes (`background: true`, `column: "keep"`) like `ci_babysit`, `ci_sync`, and `ci_fix_*` run alongside resting states without clobbering `currentNode`.
 - **Dynamic thread slots**: `factory_threads` is keyed by `(review_id, slot)`. Any new node with a new slot name (such as `reviewer:codex` or `security`) gets its own thread lifecycle and automatic `thread.idle` routing with zero SQLite migrations.
 - **Pure board projection**: `projectColumn()` derives the card's column from the active foreground node (or `currentNode` when idle). Nothing mutates board columns ad hoc.
+- **Pure card projection**: `projectCard()` derives what the card says from the same state: `needsYou` (the stored reason, only while the card rests in the column of its needs-you node or in Babysit with no foreground job), `working` (every queued or running node as a job, the foreground job first), and `questions` (the question items of the Waiting-on-the-author list). `state.needsYou` is the reason of the current stop: the engine clears it when a foreground job or wait starts, and background CI work leaves it.
 
 ---
 
