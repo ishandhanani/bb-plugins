@@ -2,7 +2,7 @@
 // Persists FactoryRunState, executes FactoryEffects (threads, GitHub, timers,
 // Slack, notifications, telemetry), and exposes one clean controller to server.ts.
 import type Database from "better-sqlite3";
-import { BOARD_STAGE_LABEL, type BoardStage } from "../board-spec.ts";
+import { BOARD_STAGE_LABEL, type BoardStage, type CardFacts } from "../board-spec.ts";
 import { repoSkills, skillFiles, skillsBlock, type ResolvedSkills, type SkillStage } from "../factory-prompts.ts";
 import {
   FACTORY_MARKER,
@@ -17,7 +17,7 @@ import {
 } from "../factory-spec.ts";
 import { needsYouBlock, needsYouIn, type NeedsYouItem } from "../needs-you.ts";
 import { babysitReply, fixRunReply, handoffReply } from "../slack-blocks.ts";
-import { createRunState, dispatch, projectColumn } from "./engine.ts";
+import { createRunState, dispatch, projectCard, projectColumn } from "./engine.ts";
 import {
   type ActiveNodeRun,
   type FactoryEffect,
@@ -1121,6 +1121,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       if (!asked && !(bot && !t.isResolved)) continue;
       const bold = lines.slice(0, 6).map((l) => /^\*\*(.+?)\*\*/.exec(l)?.[1]).find((l) => l !== undefined);
       items.push({
+        kind: said.verdict === "ASK" ? "question" : "thread",
         title: finding !== null ? `${finding[1]}: ${finding[2]}` : `${first.author}: ${bold ?? firstLine}`,
         url: first.url ?? "",
         note: said.verdict === "ASK" ? said.reason : `still open after the author's agent answered: ${said.reason}`,
@@ -1128,7 +1129,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     }
     // CI the factory could not even look at (its job could not start) is about this machine: no item for it.
     if (st.ci.head === row.head_sha && st.ci.outcome === "needs_human" && !isLocalReason(st.ci.note)) {
-      items.push({ title: "CI", url: `${row.url}/checks`, note: st.ci.note || "still failing, and the factory cannot fix it" });
+      items.push({ kind: "ci", title: "CI", url: `${row.url}/checks`, note: st.ci.note || "still failing, and the factory cannot fix it" });
     }
     const why =
       st.currentNode !== "needs_you" || st.needsYou === null || isLocalReason(st.needsYou)
@@ -1256,16 +1257,17 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     return projectColumn(workflows, st, { state: row.state, mine: isMine(row), githubStage: deps.githubStage(row), headSha: row.head_sha });
   }
 
+  /** What the card says: the stop, the running jobs, and the questions, the last from the list the PR description's section is written from. */
+  function cardFacts(row: ReviewRow, st: FactoryRunState): CardFacts {
+    const mine = isMine(row);
+    return projectCard(workflows, st, { state: row.state, mine, githubStage: deps.githubStage(row), headSha: row.head_sha }, mine ? computeNeedsYou(row, st).items : []);
+  }
+
   function factorySummary(row: ReviewRow) {
     const st = store.getState(row.id);
     if (st === null) return null;
     const rounds = q.rounds.all(row.id);
     const last = rounds.at(-1);
-    const runs = q.fixRuns.all(row.id);
-    const lastFix = runs.at(-1);
-    const fixItems = lastFix === undefined ? [] : deps.parseJson<FixRunView["items"]>(lastFix.items_json, []);
-    const count = (v: string) => fixItems.filter((i) => i.verdict === v).length;
-    const rejected = lastFix === undefined ? 0 : deps.parseJson<FixRunView["check"]>(lastFix.check_json, null)?.verdicts.filter((v) => v.verdict === "REJECT").length ?? 0;
 
     const graceWait = Object.values(st.active).find((r) => r.status === "waiting" && r.params.waitKind === "grace");
     const botWait = Object.values(st.active).find((r) => r.status === "waiting" && r.params.waitKind === "bot_settle");
@@ -1276,29 +1278,14 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       roundStatus: last?.status ?? null,
       openFindings: q.findings.all(row.id).filter((f) => f.status === "open" && isHighValue(f.severity)).length,
       reviewUrl: rounds.filter((r) => r.review_url !== null).at(-1)?.review_url ?? null,
-      needsYou: st.needsYou,
+      ...cardFacts(row, st),
       babysit: st.ci.head === row.head_sha ? st.ci.outcome : null,
       ci: st.ci.note === "" ? null : { cause: st.ci.cause, fixedBy: st.ci.fixedBy, note: st.ci.note },
       holdUntil: botWait?.wakeAt ?? null,
       taken: st.taken === null ? null : { at: st.taken.at, by: st.taken.by, note: st.taken.note },
       babysitOnly: isBabysitOnly(st),
       startsAt: graceWait?.wakeAt ?? null,
-      roundKind: last === undefined ? null : last.kind === "full" ? "full" : "delta",
-      perf: last?.perf ?? null,
       reviewedHead: st.reviewedHead,
-      fix:
-        lastFix === undefined
-          ? null
-          : {
-              run: lastFix.run,
-              kind: lastFix.kind,
-              status: lastFix.status,
-              phase: lastFix.status === "running" ? lastFix.phase : null,
-              rejected,
-              fix: count("FIX"),
-              skip: count("SKIP"),
-              ask: count("ASK"),
-            },
       error: last?.status === "failed" ? last.error : null,
     };
   }
@@ -1448,7 +1435,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       }
       if (threads.length === 0) continue;
       const card = deps.summarizeCard(row);
-      out.push({ reviewId: row.id, owner: row.owner, repo: row.repo, number: row.number, title: row.title, mine: isMine(row), stage: card.stage, needsYou: st.needsYou, threads });
+      out.push({ reviewId: row.id, owner: row.owner, repo: row.repo, number: row.number, title: row.title, mine: isMine(row), stage: card.stage, needsYou: cardFacts(row, st).needsYou, threads });
     }
     return out;
   }
@@ -1460,8 +1447,9 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     const runs = q.fixRuns.all(row.id);
     const card = deps.summarizeCard(row);
     const activeNodes = st === null ? [] : Object.values(st.active).map((a) => `${a.nodeId}[${a.status}]`);
+    const facts = st === null ? null : cardFacts(row, st);
     const lines = [
-      `${row.owner}/${row.repo}#${row.number} is in ${card.stage === null ? "merged or closed" : BOARD_STAGE_LABEL[card.stage]}${st ? ` (workflow: ${st.workflowId}, node: ${st.currentNode}${activeNodes.length > 0 ? `, active: ${activeNodes.join(", ")}` : ""})` : ""}${st?.needsYou ? `; needs you: ${st.needsYou}` : ""}${st?.taken ? `; you have it since ${new Date(st.taken.at).toISOString()} (${st.taken.note})` : ""}`,
+      `${row.owner}/${row.repo}#${row.number} is in ${card.stage === null ? "merged or closed" : BOARD_STAGE_LABEL[card.stage]}${st ? ` (workflow: ${st.workflowId}, node: ${st.currentNode}${activeNodes.length > 0 ? `, active: ${activeNodes.join(", ")}` : ""})` : ""}${facts?.needsYou ? `; needs you: ${facts.needsYou}` : ""}${facts !== null && facts.questions.length > 0 ? `; ${facts.questions.length} question${facts.questions.length === 1 ? "" : "s"} for you` : ""}${st?.taken ? `; you have it since ${new Date(st.taken.at).toISOString()} (${st.taken.note})` : ""}`,
       ...rounds.map(
         (r) =>
           `  round ${r.round} (${r.kind === "full" ? "full" : "delta"}${r.perf === null ? "" : `, perf ${r.perf}`}) ${r.status} at ${r.head_sha.slice(0, 10)}${r.high_value === null ? "" : `, ${r.high_value} above nit`}${r.review_url ? ` ${r.review_url}` : ""}${r.error ? ` (${r.error})` : ""}`,

@@ -2,7 +2,7 @@
 // and the replies the factory posts in that thread. Pure
 // functions of Review Desk's data; slack-bridge in server.ts posts them.
 
-import { BOARD_LANES, stageLabel } from "./board-spec.ts";
+import { BOARD_LANES, stageLabel, type CardJob } from "./board-spec.ts";
 import { AI_LABELS, isHighValue, type AiLabel } from "./factory-spec.ts";
 import type { FixRun, ReviewSummary } from "./server";
 
@@ -36,18 +36,38 @@ export function ciLine(card: ReviewSummary): string {
   return `CI green ${c.passed}/${c.total}`;
 }
 
-/** What is happening or needed now, in a few words. */
-export function nowLine(card: ReviewSummary): string {
+/** A running job in a few words. */
+function jobLine(job: CardJob): string {
+  if (job.kind === "round") return `AI round ${job.round} ${job.queued ? "queued" : "running"}`;
+  if (job.kind === "perf") return `AI round ${job.round}: perf review`;
+  if (job.kind === "sync") return "merging the base";
+  if (job.kind === "babysit") return "CI babysit pass";
+  if (job.kind === "other") return job.node;
+  return `${job.kind === "deslop" ? "deslopping" : job.kind === "ci_fix" ? "fixing CI" : "fixing"}${job.phase === "check" ? ": commits being checked" : job.phase === "revise" ? ": revising what the check rejected" : job.phase === "publish" ? ": pushing" : ""}`;
+}
+
+/** What the card says when nothing needs you and no foreground job runs: a wait, or what blocks the merge. */
+function restLine(card: ReviewSummary): string {
   const f = card.factory;
-  if (f?.taken) return `you have it; the factory is off this PR until it is handed back${f.taken.note ? ` (${f.taken.note})` : ""}`;
-  if (f?.needsYou) return `needs you: ${f.needsYou}`;
-  if (f?.fix?.status === "running") return `${f.fix.kind === "deslop" ? "deslopping" : f.fix.kind === "sync" ? "merging the base" : "fixing"}${f.fix.phase === "check" ? ": commits being checked" : f.fix.phase === "revise" ? ": revising what the check rejected" : f.fix.phase === "publish" ? ": pushing" : ""}`;
-  if (f?.roundStatus === "running" || f?.roundStatus === "queued") return `AI round ${f.round} ${f.roundStatus}`;
-  if (f?.perf === "running") return `AI round ${f.round}: perf review`;
   if (f?.holdUntil != null) return "waiting for bot reviews before ready";
   if (card.mergeable === "CONFLICTING") return "merge conflicts";
   if (f?.babysit === "blocked" && f.ci) return `CI ${f.ci.note}`;
   return "";
+}
+
+/** What is happening or needed now, in a few words: the stop, the running job, and the open questions, as the board's card has them. */
+export function nowLine(card: ReviewSummary): string {
+  const f = card.factory;
+  if (f?.taken) return `you have it; the factory is off this PR until it is handed back${f.taken.note ? ` (${f.taken.note})` : ""}`;
+  const jobs = f?.working ?? [];
+  return [
+    f?.needsYou ? `needs you: ${f.needsYou}` : "",
+    jobs.length > 0 ? jobLine(jobs[0]) : "",
+    f?.needsYou || jobs.some((job) => !job.background) ? "" : restLine(card),
+    f && f.questions.length > 0 ? `${f.questions.length} question${f.questions.length === 1 ? "" : "s"} for you` : "",
+  ]
+    .filter((part) => part !== "")
+    .join(" · ");
 }
 
 /** The PR's path through its lane, the current stage in bold: Review › *Fix and check* › Needs you › Babysit. */

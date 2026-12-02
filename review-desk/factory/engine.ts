@@ -1,7 +1,8 @@
 // Pure Review Graph transition engine: deterministic, side-effect-free state
 // transitions for nodes, forks, joins, waits, decisions, takeover, and board
 // column projection. Zero DB, BB SDK, or network dependencies.
-import type { BoardStage } from "../board-spec.ts";
+import type { BoardStage, CardFacts, CardJob } from "../board-spec.ts";
+import type { NeedsYouItem } from "../needs-you.ts";
 import {
   EMPTY_CI_STATE,
   type ActiveNodeRun,
@@ -638,6 +639,49 @@ export function projectColumn(
   // Someone else's PR: a person's approval shows as Babysit only once the factory has reviewed the current head.
   if (pr.githubStage === "babysit" && reviewedAtHead(state, pr)) return "babysit";
   return stage ?? pr.githubStage;
+}
+
+const FIX_STEPS: Record<string, CardJob["phase"]> = { fix_work: "work", fix_check: "check", fix_revise: "revise", fix_publish: "publish" };
+
+/** A queued or running node as the job the card names, by its executor. */
+function cardJob(run: ActiveNodeRun): CardJob {
+  const job: CardJob = { kind: "other", node: run.nodeId, phase: null, queued: run.status === "queued", background: run.background === true, round: 0, whole: false, rejected: 0 };
+  const step = run.executor === undefined ? undefined : FIX_STEPS[run.executor];
+  if (step !== undefined) {
+    const kind = run.params.kind;
+    return { ...job, kind: kind === "deslop" || kind === "ci_fix" ? kind : "fix", phase: step, rejected: Array.isArray(run.params.rejections) ? run.params.rejections.length : 0 };
+  }
+  if (run.executor === "review" || run.executor === "perf") {
+    return { ...job, kind: run.executor === "review" ? "round" : "perf", round: Number(run.params.round ?? 0), whole: run.params.kind === "full" };
+  }
+  if (run.executor === "ci_sync") return { ...job, kind: "sync" };
+  if (run.executor === "ci_babysit") return { ...job, kind: "babysit" };
+  return job;
+}
+
+/**
+ * Pure projection of what a card says, next to its column: three facts that do not exclude each other.
+ * - needsYou: the factory cannot go on without you. The reason counts only while no foreground job runs or waits and the
+ *   card rests in the column of its workflow's needs-you node (Needs you, Your review) or in Babysit, where CI care
+ *   writes the reason when it hands CI to you. Anywhere else a reason is left over from an earlier stop.
+ * - working: every queued or running job, the foreground job first. Background CI work shows next to a stop.
+ * - questions: on your own PR, the question items of the Waiting-on-the-author list (`waiting`, the list the PR
+ *   description's section is written from), whether or not a job runs.
+ */
+export function projectCard(
+  workflows: Record<string, WorkflowDef>,
+  state: FactoryRunState,
+  pr: Pick<PrSnapshot, "state" | "mine" | "githubStage" | "headSha">,
+  waiting: readonly NeedsYouItem[],
+): CardFacts {
+  const jobs = Object.values(state.active).filter((r) => r.status !== "waiting");
+  const column = projectColumn(workflows, state, pr);
+  const rests = activeForeground(state).length === 0 && (column === "human_review" || column === "babysit");
+  return {
+    needsYou: rests ? state.needsYou || null : null,
+    working: [...jobs.filter((r) => !r.background), ...jobs.filter((r) => r.background)].map(cardJob),
+    questions: pr.mine ? waiting.filter((i) => i.kind === "question").map((i) => ({ title: i.title, url: i.url, note: i.note })) : [],
+  };
 }
 
 /**
