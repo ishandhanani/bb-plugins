@@ -135,6 +135,7 @@ describe("what a card says: stopped, working, and questions are three facts", ()
       [{ nodeId: "fix_publish", params: { kind: "deslop" } }, "Deslop: pushing"],
       [{ nodeId: "ci_babysit", background: true }, "CI babysit"],
       [{ nodeId: "ci_sync", background: true }, "Merging base"],
+      [{ nodeId: "loop_sync", executor: "ci_sync" }, "Merging base"],
       [{ nodeId: "ci_fix_work", executor: "fix_work", background: true, params: { kind: "ci_fix" } }, "Fixing CI"],
       [{ nodeId: "ci_fix_check", executor: "fix_check", background: true, params: { kind: "ci_fix" } }, "CI fix: checking commits"],
       [{ nodeId: "ci_fix_revise", executor: "fix_revise", background: true, params: { kind: "ci_fix", rejections: [{ commit: "a", reason: "no" }] } }, "CI fix: revising 1 rejected"],
