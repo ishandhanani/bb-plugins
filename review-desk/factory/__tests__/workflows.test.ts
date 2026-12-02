@@ -243,6 +243,32 @@ describe("author_loop workflow", () => {
     assert.match(sAsk.state.needsYou ?? "", /2 questions for you/);
   });
 
+  it("drops the reason of a stop when a foreground job starts, and keeps it through background CI work", () => {
+    const t = 4_500_000;
+    const why = "the author's agent has 2 questions for you";
+    const pr = makePr({ postedRounds: 1, lastRound: { round: 1, headSha: "head_1111111", status: "posted", kind: "full", highValue: 1 } });
+    const stopped = () => {
+      const s = createRunState(WORKFLOWS, "author_loop", pr, CONFIG, t, { entry: "needs_you" }).state;
+      return { ...s, reviewedHead: pr.headSha, needsYou: why };
+    };
+
+    // A push: the round that reviews it is the factory carrying on.
+    const pushed = { ...pr, headSha: "head_2222222" };
+    const moved = dispatch(WORKFLOWS, stopped(), { type: "head_moved", headSha: pushed.headSha, baseSha: pushed.baseSha }, pushed, CONFIG, t + 1000);
+    assert.equal(moved.state.needsYou, why, "nothing has started yet");
+    const round = dispatch(WORKFLOWS, moved.state, { type: "tick" }, pushed, CONFIG, t + 1000 + CONFIG.settleMs);
+    assert.deepEqual([started(round.effects)[0].nodeId, round.state.currentNode, round.state.needsYou], ["review", "review", null]);
+
+    // A reviewer's comments: the author's agent.
+    const fix = dispatch(WORKFLOWS, stopped(), { type: "tick" }, { ...pr, hasFreshHumanReview: true }, CONFIG, t + 1000);
+    assert.deepEqual([started(fix.effects)[0].nodeId, fix.state.needsYou], ["fix_work", null]);
+
+    // CI work in the background is not the loop carrying on: the card still needs you for the same reason.
+    const failing = { ...pr, failingChecks: [{ name: "ci/test", url: null }] };
+    const ci = dispatch(WORKFLOWS, stopped(), { type: "tick" }, failing, CONFIG, t + 1000);
+    assert.deepEqual([started(ci.effects)[0].nodeId, ci.state.currentNode, ci.state.needsYou], ["ci_babysit", "needs_you", why]);
+  });
+
   it("runs background CI sync on conflict (both onEnter and on tick) and preserves reviewedHead without re-reviewing", () => {
     const t = 5_000_000;
     // Entering babysit while already conflicting starts ci_sync immediately via onEnter.
