@@ -202,6 +202,10 @@ describe("what a card says: stopped, working, and questions are three facts", ()
     assert.equal(questionsLabel(1), "1 question");
     // The bot's open thread and CI are in the PR description's section, not on the chip.
     assert.deepEqual(card(resting("author_loop", "babysit", pr, null), pr, WAITING.filter((i) => i.kind !== "question")).questions, []);
+    // A merged or closed PR has no section, and no questions: on the card, in `factory show`, or on Slack.
+    for (const state of ["MERGED", "CLOSED"]) {
+      assert.deepEqual(card(resting("author_loop", "babysit", pr, "left over"), { ...pr, state }, WAITING), { needsYou: null, working: [], questions: [] }, state);
+    }
   });
 
   it("shows 2 questions and Fixing, and no Needs you, for the PR whose fix run started after it stopped with questions", () => {
@@ -303,14 +307,36 @@ describe("what a card says: stopped, working, and questions are three facts", ()
     assert.equal(card(resting("review_loop", "review_idle", theirs, why), theirs).needsYou, null);
     assert.equal(card(resting("review_loop", "changes_requested", theirs, why), theirs).needsYou, null);
 
-    // Approved and reviewed at this head, the card shows in Babysit wherever it rests: CI handed to you is a stop there.
+    // Approved and reviewed at this head, the card shows in Babysit wherever it rests. The reason it holds is the hand-off
+    // to Your review, not a stop: it does not show, whatever CI does short of handing itself to you.
     const approved = makePr({ mine: false, canAct: false, githubStage: "babysit" });
-    const ci = "the branch conflicts with main; the factory does not push to this PR";
-    const waiting = resting("review_loop", "review_idle", approved, ci);
-    assert.equal(projectColumn(WORKFLOWS, waiting, approved), "babysit");
-    assert.equal(card(waiting, approved).needsYou, ci);
-    // A push: the head is not reviewed, the card is back in Review, and the reason is about the old head.
-    const pushed = { ...approved, headSha: "head_2222222" };
+    for (const node of ["human_review", "review_idle", "changes_requested"]) {
+      const handed = resting("review_loop", node, approved, why);
+      assert.equal(projectColumn(WORKFLOWS, handed, approved), "babysit");
+      assert.equal(card(handed, approved).needsYou, null, node);
+      for (const outcome of ["running", "rerun", "waiting", "blocked", "ok"]) {
+        const ci = { ...handed.ci, head: approved.headSha, outcome, note: outcome === "blocked" ? "blocked on the base branch" : "" };
+        assert.equal(card({ ...handed, ci }, approved).needsYou, null, `${node}, CI ${outcome}`);
+      }
+      // CI handed to you with nothing said (the pass cap, reached before the approval): still not the hand-off reason.
+      assert.equal(card({ ...handed, ci: { ...handed.ci, head: approved.headSha, outcome: "needs_human", note: "" } }, approved).needsYou, null, node);
+    }
+    // The same card before the approval is in Your review, and says why.
+    assert.equal(card(resting("review_loop", "human_review", approved, why), { ...approved, githubStage: "unreviewed" }).needsYou, why);
+
+    // CI care hands CI to you: a stop, with what CI care said, through the real babysitter.
+    const failing = { ...approved, failingChecks: [{ name: "ci/test", url: null }] };
+    const s1 = dispatch(WORKFLOWS, resting("review_loop", "human_review", approved, why), { type: "tick" }, failing, CONFIG, 6_000_000);
+    assert.deepEqual(chips(card(s1.state, failing)), { needsYou: null, working: "CI babysit", questions: null });
+    const said = "the branch conflicts with main; the factory does not push to this PR";
+    const verdict: BabysitNodeOutput = { outcome: "needs_human", cause: "conflict", detail: said, jobs: [], expected: [], fixedBy: [], mergedFixPr: null };
+    const s2 = dispatch(WORKFLOWS, s1.state, { type: "node_completed", nodeRunId: started(s1.effects)[0].id, output: verdict }, failing, CONFIG, 6_001_000);
+    assert.equal(projectColumn(WORKFLOWS, s2.state, failing), "babysit");
+    assert.deepEqual(card(s2.state, failing), { needsYou: said, working: [], questions: [] });
+    // A push while it waits for the author in Review: the head is not reviewed, the card leaves Babysit, and what CI said was about the old head.
+    const pushed = { ...failing, headSha: "head_2222222" };
+    const waiting = { ...s2.state, currentNode: "review_idle" };
+    assert.equal(card(waiting, failing).needsYou, said);
     assert.equal(projectColumn(WORKFLOWS, waiting, pushed), "ai_review");
     assert.equal(card(waiting, pushed).needsYou, null);
   });

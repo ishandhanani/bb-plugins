@@ -105,11 +105,11 @@ export interface CardQuestion {
  * decides them from the factory's state; the board and the Slack card only show them.
  */
 export interface CardFacts {
-  /** Why the factory cannot go on without you. Set only while the card rests, with no foreground job, in Needs you / Your review or in Babysit. */
+  /** Why the factory cannot go on without you. Set only while the card rests, with no foreground job, in Needs you / Your review, or in Babysit with CI handed to you. */
   needsYou: string | null;
   /** The jobs running or queued on the PR now, the foreground job first. */
   working: CardJob[];
-  /** Your own PR: the open questions of the author's agent, whether or not a job runs. */
+  /** Your own open PR: the open questions of the author's agent, whether or not a job runs. */
   questions: CardQuestion[];
 }
 
