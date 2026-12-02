@@ -14,7 +14,7 @@ Keep pure control flow strictly separated from IO so every transition stays unit
 ```
   server.ts             ──▶ Thin wiring only (sync, RPC, CLI, Slack, UI summaries). Never add factory state machines or branching here.
   factory/graph.ts      ──▶ Pure types & DSL (NodeDef, WorkflowDef, FactoryRunState, PrSnapshot, FactoryEvent, FactoryEffect).
-  factory/engine.ts     ──▶ 100% pure state machine (dispatch, createRunState, projectColumn). Zero DB, BB SDK, fs, or network imports.
+  factory/engine.ts     ──▶ 100% pure state machine (dispatch, createRunState, projectColumn, projectCard). Zero DB, BB SDK, fs, or network imports.
   factory/workflows.ts  ──▶ Declarative graphs (author_loop, review_loop, babysit_only, future modes) built from shared node builders.
   factory/nodes/*.ts    ──▶ Pluggable NodeExecutor implementations ({ fence, start, complete, onAbort? }), registered in nodes/index.ts.
   factory/runner.ts     ──▶ Thin effect executor (threads, GitHub, timers, concurrency pump, reload recovery, telemetry).
@@ -24,6 +24,7 @@ Keep pure control flow strictly separated from IO so every transition stays unit
 
 - **Never put branching flags back into `server.ts` or ad-hoc Maps.** Every decision ("should this head be reviewed?", "which board column?", "does the loop cap reset?") belongs in `factory/workflows.ts` or `factory/engine.ts` as a pure function of `(state, pr, config, now)`.
 - **Board columns are a pure projection.** Compute them in `projectColumn()` (`factory/engine.ts`) from active/current nodes; never mutate columns from scattered call sites.
+- **What a card says is a pure projection too.** `projectCard()` (`factory/engine.ts`) decides the stop (`needsYou`), the running jobs (`working`), and the open questions (`questions`); `board.tsx`, `slack-blocks.ts`, and the runner's summaries only show its result. Never read `state.needsYou` to show a status: a reason counts only where `projectCard()` says the card is stopped.
 - **New agent roles do NOT get new SQLite tables.** Use a new `slot` string (e.g. `"reviewer:codex"`, `"security"`) on the `AgentNodeDef`; `factory_threads` stores `(review_id, slot)` dynamically and `runner.ts` routes `thread.idle` / `thread.failed` and `stillWorking` nudges automatically via `executor.fence`.
 
 ## Recipes for Extending the Factory
