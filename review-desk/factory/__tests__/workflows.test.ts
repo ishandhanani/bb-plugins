@@ -269,6 +269,27 @@ describe("author_loop workflow", () => {
     assert.deepEqual([started(ci.effects)[0].nodeId, ci.state.currentNode, ci.state.needsYou], ["ci_babysit", "needs_you", why]);
   });
 
+  it("enters Babysit at the end of the loop with no reason on the card, whether CI passes or fails", () => {
+    const t = 4_600_000;
+    const done = makePr({ postedRounds: 2, fullRoundCount: 2, lastFullRoundHead: "head_1111111", hasDeslopRun: true, lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "full", highValue: 0 } });
+    const end = (pr: PrSnapshot) => createRunState(WORKFLOWS, "author_loop", pr, { ...CONFIG, botSettleMs: 0 }, t, { entry: "after_review", params: { round: 2, kind: "full", headSha: pr.headSha, high: 0, newHigh: 0 } });
+
+    // You are told the PR is ready; that is not a reason the card needs you for.
+    const green = end(done);
+    assert.deepEqual([green.state.currentNode, green.state.needsYou, started(green.effects).length], ["babysit", null, 0]);
+    assert.deepEqual(green.effects.flatMap((e) => (e.type === "notify" ? [e.event] : [])), ["ready_for_you"]);
+
+    // With a failing check the babysitter starts at once, and the card still carries no reason.
+    const red = end({ ...done, failingChecks: [{ name: "ci/test", url: null }] });
+    assert.deepEqual([red.state.currentNode, red.state.needsYou], ["babysit", null]);
+    assert.deepEqual(started(red.effects).map((r) => [r.nodeId, r.background]), [["ci_babysit", true]]);
+
+    // Open questions still hold the PR in Needs you, with the reason.
+    const asks = end({ ...done, unresolvedAsks: 2 });
+    assert.equal(asks.state.currentNode, "needs_you");
+    assert.match(asks.state.needsYou ?? "", /2 questions for you from the author's agent/);
+  });
+
   it("runs background CI sync on conflict (both onEnter and on tick) and preserves reviewedHead without re-reviewing", () => {
     const t = 5_000_000;
     // Entering babysit while already conflicting starts ci_sync immediately via onEnter.
