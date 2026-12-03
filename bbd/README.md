@@ -64,10 +64,20 @@ index is kept in step by its own triggers on `message_nodes`.
 
 ## Setup
 
-Credentials come from 1Password at startup (`op read`), using the
-service-account token in `~/.config/op/ssh-agent-token`. The item needs the
-R2 access key id, secret and endpoint
-(`https://<account>.r2.cloudflarestorage.com`).
+You need, before anything runs:
+
+1. **An R2 bucket** (default name `bbd`) and an R2 API token with Object Read
+   & Write on that bucket only. R2 must enforce conditional writes on PUT,
+   which it does; bbd relies on them for the lease.
+2. **A 1Password item** (default `op://ssh/bbd-r2`) with the fields
+   `access-key-id` (the token id), `secret-access-key` (SHA-256 of the token
+   value) and `endpoint` (`https://<account>.r2.cloudflarestorage.com`).
+3. **A 1Password service-account token on each box** that can read that
+   item, at `~/.config/op/ssh-agent-token`. bbd reads the credentials with
+   `op read` at startup and never writes them to disk.
+4. **The same home path on both boxes,** because bb and the agents store
+   absolute paths. A box whose user differs bind-mounts its home there.
+5. **The same bb-app version on both boxes;** `take` refuses otherwise.
 
 ```ini
 # ~/.config/systemd/user/bbd.service
