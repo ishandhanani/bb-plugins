@@ -1,0 +1,218 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"strings"
+
+	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	"github.com/aws/aws-sdk-go-v2/credentials"
+	"github.com/aws/aws-sdk-go-v2/service/s3"
+	"github.com/aws/smithy-go"
+	lss3 "github.com/benbjohnson/litestream/s3"
+)
+
+var (
+	errNotFound     = errors.New("not found")
+	errPrecondition = errors.New("precondition failed")
+)
+
+type creds struct{ keyID, secret, endpoint string }
+
+// loadCreds reads R2 credentials from 1Password at startup. They live only
+// in memory and in the SDK clients; nothing here logs them.
+func loadCreds(c *Config) (creds, error) {
+	// Tests (and anyone without op) can pass them straight in.
+	if id, sec, ep := os.Getenv("BBD_S3_ACCESS_KEY_ID"), os.Getenv("BBD_S3_SECRET_ACCESS_KEY"), os.Getenv("BBD_S3_ENDPOINT"); id != "" && sec != "" && ep != "" {
+		return creds{id, sec, ep}, nil
+	}
+	tok, err := os.ReadFile(c.OpTokenFile)
+	if err != nil {
+		return creds{}, fmt.Errorf("op token: %w", err)
+	}
+	env := append(os.Environ(), "OP_SERVICE_ACCOUNT_TOKEN="+strings.TrimSpace(string(tok)))
+	read := func(field string) (string, error) {
+		ref := c.OpItem + "/" + field
+		cmd := exec.Command(c.Op, "read", "--no-newline", ref)
+		cmd.Env = env
+		out, err := cmd.Output()
+		if err != nil {
+			// op's stderr names the ref, never the value.
+			var ee *exec.ExitError
+			if errors.As(err, &ee) {
+				return "", fmt.Errorf("op read %s: %s", ref, strings.TrimSpace(string(ee.Stderr)))
+			}
+			return "", fmt.Errorf("op read %s: %w", ref, err)
+		}
+		return strings.TrimSpace(string(out)), nil
+	}
+	var cr creds
+	if cr.keyID, err = read(c.OpFieldKeyID); err != nil {
+		return cr, err
+	}
+	if cr.secret, err = read(c.OpFieldSecret); err != nil {
+		return cr, err
+	}
+	if cr.endpoint, err = read(c.OpFieldEndpoint); err != nil {
+		return cr, err
+	}
+	return cr, nil
+}
+
+// Bucket is our own small view of the bucket for the lease and the file
+// mirror. It uses the same aws-sdk-go-v2 S3 client Litestream links in, so
+// the binary carries one S3 stack.
+type Bucket struct {
+	s3     *s3.Client
+	name   string
+	prefix string
+	cr     creds
+	region string
+}
+
+func newBucket(c *Config, cr creds) *Bucket {
+	cfg := aws.Config{
+		Region:      c.Region,
+		Credentials: credentials.NewStaticCredentialsProvider(cr.keyID, cr.secret, ""),
+		Retryer:     func() aws.Retryer { return retry.NewStandard() },
+	}
+	cl := s3.NewFromConfig(cfg, func(o *s3.Options) {
+		o.BaseEndpoint = aws.String(cr.endpoint)
+		o.UsePathStyle = true
+		// R2 and most S3 stand-ins reject the SDK's default aws-chunked
+		// checksums; Litestream turns them off for the same reason.
+		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
+		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
+	})
+	return &Bucket{s3: cl, name: c.Bucket, prefix: strings.Trim(c.Prefix, "/"), cr: cr, region: c.Region}
+}
+
+func (b *Bucket) key(rel string) string {
+	if b.prefix == "" {
+		return rel
+	}
+	return b.prefix + "/" + rel
+}
+
+// replica returns a Litestream S3 client rooted at rel under our prefix.
+func (b *Bucket) replica(rel string) *lss3.ReplicaClient {
+	c := lss3.NewReplicaClient()
+	c.AccessKeyID, c.SecretAccessKey = b.cr.keyID, b.cr.secret
+	c.Bucket, c.Path, c.Region = b.name, b.key(rel), b.region
+	c.Endpoint, c.ForcePathStyle = b.cr.endpoint, true
+	// Each concurrent part holds a 5 MB buffer for the life of the process;
+	// two keep RSS down and are what Litestream picks for R2 anyway.
+	c.Concurrency = 2
+	return c
+}
+
+func classify(err error) error {
+	if err == nil {
+		return nil
+	}
+	var re interface{ HTTPStatusCode() int }
+	if errors.As(err, &re) {
+		switch re.HTTPStatusCode() {
+		case http.StatusNotFound:
+			return fmt.Errorf("%w: %v", errNotFound, err)
+		case http.StatusPreconditionFailed, http.StatusConflict:
+			// R2 answers a lost If-None-Match race with 409 on some paths.
+			return fmt.Errorf("%w: %v", errPrecondition, err)
+		}
+	}
+	var ae smithy.APIError
+	if errors.As(err, &ae) {
+		switch ae.ErrorCode() {
+		case "NoSuchKey", "NotFound":
+			return fmt.Errorf("%w: %v", errNotFound, err)
+		case "PreconditionFailed", "ConditionalRequestConflict":
+			return fmt.Errorf("%w: %v", errPrecondition, err)
+		}
+	}
+	return err
+}
+
+func (b *Bucket) Open(ctx context.Context, rel string) (io.ReadCloser, string, error) {
+	out, err := b.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel))})
+	if err != nil {
+		return nil, "", classify(err)
+	}
+	return out.Body, aws.ToString(out.ETag), nil
+}
+
+func (b *Bucket) GetJSON(ctx context.Context, rel string, v any) (etag string, err error) {
+	r, etag, err := b.Open(ctx, rel)
+	if err != nil {
+		return "", err
+	}
+	defer r.Close()
+	return etag, json.NewDecoder(r).Decode(v)
+}
+
+// Put uploads body. ifMatch makes it a compare-and-swap on that ETag;
+// create makes it fail if the object exists. Either failure is errPrecondition.
+func (b *Bucket) Put(ctx context.Context, rel string, body io.ReadSeeker, size int64, ifMatch string, create bool) (string, error) {
+	in := &s3.PutObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel)), Body: body, ContentLength: aws.Int64(size)}
+	if ifMatch != "" {
+		in.IfMatch = aws.String(ifMatch)
+	}
+	if create {
+		in.IfNoneMatch = aws.String("*")
+	}
+	out, err := b.s3.PutObject(ctx, in)
+	if err != nil {
+		return "", classify(err)
+	}
+	return aws.ToString(out.ETag), nil
+}
+
+func (b *Bucket) PutJSON(ctx context.Context, rel string, v any, ifMatch string, create bool) (string, error) {
+	j, _ := json.MarshalIndent(v, "", " ")
+	return b.Put(ctx, rel, strings.NewReader(string(j)), int64(len(j)), ifMatch, create)
+}
+
+func (b *Bucket) Delete(ctx context.Context, rel string) error {
+	_, err := b.s3.DeleteObject(ctx, &s3.DeleteObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel))})
+	return classify(err)
+}
+
+// List returns keys under rel, relative to our prefix.
+func (b *Bucket) List(ctx context.Context, rel string) ([]string, error) {
+	var keys []string
+	p := s3.NewListObjectsV2Paginator(b.s3, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: aws.String(b.key(rel))})
+	for p.HasMorePages() {
+		page, err := p.NextPage(ctx)
+		if err != nil {
+			return nil, classify(err)
+		}
+		for _, o := range page.Contents {
+			k := aws.ToString(o.Key)
+			if b.prefix != "" {
+				k = strings.TrimPrefix(k, b.prefix+"/")
+			}
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
+}
+
+func (b *Bucket) DeletePrefix(ctx context.Context, rel string) error {
+	keys, err := b.List(ctx, path.Clean(rel)+"/")
+	if err != nil {
+		return err
+	}
+	for _, k := range keys {
+		if err := b.Delete(ctx, k); err != nil && !errors.Is(err, errNotFound) {
+			return err
+		}
+	}
+	return nil
+}

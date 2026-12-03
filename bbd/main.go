@@ -1,0 +1,144 @@
+// bbd keeps one person's bb state on whichever of two boxes they are using.
+// A lease object in R2 names the box that runs bb; that box streams bb.db to
+// R2 with Litestream (in process) and mirrors the rest of ~/.bb plus the
+// agent sessions bb threads point at. `bbd take` on the other box asks for
+// the lease, restores, and starts bb there.
+package main
+
+import (
+	"context"
+	"flag"
+	"fmt"
+	"log/slog"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Config comes from the environment so a systemd unit can set it in one
+// place; every value has a default that fits the two real boxes.
+type Config struct {
+	Home, Host, State string
+	Bucket, Prefix    string
+	Region            string
+	Systemctl, Unit   string
+	Op, OpItem        string
+	OpFieldKeyID      string
+	OpFieldSecret     string
+	OpFieldEndpoint   string
+	OpTokenFile       string
+	Renew, Poll       time.Duration
+	UploadEvery       time.Duration
+	TakeWait, Stale   time.Duration
+	LitestreamLevel   slog.Level
+}
+
+func env(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+func envDur(k string, def time.Duration) time.Duration {
+	if v := os.Getenv(k); v != "" {
+		if d, err := time.ParseDuration(v); err == nil {
+			return d
+		}
+		fmt.Fprintf(os.Stderr, "bbd: bad %s=%q, using %s\n", k, v, def)
+	}
+	return def
+}
+
+func loadConfig() *Config {
+	home, _ := os.UserHomeDir()
+	home = env("BBD_HOME", home)
+	host, _ := os.Hostname()
+	host, _, _ = strings.Cut(host, ".")
+	c := &Config{
+		Home:            home,
+		Host:            env("BBD_HOST", host),
+		State:           env("BBD_STATE_DIR", filepath.Join(home, ".local", "state", "bbd")),
+		Bucket:          env("BBD_BUCKET", "bbd"),
+		Prefix:          env("BBD_PREFIX", "bbd"),
+		Region:          env("BBD_REGION", "auto"),
+		Systemctl:       env("BBD_SYSTEMCTL", "systemctl"),
+		Unit:            env("BBD_UNIT", "bb-app.service"),
+		Op:              env("BBD_OP", "op"),
+		OpItem:          env("BBD_OP_ITEM", "op://ssh/bbd-r2"),
+		OpFieldKeyID:    env("BBD_OP_FIELD_KEY_ID", "access-key-id"),
+		OpFieldSecret:   env("BBD_OP_FIELD_SECRET", "secret-access-key"),
+		OpFieldEndpoint: env("BBD_OP_FIELD_ENDPOINT", "endpoint"),
+		OpTokenFile:     env("BBD_OP_TOKEN_FILE", filepath.Join(home, ".config", "op", "ssh-agent-token")),
+		Renew:           envDur("BBD_RENEW", 10*time.Second),
+		Poll:            envDur("BBD_POLL", 30*time.Second),
+		UploadEvery:     envDur("BBD_UPLOAD_EVERY", time.Minute),
+		TakeWait:        envDur("BBD_TAKE_WAIT", 2*time.Minute),
+		Stale:           envDur("BBD_STALE", 2*time.Minute),
+		LitestreamLevel: slog.LevelWarn,
+	}
+	if os.Getenv("BBD_DEBUG") != "" {
+		c.LitestreamLevel = slog.LevelInfo
+	}
+	return c
+}
+
+const usage = `usage: bbd <command>
+
+  run              daemon: own bb while holding the lease, else keep it stopped
+  take [--force]   move bb to this box
+  status           show the lease and this box's state
+  init             first upload from the box with the real state (empty bucket only)
+`
+
+func main() {
+	if len(os.Args) < 2 {
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	cmd, args := os.Args[1], os.Args[2:]
+	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
+	force := fs.Bool("force", false, "take without waiting for the owner to release")
+	fs.Parse(args)
+
+	cfg := loadConfig()
+	level := slog.LevelInfo
+	if os.Getenv("BBD_DEBUG") != "" {
+		level = slog.LevelDebug
+	}
+	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
+	slog.SetDefault(log)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	cr, err := loadCreds(cfg)
+	if err != nil {
+		fail(err)
+	}
+	d := newDaemon(cfg, newBucket(cfg, cr), log)
+	switch cmd {
+	case "run":
+		err = d.Run(ctx)
+	case "take":
+		err = d.Take(ctx, *force)
+	case "status":
+		err = d.Status(ctx)
+	case "init":
+		err = d.Init(ctx)
+	default:
+		fmt.Fprint(os.Stderr, usage)
+		os.Exit(2)
+	}
+	if err != nil {
+		fail(err)
+	}
+}
+
+func fail(err error) {
+	fmt.Fprintln(os.Stderr, "bbd:", err)
+	os.Exit(1)
+}

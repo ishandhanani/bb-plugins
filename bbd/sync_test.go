@@ -1,0 +1,153 @@
+package main
+
+import (
+	"bytes"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+)
+
+func mustWrite(t *testing.T, p, s string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestDiffManifest(t *testing.T) {
+	remote := map[string]Entry{
+		".bb/same":                   {SHA: "1"},
+		".bb/changed":                {SHA: "1"},
+		".bb/gone":                   {SHA: "1"},
+		".bb/mode":                   {SHA: "1", Mode: 0o644},
+		".claude/projects/p/x.jsonl": {SHA: "1"},
+		".claude/projects/p/y.jsonl": {SHA: "1"},
+		".bb/x-thread":               {SHA: "1"},
+	}
+	local := map[string]Entry{
+		".bb/same":    {SHA: "1"},
+		".bb/changed": {SHA: "2"},
+		".bb/new":     {SHA: "3"},
+		".bb/mode":    {SHA: "1", Mode: 0o755},
+	}
+	put, del := diffManifest(local, remote, sessionKeep([]string{"x"}))
+	if want := []string{".bb/changed", ".bb/mode", ".bb/new"}; !reflect.DeepEqual(put, want) {
+		t.Errorf("put = %v, want %v", put, want)
+	}
+	// x is referenced but missing here: its session copy stays. Keep never
+	// protects ~/.bb paths, which are mirrored exactly.
+	if want := []string{".bb/gone", ".bb/x-thread", ".claude/projects/p/y.jsonl"}; !reflect.DeepEqual(del, want) {
+		t.Errorf("del = %v, want %v", del, want)
+	}
+}
+
+func TestBBSkip(t *testing.T) {
+	skip := []string{"bb.db", "bb.db-wal", "bb.db-shm", "logs", "runtime", "worktrees", "bin",
+		"daemon.lock", "daemon.lock.lock", ".config.json.lock", "config.json", "bb-app-runtime.json",
+		"bb-app-update-shim.json", "desktop-browser-broker.json", "plugins/review-desk/data.db-wal",
+		"plugins/review-desk/data.db-shm", ".bb.db-litestream"}
+	keep := []string{"auth.json", "host-id", "thread-storage/x/a.md", "plugins/review-desk/data.db",
+		"plugins/x/logs", "plugins/review-desk/data.db.bak-pre-evals", "attachments/config.json"}
+	for _, p := range skip {
+		if !bbSkip(p) {
+			t.Errorf("%s should be skipped", p)
+		}
+	}
+	for _, p := range keep {
+		if bbSkip(p) {
+			t.Errorf("%s should sync", p)
+		}
+	}
+}
+
+// TestDevinRoundTrip runs export/import on a small db with Devin's shape:
+// AUTOINCREMENT row ids and a contentless_delete FTS fed by triggers.
+func TestDevinRoundTrip(t *testing.T) {
+	mk := func(home string) *Syncer {
+		p := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		db, err := openSQLite(p, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range []string{
+			`PRAGMA journal_mode=WAL`,
+			`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`,
+			`CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, node_id INTEGER NOT NULL, chat_message TEXT NOT NULL, blob BLOB, score REAL, UNIQUE(session_id,node_id))`,
+			`CREATE TABLE tool_call_state (session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, j TEXT, PRIMARY KEY(session_id, tool_call_id))`,
+			`CREATE VIRTUAL TABLE message_search USING fts5(content, content='', contentless_delete=1)`,
+			`CREATE TRIGGER ai AFTER INSERT ON message_nodes BEGIN INSERT INTO message_search(rowid, content) VALUES (new.row_id, json_extract(new.chat_message,'$.content')); END`,
+			`CREATE TRIGGER ad AFTER DELETE ON message_nodes BEGIN DELETE FROM message_search WHERE rowid = old.row_id; END`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+		return &Syncer{home: home, log: slog.Default()}
+	}
+	a, b := mk(t.TempDir()), mk(t.TempDir())
+	exec := func(s *Syncer, q string, args ...any) {
+		db, _ := openSQLite(s.devinDB(), false)
+		defer db.Close()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	count := func(s *Syncer, q string, args ...any) int {
+		db, _ := openSQLite(s.devinDB(), true)
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(q, args...).Scan(&n); err != nil {
+			t.Fatal(q, err)
+		}
+		return n
+	}
+	exec(a, `INSERT INTO sessions VALUES ('red-fox','t',1)`)
+	exec(a, `INSERT INTO message_nodes (session_id,node_id,chat_message,blob,score) VALUES ('red-fox',1,'{"content":"alpha zebra"}',x'00ff',1.5),('red-fox',2,'{"content":"beta"}',NULL,NULL)`)
+	exec(a, `INSERT INTO tool_call_state VALUES ('red-fox','t1','{}')`)
+	// b has its own session that must survive, and an older copy of red-fox
+	// whose row ids collide with a's.
+	exec(b, `INSERT INTO sessions VALUES ('own','mine',1),('red-fox','old',0)`)
+	exec(b, `INSERT INTO message_nodes (session_id,node_id,chat_message) VALUES ('own',1,'{"content":"keep me"}'),('red-fox',1,'{"content":"stale words"}')`)
+
+	var buf bytes.Buffer
+	if err := a.exportDevin("red-fox", &buf); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.importDevin("red-fox", bytes.NewReader(buf.Bytes())); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='red-fox'`); n != 2 {
+		t.Errorf("red-fox nodes = %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='own'`); n != 1 {
+		t.Errorf("own session touched: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'zebra'`); n != 1 {
+		t.Errorf("fts did not index imported rows: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'stale'`); n != 0 {
+		t.Errorf("fts kept deleted rows: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'keep'`); n != 1 {
+		t.Errorf("fts lost the other session: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='red-fox' AND blob = x'00ff' AND score = 1.5`); n != 1 {
+		t.Errorf("blob/real did not round-trip")
+	}
+	// Exporting the imported copy yields the same bundle, so the next
+	// upload from b sees no change.
+	var again bytes.Buffer
+	if err := b.exportDevin("red-fox", &again); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), again.Bytes()) {
+		t.Errorf("bundle not stable:\n%s\n%s", buf.String(), again.String())
+	}
+}
