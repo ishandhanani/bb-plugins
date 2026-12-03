@@ -11,13 +11,13 @@ import (
 	"os/exec"
 	"path"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
-	lss3 "github.com/benbjohnson/litestream/s3"
 )
 
 var (
@@ -67,15 +67,19 @@ func loadCreds(c *Config) (creds, error) {
 	return cr, nil
 }
 
-// Bucket is our own small view of the bucket for the lease and the file
-// mirror. It uses the same aws-sdk-go-v2 S3 client Litestream links in, so
-// the binary carries one S3 stack.
+// Bucket is our small S3/R2 view for the lease, manifest, and immutable packs.
 type Bucket struct {
 	s3     *s3.Client
 	name   string
 	prefix string
 	cr     creds
 	region string
+}
+
+type ObjectInfo struct {
+	Key          string
+	Size         int64
+	LastModified time.Time
 }
 
 func newBucket(c *Config, cr creds) *Bucket {
@@ -100,18 +104,6 @@ func (b *Bucket) key(rel string) string {
 		return rel
 	}
 	return b.prefix + "/" + rel
-}
-
-// replica returns a Litestream S3 client rooted at rel under our prefix.
-func (b *Bucket) replica(rel string) *lss3.ReplicaClient {
-	c := lss3.NewReplicaClient()
-	c.AccessKeyID, c.SecretAccessKey = b.cr.keyID, b.cr.secret
-	c.Bucket, c.Path, c.Region = b.name, b.key(rel), b.region
-	c.Endpoint, c.ForcePathStyle = b.cr.endpoint, true
-	// Each concurrent part holds a 5 MB buffer for the life of the process;
-	// two keep RSS down and are what Litestream picks for R2 anyway.
-	c.Concurrency = 2
-	return c
 }
 
 func classify(err error) error {
@@ -146,6 +138,21 @@ func (b *Bucket) Open(ctx context.Context, rel string) (io.ReadCloser, string, e
 		return nil, "", classify(err)
 	}
 	return out.Body, aws.ToString(out.ETag), nil
+}
+
+// GetRange fetches the inclusive byte range [start, end] of rel.
+func (b *Bucket) GetRange(ctx context.Context, rel string, start, end int64) ([]byte, error) {
+	rng := fmt.Sprintf("bytes=%d-%d", start, end)
+	out, err := b.s3.GetObject(ctx, &s3.GetObjectInput{
+		Bucket: &b.name,
+		Key:    aws.String(b.key(rel)),
+		Range:  aws.String(rng),
+	})
+	if err != nil {
+		return nil, classify(err)
+	}
+	defer out.Body.Close()
+	return io.ReadAll(out.Body)
 }
 
 func (b *Bucket) GetJSON(ctx context.Context, rel string, v any) (etag string, err error) {
@@ -184,9 +191,9 @@ func (b *Bucket) Delete(ctx context.Context, rel string) error {
 	return classify(err)
 }
 
-// List returns keys under rel, relative to our prefix.
-func (b *Bucket) List(ctx context.Context, rel string) ([]string, error) {
-	var keys []string
+// ListObjects returns object metadata under rel, with keys relative to our prefix.
+func (b *Bucket) ListObjects(ctx context.Context, rel string) ([]ObjectInfo, error) {
+	var out []ObjectInfo
 	p := s3.NewListObjectsV2Paginator(b.s3, &s3.ListObjectsV2Input{Bucket: &b.name, Prefix: aws.String(b.key(rel))})
 	for p.HasMorePages() {
 		page, err := p.NextPage(ctx)
@@ -198,8 +205,21 @@ func (b *Bucket) List(ctx context.Context, rel string) ([]string, error) {
 			if b.prefix != "" {
 				k = strings.TrimPrefix(k, b.prefix+"/")
 			}
-			keys = append(keys, k)
+			out = append(out, ObjectInfo{Key: k, Size: aws.ToInt64(o.Size), LastModified: aws.ToTime(o.LastModified)})
 		}
+	}
+	return out, nil
+}
+
+// List returns keys under rel, relative to our prefix.
+func (b *Bucket) List(ctx context.Context, rel string) ([]string, error) {
+	objs, err := b.ListObjects(ctx, rel)
+	if err != nil {
+		return nil, err
+	}
+	keys := make([]string, len(objs))
+	for i, o := range objs {
+		keys[i] = o.Key
 	}
 	return keys, nil
 }

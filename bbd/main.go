@@ -1,8 +1,8 @@
 // bbd keeps one person's bb state on whichever of two boxes they are using.
-// A lease object in R2 names the box that runs bb; that box streams bb.db to
-// R2 with Litestream (in process) and mirrors the rest of ~/.bb plus the
-// agent sessions bb threads point at. `bbd take` on the other box asks for
-// the lease, restores, and starts bb there.
+// A lease object in R2 names the box that runs bb; that box syncs bb.db as
+// content-addressed 64 KB blocks, ~/.bb files, and incremental agent session
+// deltas into immutable zstd packfiles. `bbd take` on the other box asks for
+// the lease, patches only changed blocks and segments, and starts bb there.
 package main
 
 import (
@@ -33,7 +33,6 @@ type Config struct {
 	Renew, Poll       time.Duration
 	UploadEvery       time.Duration
 	TakeWait, Stale   time.Duration
-	LitestreamLevel   slog.Level
 }
 
 func env(k, def string) string {
@@ -78,10 +77,6 @@ func loadConfig() *Config {
 		UploadEvery:     envDur("BBD_UPLOAD_EVERY", time.Minute),
 		TakeWait:        envDur("BBD_TAKE_WAIT", 2*time.Minute),
 		Stale:           envDur("BBD_STALE", 2*time.Minute),
-		LitestreamLevel: slog.LevelWarn,
-	}
-	if os.Getenv("BBD_DEBUG") != "" {
-		c.LitestreamLevel = slog.LevelInfo
 	}
 	return c
 }

@@ -1,0 +1,596 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/xml"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// memS3 is a tiny in-memory path-style S3 server supporting PutObject (with
+// If-Match / If-None-Match), GetObject (with Range), DeleteObject, and
+// ListObjectsV2. Lets unit tests exercise the full Bucket + PackWriter +
+// FetchBlobs stack without external services.
+type memS3 struct {
+	mu      sync.Mutex
+	objs    map[string]memObj
+	seq     int
+	getReqs int
+	putReqs int
+}
+
+type memObj struct {
+	data []byte
+	etag string
+	mod  time.Time
+}
+
+func newTestBucket(t *testing.T) (*Bucket, *memS3) {
+	t.Helper()
+	m := &memS3{objs: map[string]memObj{}}
+	srv := httptest.NewServer(http.HandlerFunc(m.serve))
+	t.Cleanup(srv.Close)
+	cfg := &Config{Bucket: "test", Prefix: "bbd", Region: "auto"}
+	b := newBucket(cfg, creds{keyID: "k", secret: "s", endpoint: srv.URL})
+	return b, m
+}
+
+func (m *memS3) serve(w http.ResponseWriter, r *http.Request) {
+	key := strings.TrimPrefix(r.URL.Path, "/test/")
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	switch r.Method {
+	case http.MethodPut:
+		m.putReqs++
+		cur, exists := m.objs[key]
+		if r.Header.Get("If-None-Match") == "*" && exists {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		if im := r.Header.Get("If-Match"); im != "" && (!exists || cur.etag != im) {
+			w.WriteHeader(http.StatusPreconditionFailed)
+			return
+		}
+		data, _ := io.ReadAll(r.Body)
+		m.seq++
+		etag := fmt.Sprintf(`"e%d"`, m.seq)
+		m.objs[key] = memObj{data: data, etag: etag, mod: time.Now().UTC()}
+		w.Header().Set("ETag", etag)
+		w.WriteHeader(http.StatusOK)
+
+	case http.MethodGet:
+		if r.URL.Query().Get("list-type") == "2" {
+			prefix := r.URL.Query().Get("prefix")
+			type contents struct {
+				Key          string `xml:"Key"`
+				LastModified string `xml:"LastModified"`
+				Size         int64  `xml:"Size"`
+			}
+			type listResp struct {
+				XMLName     xml.Name   `xml:"ListBucketResult"`
+				IsTruncated bool       `xml:"IsTruncated"`
+				Contents    []contents `xml:"Contents"`
+			}
+			var keys []string
+			for k := range m.objs {
+				if strings.HasPrefix(k, prefix) {
+					keys = append(keys, k)
+				}
+			}
+			sort.Strings(keys)
+			var resp listResp
+			for _, k := range keys {
+				o := m.objs[k]
+				resp.Contents = append(resp.Contents, contents{
+					Key:          k,
+					LastModified: o.mod.Format(time.RFC3339),
+					Size:         int64(len(o.data)),
+				})
+			}
+			w.Header().Set("Content-Type", "application/xml")
+			_ = xml.NewEncoder(w).Encode(resp)
+			return
+		}
+		m.getReqs++
+		o, ok := m.objs[key]
+		if !ok {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("ETag", o.etag)
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
+			s, _ := strconv.ParseInt(parts[0], 10, 64)
+			e, _ := strconv.ParseInt(parts[1], 10, 64)
+			if e >= int64(len(o.data)) {
+				e = int64(len(o.data)) - 1
+			}
+			slice := o.data[s : e+1]
+			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(slice)
+			return
+		}
+		w.Header().Set("Content-Length", strconv.Itoa(len(o.data)))
+		_, _ = w.Write(o.data)
+
+	case http.MethodDelete:
+		delete(m.objs, key)
+		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+func TestBlockRecipeRoundTrip(t *testing.T) {
+	sum1 := sha256.Sum256([]byte("block-1"))
+	sum2 := sha256.Sum256([]byte("block-2"))
+	rec := &BlockRecipe{
+		FileSize:  100000,
+		BlockSize: bbBlockSize,
+		PageSize:  4096,
+		Blocks: []BlobRef{
+			{SHA: hex.EncodeToString(sum1[:]), Size: 65536, Pack: "packs/e1-000001.pack", Off: 0, ZLen: 1234},
+			{SHA: hex.EncodeToString(sum2[:]), Size: 34464, Pack: "packs/e1-000002.pack", Off: 500, ZLen: 900},
+		},
+	}
+	enc, err := encodeRecipe(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dec, err := decodeRecipe(enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dec.FileSize != rec.FileSize || dec.BlockSize != rec.BlockSize || dec.PageSize != rec.PageSize || len(dec.Blocks) != 2 {
+		t.Fatalf("mismatch: %+v vs %+v", dec, rec)
+	}
+	for i := range rec.Blocks {
+		if dec.Blocks[i] != rec.Blocks[i] {
+			t.Fatalf("block %d mismatch: %+v vs %+v", i, dec.Blocks[i], rec.Blocks[i])
+		}
+	}
+}
+
+func TestPackDedupAndCoalescedRangeFetch(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+
+	pw := newPackWriter(packKey(1, 1), t.TempDir(), nil)
+	r1, err := pw.AddBytes([]byte("hello world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Duplicate content via AddReader must dedup to the exact same BlobRef.
+	r1dup, err := pw.AddReader(strings.NewReader("hello world"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r1 != r1dup {
+		t.Fatalf("dedup failed: %+v vs %+v", r1, r1dup)
+	}
+	// Mix AddReader and AddBytes in the same pack.
+	r2, err := pw.AddReader(strings.NewReader("second stream payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	r3, err := pw.AddBytes([]byte("third bytes payload"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	k, sz, err := pw.Finish(ctx, b)
+	if err != nil || k == "" || sz == 0 {
+		t.Fatalf("finish: k=%q sz=%d err=%v", k, sz, err)
+	}
+
+	got := make([][]byte, 3)
+	if err := FetchBlobs(ctx, b, []BlobRef{r3, r1, r2}, 4, func(i int, raw []byte) error {
+		got[i] = raw
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if string(got[0]) != "third bytes payload" || string(got[1]) != "hello world" || string(got[2]) != "second stream payload" {
+		t.Fatalf("unexpected fetched blobs: %q %q %q", got[0], got[1], got[2])
+	}
+	// All 3 blobs are adjacent in one pack so FetchBlobs must coalesce them into 1 Range GET.
+	if ms.getReqs != 1 {
+		t.Errorf("expected 1 coalesced Range GET, got %d", ms.getReqs)
+	}
+}
+
+func TestBBDBIncrementalSyncAndVacuum(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+
+	homeA, stateA := t.TempDir(), t.TempDir()
+	homeB, stateB := t.TempDir(), t.TempDir()
+	dbA := filepath.Join(homeA, ".bb", "bb.db")
+	dbB := filepath.Join(homeB, ".bb", "bb.db")
+	os.MkdirAll(filepath.Dir(dbA), 0o755)
+	os.MkdirAll(filepath.Dir(dbB), 0o755)
+
+	// Seed a multi-block WAL database (~1 MB) on A with uncheckpointed WAL frames.
+	w, err := openSQLite(dbA, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`PRAGMA wal_autocheckpoint=0`,
+		`CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER)`,
+		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT)`,
+		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BLOB)`,
+	} {
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	for i := range 80 {
+		if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (randomblob(12000))`); err != nil {
+			t.Fatalf("insert %d: %v", i, err)
+		}
+	}
+
+	syA := newSyncer(homeA, stateA, b, slog.Default())
+	syB := newSyncer(homeB, stateB, b, slog.Default())
+	m := &Manifest{Files: map[string]Entry{}}
+	etag := ""
+
+	// 1. Initial upload from A (while writer still holds uncheckpointed WAL!).
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal("init upload:", err)
+	}
+	// Restore onto empty B.
+	dl1, tot1, err := syB.restoreBBDB(ctx, m.BBDB)
+	if err != nil {
+		t.Fatal("restore 1:", err)
+	}
+	if dl1 != tot1 || tot1 < 10 {
+		t.Fatalf("expected full cold restore of >=10 blocks, got %d/%d", dl1, tot1)
+	}
+
+	// 2. Small write on A (only 1 row!) -> incremental upload & incremental restore on B.
+	if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (CAST('marker-row' AS BLOB))`); err != nil {
+		t.Fatal(err)
+	}
+	prevPackSeq := m.PackSeq
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal("delta upload:", err)
+	}
+	if m.PackSeq != prevPackSeq+1 {
+		t.Fatalf("expected 1 delta pack, seq %d -> %d", prevPackSeq, m.PackSeq)
+	}
+	dl2, tot2, err := syB.restoreBBDB(ctx, m.BBDB)
+	if err != nil {
+		t.Fatal("restore 2:", err)
+	}
+	if dl2 == 0 || dl2 >= tot2/2 {
+		t.Fatalf("expected small incremental block restore, got %d/%d", dl2, tot2)
+	}
+	chk, err := openSQLite(dbB, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cnt int
+	if err := chk.QueryRow(`SELECT count(*) FROM blobs WHERE body = CAST('marker-row' AS BLOB)`).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("marker-row missing on B: cnt=%d err=%v", cnt, err)
+	}
+	chk.Close()
+
+	// 3. Delete half the rows and VACUUM (shrinks file size!) -> sync & restore on B.
+	if _, err := w.Exec(`DELETE FROM blobs WHERE id <= 40`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Exec(`VACUUM`); err != nil {
+		t.Fatal(err)
+	}
+	w.Close()
+
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal("post-vacuum upload:", err)
+	}
+	if _, _, err := syB.restoreBBDB(ctx, m.BBDB); err != nil {
+		t.Fatal("post-vacuum restore:", err)
+	}
+	chk, err = openSQLite(dbB, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := chk.QueryRow(`SELECT count(*) FROM blobs`).Scan(&cnt); err != nil || cnt != 41 {
+		t.Fatalf("expected 41 rows after vacuum restore, got %d err=%v", cnt, err)
+	}
+	chk.Close()
+}
+
+func TestAppendOnlyJSONLIncremental(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+
+	homeA, stateA := t.TempDir(), t.TempDir()
+	homeB, stateB := t.TempDir(), t.TempDir()
+	dbA := filepath.Join(homeA, ".bb", "bb.db")
+	os.MkdirAll(filepath.Dir(dbA), 0o755)
+	db, _ := openSQLite(dbA, false)
+	db.Exec(`PRAGMA journal_mode=WAL;
+		CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER);
+		CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT);
+		INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1', 't1', 'sess-1');`)
+	db.Close()
+
+	rel := ".claude/projects/p/sess-1.jsonl"
+	pathA := filepath.Join(homeA, rel)
+	pathB := filepath.Join(homeB, rel)
+	mustWrite(t, pathA, strings.Repeat(`{"msg":"initial line"}`+"\n", 50))
+
+	syA := newSyncer(homeA, stateA, b, slog.Default())
+	syB := newSyncer(homeB, stateB, b, slog.Default())
+	m := &Manifest{Files: map[string]Entry{}}
+	etag := ""
+
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if e := m.Files[rel]; e.Kind != kindAppend || len(e.Segments) != 1 {
+		t.Fatalf("expected 1 append segment, got %+v", e)
+	}
+	if err := syB.Apply(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+
+	// Append one small line on A -> must produce a 2nd tiny segment!
+	f, _ := os.OpenFile(pathA, os.O_APPEND|os.O_WRONLY, 0o644)
+	f.WriteString("{\"msg\":\"appended\"}\n")
+	f.Close()
+
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	e := m.Files[rel]
+	if len(e.Segments) != 2 || e.Segments[1].Size != int64(len("{\"msg\":\"appended\"}\n")) {
+		t.Fatalf("expected 2nd tiny segment, got %+v", e.Segments)
+	}
+	if err := syB.Apply(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	gotA, _ := os.ReadFile(pathA)
+	gotB, _ := os.ReadFile(pathB)
+	if !bytes.Equal(gotA, gotB) {
+		t.Fatalf("append mismatch after restore")
+	}
+
+	// Truncate/rewrite on A -> must cleanly reset to 1 segment and restore accurately.
+	mustWrite(t, pathA, "{\"msg\":\"rewritten\"}\n")
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.Files[rel].Segments) != 1 {
+		t.Fatalf("expected reset to 1 segment on rewrite, got %d", len(m.Files[rel].Segments))
+	}
+	if err := syB.Apply(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	gotB, _ = os.ReadFile(pathB)
+	if string(gotB) != "{\"msg\":\"rewritten\"}\n" {
+		t.Fatalf("rewrite restore got %q", string(gotB))
+	}
+}
+
+func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
+	mk := func(home string) *Syncer {
+		p := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		db, err := openSQLite(p, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range []string{
+			`PRAGMA journal_mode=WAL`,
+			`PRAGMA foreign_keys=ON`,
+			`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`,
+			`CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, node_id INTEGER NOT NULL, chat_message TEXT NOT NULL, FOREIGN KEY(session_id) REFERENCES sessions(id), UNIQUE(session_id,node_id))`,
+			`CREATE TABLE tool_call_state (session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, j TEXT, PRIMARY KEY(session_id, tool_call_id), FOREIGN KEY(session_id) REFERENCES sessions(id))`,
+			`CREATE VIRTUAL TABLE message_search USING fts5(content, content='', contentless_delete=1)`,
+			`CREATE TRIGGER ai AFTER INSERT ON message_nodes BEGIN INSERT INTO message_search(rowid, content) VALUES (new.row_id, json_extract(new.chat_message,'$.content')); END`,
+			`CREATE TRIGGER ad AFTER DELETE ON message_nodes BEGIN DELETE FROM message_search WHERE rowid = old.row_id; END`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+		return &Syncer{home: home, log: slog.Default()}
+	}
+	exec := func(s *Syncer, q string, args ...any) {
+		db, _ := openSQLite(s.devinDB(), false)
+		defer db.Close()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	queryInt := func(s *Syncer, q string) int {
+		db, _ := openSQLite(s.devinDB(), true)
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(q).Scan(&n); err != nil {
+			t.Fatal(q, err)
+		}
+		return n
+	}
+
+	a, b := mk(t.TempDir()), mk(t.TempDir())
+	exec(a, `INSERT INTO sessions VALUES ('s1','v1',1)`)
+	exec(a, `INSERT INTO message_nodes (session_id,node_id,chat_message) VALUES ('s1',1,'{"content":"first"}'),('s1',2,'{"content":"second"}')`)
+	exec(a, `INSERT INTO tool_call_state VALUES ('s1','tc1','{"status":"running"}')`)
+	exec(b, `INSERT INTO sessions VALUES ('own','mine',1)`)
+	exec(b, `INSERT INTO message_nodes (session_id,node_id,chat_message) VALUES ('own',1,'{"content":"keep"}')`)
+
+	// 1. Initial full export from A -> import on B.
+	var fullBuf bytes.Buffer
+	wmA, mode, err := a.exportDevinDelta("s1", nil, &fullBuf)
+	if err != nil || mode != "full" {
+		t.Fatalf("full export: mode=%s err=%v", mode, err)
+	}
+	wmB, err := b.importDevinSegments("s1", [][]byte{fullBuf.Bytes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	origRowID := queryInt(b, `SELECT row_id FROM message_nodes WHERE session_id='s1' AND node_id=1`)
+
+	// 2. Append 1 node + update sessions & tool_call_state on A -> delta export -> delta import on B.
+	exec(a, `UPDATE sessions SET title='v2', last_activity_at=2 WHERE id='s1'`)
+	exec(a, `INSERT INTO message_nodes (session_id,node_id,chat_message) VALUES ('s1',3,'{"content":"narwhal"}')`)
+	exec(a, `UPDATE tool_call_state SET j='{"status":"done"}' WHERE session_id='s1' AND tool_call_id='tc1'`)
+
+	var deltaBuf bytes.Buffer
+	wmA2, mode, err := a.exportDevinDelta("s1", wmA, &deltaBuf)
+	if err != nil || mode != "delta" {
+		t.Fatalf("expected delta export, got mode=%s err=%v", mode, err)
+	}
+	if strings.Contains(deltaBuf.String(), "first") || strings.Contains(deltaBuf.String(), "second") {
+		t.Fatalf("delta should not re-export old message_nodes: %s", deltaBuf.String())
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{deltaBuf.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	// Verify existing row_id was NOT deleted/reassigned on B!
+	afterRowID := queryInt(b, `SELECT row_id FROM message_nodes WHERE session_id='s1' AND node_id=1`)
+	if afterRowID != origRowID {
+		t.Fatalf("delta import reassigned existing row_id: %d -> %d", origRowID, afterRowID)
+	}
+	if n := queryInt(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'narwhal'`); n != 1 {
+		t.Fatalf("FTS missing delta message: %d", n)
+	}
+	if n := queryInt(b, `SELECT count(*) FROM sessions WHERE id='s1' AND title='v2'`); n != 1 {
+		t.Fatalf("sessions title did not update in place")
+	}
+	if n := queryInt(b, `SELECT count(*) FROM tool_call_state WHERE session_id='s1' AND j='{"status":"done"}'`); n != 1 {
+		t.Fatalf("tool_call_state did not update")
+	}
+	if n := queryInt(b, `SELECT count(*) FROM message_nodes WHERE session_id='own'`); n != 1 {
+		t.Fatalf("B's own session touched")
+	}
+	_ = wmB
+
+	// 3. Delete a prior message_node on A -> exporter must detect deletion and fall back to "full".
+	exec(a, `DELETE FROM message_nodes WHERE session_id='s1' AND node_id=2`)
+	var resetBuf bytes.Buffer
+	if _, mode, err := a.exportDevinDelta("s1", wmA2, &resetBuf); err != nil || mode != "full" {
+		t.Fatalf("expected fallback to full after delete, got mode=%s err=%v", mode, err)
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{resetBuf.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	if n := queryInt(b, `SELECT count(*) FROM message_nodes WHERE session_id='s1'`); n != 2 {
+		t.Fatalf("expected 2 nodes after full reset import, got %d", n)
+	}
+	if n := queryInt(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'second'`); n != 0 {
+		t.Fatalf("FTS kept deleted message after full reset")
+	}
+}
+
+func TestPackGCAndPrevPacksProtection(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+
+	putPack := func(k string) {
+		if _, err := b.Put(ctx, k, strings.NewReader("data"), 4, "", false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	putPack("packs/e1-000001.pack")
+	putPack("packs/e2-000002.pack")
+	putPack("packs/e0-orphan.pack")
+
+	m := &Manifest{
+		Epoch:     2,
+		PrevPacks: []string{"packs/e1-000001.pack"},
+		Files: map[string]Entry{
+			".bb/a": {Blob: &BlobRef{Pack: "packs/e2-000002.pack"}},
+		},
+	}
+	deleted, err := prunePacks(ctx, b, m, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if deleted != 1 {
+		t.Fatalf("expected 1 orphan deleted, got %d", deleted)
+	}
+	if _, ok := ms.objs["bbd/packs/e1-000001.pack"]; !ok {
+		t.Errorf("PrevPacks entry must be protected")
+	}
+	if _, ok := ms.objs["bbd/packs/e2-000002.pack"]; !ok {
+		t.Errorf("live pack must be protected")
+	}
+	if _, ok := ms.objs["bbd/packs/e0-orphan.pack"]; ok {
+		t.Errorf("orphan pack must be deleted")
+	}
+}
+
+func TestPackCompaction(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+
+	homeA, stateA := t.TempDir(), t.TempDir()
+	homeB, stateB := t.TempDir(), t.TempDir()
+	dbA := filepath.Join(homeA, ".bb", "bb.db")
+	os.MkdirAll(filepath.Dir(dbA), 0o755)
+	db, err := openSQLite(dbA, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db.Exec(`PRAGMA journal_mode=WAL;
+		CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER);
+		CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT);`)
+	db.Close()
+
+	syA := newSyncer(homeA, stateA, b, slog.Default())
+	syB := newSyncer(homeB, stateB, b, slog.Default())
+	m := &Manifest{Files: map[string]Entry{}}
+	etag := ""
+
+	// Create 2 sparse packs by inflating their recorded PackSizes so
+	// compactPacks triggers without allocating 64 MB in a unit test.
+	mustWrite(t, filepath.Join(homeA, ".bb/f1.txt"), "file-one-v1")
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	mustWrite(t, filepath.Join(homeA, ".bb/f2.txt"), "file-two-v1")
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for p := range m.PackSizes {
+		m.PackSizes[p] = 40 * 1024 * 1024 // mark sparse (>32 MB dead, <50% live)
+	}
+	compacted, err := syA.compactPacks(ctx, m, &etag, 1, syA.bbRecipe)
+	if err != nil || !compacted {
+		t.Fatalf("compactPacks: compacted=%v err=%v", compacted, err)
+	}
+	if len(m.PackSizes) != 1 {
+		t.Fatalf("expected 1 compacted pack, got %v", m.PackSizes)
+	}
+	if deleted, err := prunePacks(ctx, b, m, 0); err != nil || deleted != 2 {
+		t.Fatalf("expected 2 old sparse packs pruned, got deleted=%d err=%v", deleted, err)
+	}
+	if err := syB.Apply(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	b1, _ := os.ReadFile(filepath.Join(homeB, ".bb/f1.txt"))
+	b2, _ := os.ReadFile(filepath.Join(homeB, ".bb/f2.txt"))
+	if string(b1) != "file-one-v1" || string(b2) != "file-two-v1" {
+		t.Fatalf("compacted restore mismatch: %q %q", b1, b2)
+	}
+}

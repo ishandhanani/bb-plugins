@@ -12,15 +12,11 @@ import (
 // only ever written with If-Match / If-None-Match, so two boxes that race
 // cannot both believe they won: the loser gets 412 and re-reads.
 type Lease struct {
-	Owner     string    `json:"owner"`
-	Epoch     int64     `json:"epoch"`
-	State     string    `json:"state"` // "held" or "released"
-	RenewedAt time.Time `json:"renewed_at"`
-	BBVersion string    `json:"bb_version"`
-	// Replica is where this tenure's Litestream copy of bb.db lives. Each
-	// epoch gets its own path so a box that lost the lease but has not
-	// noticed yet can never write into the new owner's replica.
-	Replica      string    `json:"replica"`
+	Owner        string    `json:"owner"`
+	Epoch        int64     `json:"epoch"`
+	State        string    `json:"state"` // "held" or "released"
+	RenewedAt    time.Time `json:"renewed_at"`
+	BBVersion    string    `json:"bb_version"`
 	LastUploadAt time.Time `json:"last_upload_at,omitzero"`
 	TakeoverBy   string    `json:"takeover_by,omitempty"`
 	TakeoverAt   time.Time `json:"takeover_at,omitzero"`
@@ -31,8 +27,6 @@ const (
 	stateHeld     = "held"
 	stateReleased = "released"
 )
-
-func replicaPath(epoch int64) string { return fmt.Sprintf("litestream/e%d", epoch) }
 
 // Local is what this box remembers about its own tenure. The epoch is the
 // fence: a lease that names us but carries a different epoch is not ours.
@@ -95,7 +89,7 @@ func takeReady(l *Lease, now time.Time, stale time.Duration, force bool) (bool, 
 
 // nextLease is the lease a successful take writes.
 func nextLease(old *Lease, me, version string, now time.Time) *Lease {
-	n := &Lease{
+	return &Lease{
 		Owner:        me,
 		Epoch:        old.Epoch + 1,
 		State:        stateHeld,
@@ -103,8 +97,6 @@ func nextLease(old *Lease, me, version string, now time.Time) *Lease {
 		BBVersion:    version,
 		LastUploadAt: old.LastUploadAt,
 	}
-	n.Replica = replicaPath(n.Epoch)
-	return n
 }
 
 func loadLocal(dir string) Local {

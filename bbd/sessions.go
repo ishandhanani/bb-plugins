@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -21,9 +22,9 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-// openSQLite opens with the pure-Go driver Litestream already links, so the
-// binary has a single SQLite. busy_timeout matters: bb and Devin keep
-// writing while we read.
+// openSQLite opens with the pure-Go modernc driver so the binary stays static
+// with CGO_ENABLED=0. busy_timeout matters: bb and Devin keep writing while
+// we read.
 func openSQLite(path string, readOnly bool) (*sql.DB, error) {
 	dsn := "file:" + path + "?_pragma=busy_timeout(10000)"
 	if readOnly {
@@ -122,6 +123,17 @@ func (r *refScan) referencedSessions(bbDB string) (map[string][]string, error) {
 	return out, rows.Err()
 }
 
+// markAppendable upgrades regular .jsonl session logs to kindAppend so only
+// newly appended trailing bytes are uploaded per tick.
+func markAppendable(items []item) []item {
+	for i := range items {
+		if items[i].kind == kindPlain && strings.HasSuffix(items[i].rel, ".jsonl") {
+			items[i].kind = kindAppend
+		}
+	}
+	return items
+}
+
 // sessionItems turns referenced ids into sync items. It also returns the ids
 // it could not find on this box, so their copies in the bucket are kept: a
 // missing file here is not a reason to delete the other box's copy.
@@ -151,7 +163,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 					continue // <id>.jsonl must be a file, <id> a dir
 				}
 				found[id] = true
-				items = append(items, s.walkPlain(filepath.Join(root, p.Name(), e.Name()))...)
+				items = append(items, markAppendable(s.walkPlain(filepath.Join(root, p.Name(), e.Name())))...)
 			}
 		}
 	}
@@ -173,7 +185,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 				for _, id := range ids {
 					if want[id] && strings.HasSuffix(base, "-"+id) {
 						found[id] = true
-						items = append(items, s.walkPlain(p)...)
+						items = append(items, markAppendable(s.walkPlain(p))...)
 					}
 				}
 				return nil
@@ -181,7 +193,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 		}
 	}
 
-	// acp-devin: rows in Devin's sessions.db, one bundle per session.
+	// acp-devin: rows in Devin's sessions.db, incremental delta segments per session.
 	if ids := refs["acp-devin"]; len(ids) > 0 {
 		dv, derr := s.devinItems(ids, found)
 		if derr != nil {
@@ -211,20 +223,24 @@ func set(xs []string) map[string]bool {
 // --- Devin ---------------------------------------------------------------
 //
 // Devin keeps every session in one SQLite file, so whole-file sync would
-// clobber the other box's own sessions. We move rows instead: everything
-// keyed by one session id, as a JSON-lines bundle.
+// clobber the other box's own sessions. We move rows instead as a chain of
+// JSON-lines segments: an initial "full" snapshot followed by small "delta"
+// segments containing only new append-only rows (rowid > watermark) plus the
+// tiny mutable tables (sessions, tool_call_state, subagent_heads).
 //
 // The FTS index (message_search, fts5 with contentless_delete=1) is fed
 // by AFTER INSERT/DELETE/UPDATE triggers on message_nodes keyed by
-// row_id. Deleting and re-inserting message_nodes therefore keeps it in
-// step on its own, including when row_id is reassigned. We never write
-// message_search directly. The bundle omits row_id (and every other
-// INTEGER PRIMARY KEY) so the importing box assigns fresh ones and cannot
-// collide with its own sessions; nothing else references row_id
-// (main_chain_id and chain_node_id hold per-session node_id values).
+// row_id. Applying incremental deltas inserts only new message_nodes, so FTS
+// only indexes the new messages instead of wiping and rebuilding the whole
+// session on every take.
 
 func (s *Syncer) devinDB() string {
 	return filepath.Join(s.home, ".local", "share", "devin", "cli", "sessions.db")
+}
+
+type tableWM struct {
+	MaxRowid int64 `json:"max_rowid"`
+	Count    int64 `json:"count"`
 }
 
 type devinTable struct {
@@ -354,48 +370,105 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 }
 
 type devinLine struct {
-	Table string         `json:"t"`
-	Row   map[string]any `json:"r"`
+	Op    string         `json:"op,omitempty"` // "full" or "delta" on header line
+	Table string         `json:"t,omitempty"`
+	Row   map[string]any `json:"r,omitempty"`
 }
 
-// exportDevin writes one session's rows. One read transaction makes the
-// bundle a consistent snapshot even while Devin is writing.
 func (s *Syncer) exportDevin(id string, w io.Writer) error {
+	_, _, err := s.exportDevinDelta(id, nil, w)
+	return err
+}
+
+// exportDevinDelta writes either a "delta" segment (if prevWM is valid and no
+// append-only rows were deleted) or a "full" snapshot segment. Runs in one
+// read transaction for snapshot consistency even while Devin is writing.
+func (s *Syncer) exportDevinDelta(id string, prevWM map[string]tableWM, w io.Writer) (newWM map[string]tableWM, mode string, err error) {
 	db, err := openSQLite(s.devinDB(), true)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer db.Close()
 	ctx := context.Background()
 	tx, err := db.BeginTx(ctx, &sql.TxOptions{ReadOnly: true})
 	if err != nil {
-		return err
+		return nil, "", err
 	}
 	defer tx.Rollback()
 	tabs, err := devinTables(ctx, tx)
 	if err != nil {
-		return err
+		return nil, "", err
 	}
+
+	mode = "full"
+	if len(prevWM) > 0 {
+		ok := true
+		for _, t := range tabs {
+			if !t.rowidPK {
+				continue
+			}
+			pw, has := prevWM[t.name]
+			if !has {
+				ok = false
+				break
+			}
+			var cnt int64
+			q := `SELECT count(*) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid <= ?`
+			if err := tx.QueryRowContext(ctx, q, id, pw.MaxRowid).Scan(&cnt); err != nil {
+				return nil, "", err
+			}
+			if cnt != pw.Count {
+				ok = false
+				break
+			}
+		}
+		if ok {
+			mode = "delta"
+		}
+	}
+
 	bw := bufio.NewWriter(w)
 	enc := json.NewEncoder(bw)
+	if err := enc.Encode(devinLine{Op: mode}); err != nil {
+		return nil, "", err
+	}
+
+	newWM = map[string]tableWM{}
 	for _, t := range tabs {
-		rows, err := tx.QueryContext(ctx, `SELECT `+qcols(t.cols)+` FROM `+qident(t.name)+` WHERE `+qident(t.key)+` = ? ORDER BY rowid`, id)
-		if err != nil {
-			return err
+		var (
+			rows *sql.Rows
+			qerr error
+		)
+		if mode == "delta" && t.rowidPK {
+			pw := prevWM[t.name]
+			q := `SELECT rowid, ` + qcols(t.cols) + ` FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid > ? ORDER BY rowid`
+			rows, qerr = tx.QueryContext(ctx, q, id, pw.MaxRowid)
+			newWM[t.name] = pw
+		} else {
+			q := `SELECT rowid, ` + qcols(t.cols) + ` FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? ORDER BY rowid`
+			rows, qerr = tx.QueryContext(ctx, q, id)
 		}
-		vals := make([]any, len(t.cols))
-		ptrs := make([]any, len(t.cols))
+		if qerr != nil {
+			return nil, "", qerr
+		}
+		vals := make([]any, len(t.cols)+1)
+		ptrs := make([]any, len(t.cols)+1)
 		for i := range vals {
 			ptrs[i] = &vals[i]
 		}
+		wm := newWM[t.name]
 		for rows.Next() {
 			if err := rows.Scan(ptrs...); err != nil {
 				rows.Close()
-				return err
+				return nil, "", err
 			}
+			if rid, ok := vals[0].(int64); ok && rid > wm.MaxRowid {
+				wm.MaxRowid = rid
+			}
+			wm.Count++
 			row := make(map[string]any, len(t.cols))
 			for i, c := range t.cols {
-				switch v := vals[i].(type) {
+				switch v := vals[i+1].(type) {
 				case []byte:
 					// Keep blobs distinct from text so they round-trip.
 					row[c] = map[string]string{"$b64": base64.StdEncoding.EncodeToString(v)}
@@ -403,40 +476,56 @@ func (s *Syncer) exportDevin(id string, w io.Writer) error {
 					row[c] = v
 				}
 			}
-			if err := enc.Encode(devinLine{t.name, row}); err != nil {
+			if err := enc.Encode(devinLine{Table: t.name, Row: row}); err != nil {
 				rows.Close()
-				return err
+				return nil, "", err
 			}
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
-			return err
+			return nil, "", err
+		}
+		if t.rowidPK {
+			newWM[t.name] = wm
 		}
 	}
-	return bw.Flush()
+	if err := bw.Flush(); err != nil {
+		return nil, "", err
+	}
+	return newWM, mode, nil
 }
 
-// importDevin replaces one session's rows in a single transaction, so a
-// reader never sees half a session and the other sessions are untouched.
 func (s *Syncer) importDevin(id string, r io.Reader) error {
+	raw, err := io.ReadAll(r)
+	if err != nil {
+		return err
+	}
+	_, err = s.importDevinSegments(id, [][]byte{raw})
+	return err
+}
+
+// importDevinSegments applies one or more ordered Devin segments in a single
+// transaction and returns the post-import rowid watermarks so this box can
+// immediately emit incremental deltas on its next upload pass.
+func (s *Syncer) importDevinSegments(id string, segs [][]byte) (map[string]tableWM, error) {
 	path := s.devinDB()
 	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("no Devin sessions.db on this box (%s); start Devin once, then take again", path)
+		return nil, fmt.Errorf("no Devin sessions.db on this box (%s); start Devin once, then take again", path)
 	}
 	db, err := openSQLite(path, false)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer db.Close()
 	ctx := context.Background()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer conn.Close()
 	// IMMEDIATE takes the write lock up front instead of failing halfway.
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return err
+		return nil, err
 	}
 	done := false
 	defer func() {
@@ -446,15 +535,11 @@ func (s *Syncer) importDevin(id string, r io.Reader) error {
 	}()
 	tabs, err := devinTables(ctx, conn)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	byName := map[string]devinTable{}
-	for i := len(tabs) - 1; i >= 0; i-- { // children before sessions
-		t := tabs[i]
+	for _, t := range tabs {
 		byName[t.name] = t
-		if _, err := conn.ExecContext(ctx, `DELETE FROM `+qident(t.name)+` WHERE `+qident(t.key)+` = ?`, id); err != nil {
-			return fmt.Errorf("delete %s: %w", t.name, err)
-		}
 	}
 	stmts := map[string]*sql.Stmt{}
 	defer func() {
@@ -462,52 +547,137 @@ func (s *Syncer) importDevin(id string, r io.Reader) error {
 			st.Close()
 		}
 	}()
-	dec := json.NewDecoder(bufio.NewReader(r))
-	dec.UseNumber()
-	for {
-		var ln devinLine
-		if err := dec.Decode(&ln); err == io.EOF {
-			break
-		} else if err != nil {
-			return err
-		}
-		t, ok := byName[ln.Table]
-		if !ok {
-			return fmt.Errorf("bundle has table %q that this Devin does not; versions differ", ln.Table)
-		}
-		if fmt.Sprint(ln.Row[t.key]) != id {
-			return fmt.Errorf("bundle row in %s belongs to %v, not %s", ln.Table, ln.Row[t.key], id)
-		}
-		cols := make([]string, 0, len(ln.Row))
-		for c := range ln.Row {
-			cols = append(cols, c)
-		}
-		sort.Strings(cols)
-		known := set(t.cols)
-		args := make([]any, len(cols))
-		for i, c := range cols {
-			if !known[c] {
-				return fmt.Errorf("bundle column %s.%s missing here; Devin versions differ", ln.Table, c)
+
+	for _, raw := range segs {
+		dec := json.NewDecoder(bufio.NewReader(bytes.NewReader(raw)))
+		dec.UseNumber()
+		mode := ""
+		prepared := false
+		prep := func(m string) error {
+			if prepared {
+				return nil
 			}
-			args[i] = fromJSON(ln.Row[c])
-		}
-		q := `INSERT INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",") + `)`
-		st := stmts[q]
-		if st == nil {
-			if st, err = conn.PrepareContext(ctx, q); err != nil {
-				return err
+			prepared = true
+			mode = m
+			if mode == "delta" {
+				// Refresh non-rowidPK child tables (small, no FTS triggers) so
+				// updates and deletions to tool_call_state / subagent_heads apply
+				// cleanly while leaving sessions + append-only tables untouched.
+				for i := len(tabs) - 1; i >= 0; i-- {
+					t := tabs[i]
+					if t.name == "sessions" || t.rowidPK {
+						continue
+					}
+					if _, err := conn.ExecContext(ctx, `DELETE FROM `+qident(t.name)+` WHERE `+qident(t.key)+` = ?`, id); err != nil {
+						return fmt.Errorf("clear %s: %w", t.name, err)
+					}
+				}
+				return nil
 			}
-			stmts[q] = st
+			for i := len(tabs) - 1; i >= 0; i-- { // children before sessions
+				t := tabs[i]
+				if _, err := conn.ExecContext(ctx, `DELETE FROM `+qident(t.name)+` WHERE `+qident(t.key)+` = ?`, id); err != nil {
+					return fmt.Errorf("delete %s: %w", t.name, err)
+				}
+			}
+			return nil
 		}
-		if _, err := st.ExecContext(ctx, args...); err != nil {
-			return fmt.Errorf("insert %s: %w", t.name, err)
+
+		for {
+			var ln devinLine
+			if err := dec.Decode(&ln); err == io.EOF {
+				break
+			} else if err != nil {
+				return nil, err
+			}
+			if ln.Op != "" {
+				if err := prep(ln.Op); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if !prepared {
+				if err := prep("full"); err != nil {
+					return nil, err
+				}
+			}
+			t, ok := byName[ln.Table]
+			if !ok {
+				return nil, fmt.Errorf("bundle has table %q that this Devin does not; versions differ", ln.Table)
+			}
+			if fmt.Sprint(ln.Row[t.key]) != id {
+				return nil, fmt.Errorf("bundle row in %s belongs to %v, not %s", ln.Table, ln.Row[t.key], id)
+			}
+			cols := make([]string, 0, len(ln.Row))
+			for c := range ln.Row {
+				cols = append(cols, c)
+			}
+			sort.Strings(cols)
+			known := set(t.cols)
+			args := make([]any, len(cols))
+			for i, c := range cols {
+				if !known[c] {
+					return nil, fmt.Errorf("bundle column %s.%s missing here; Devin versions differ", ln.Table, c)
+				}
+				args[i] = fromJSON(ln.Row[c])
+			}
+			q := buildDevinInsert(t, cols, mode)
+			st := stmts[q]
+			if st == nil {
+				if st, err = conn.PrepareContext(ctx, q); err != nil {
+					return nil, err
+				}
+				stmts[q] = st
+			}
+			if _, err := st.ExecContext(ctx, args...); err != nil {
+				return nil, fmt.Errorf("insert %s: %w", t.name, err)
+			}
 		}
+	}
+
+	wm := map[string]tableWM{}
+	for _, t := range tabs {
+		if !t.rowidPK {
+			continue
+		}
+		var cnt, maxR int64
+		q := `SELECT count(*), ifnull(max(rowid),0) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ?`
+		if err := conn.QueryRowContext(ctx, q, id).Scan(&cnt, &maxR); err != nil {
+			return nil, err
+		}
+		wm[t.name] = tableWM{MaxRowid: maxR, Count: cnt}
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
-		return err
+		return nil, err
 	}
 	done = true
-	return nil
+	return wm, nil
+}
+
+func buildDevinInsert(t devinTable, cols []string, mode string) string {
+	phs := strings.TrimSuffix(strings.Repeat("?,", len(cols)), ",")
+	if mode == "delta" {
+		if t.name == "sessions" {
+			// Upsert in place so foreign keys referencing sessions(id) are
+			// never disrupted by DELETE+INSERT.
+			var sets []string
+			for _, c := range cols {
+				if c == t.key {
+					continue
+				}
+				qc := qident(c)
+				sets = append(sets, qc+`=excluded.`+qc)
+			}
+			if len(sets) == 0 {
+				return `INSERT OR IGNORE INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `)`
+			}
+			return `INSERT INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `) ON CONFLICT(` + qident(t.key) + `) DO UPDATE SET ` + strings.Join(sets, ",")
+		}
+		if t.rowidPK {
+			return `INSERT OR IGNORE INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `)`
+		}
+	}
+	return `INSERT INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `)`
 }
 
 func fromJSON(v any) any {

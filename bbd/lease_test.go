@@ -52,12 +52,12 @@ func TestTakeReady(t *testing.T) {
 
 func TestNextLease(t *testing.T) {
 	up := time.Now().Add(-time.Minute)
-	old := &Lease{Owner: "a", Epoch: 7, State: stateReleased, TakeoverBy: "b", ReleasedTo: "b", Replica: replicaPath(7), LastUploadAt: up}
+	old := &Lease{Owner: "a", Epoch: 7, State: stateReleased, TakeoverBy: "b", ReleasedTo: "b", LastUploadAt: up}
 	n := nextLease(old, "b", "0.46.1", time.Now())
 	if n.Owner != "b" || n.Epoch != 8 || n.State != stateHeld || n.TakeoverBy != "" || n.ReleasedTo != "" {
 		t.Fatalf("bad next lease %+v", n)
 	}
-	if n.Replica != "litestream/e8" || n.BBVersion != "0.46.1" || !n.LastUploadAt.Equal(up) {
+	if n.BBVersion != "0.46.1" || !n.LastUploadAt.Equal(up) {
 		t.Fatalf("bad next lease %+v", n)
 	}
 }

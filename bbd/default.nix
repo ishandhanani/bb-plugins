@@ -5,7 +5,7 @@ pkgs.buildGoModule {
   pname = "bbd";
   version = "0.1.0";
   src = pkgs.lib.cleanSource ./.;
-  vendorHash = "sha256-Mjxnc/PUqNK4eFB5H6Q6NPpE+G43pRJQ+Uq6iqK5wZ4=";
+  vendorHash = "sha256-G2jehVOUWwVhIJrG80cPDUI//yjnfyALBBXxnDGiYiY=";
   # Pure Go (modernc SQLite): no cgo, so the binary is static.
   env.CGO_ENABLED = "0";
   ldflags = [ "-s" "-w" ];

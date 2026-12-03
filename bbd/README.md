@@ -4,9 +4,8 @@ Keeps one person's bb state on whichever of two Linux boxes they are using.
 Only one box runs bb at a time. Both boxes reach a Cloudflare R2 bucket and
 often cannot reach each other, so everything goes through the bucket.
 
-One static Go binary. Litestream is linked in as a library (no child
-process, nothing else to install). SQLite is the pure-Go modernc driver
-that Litestream already uses.
+One static Go binary (`CGO_ENABLED=0`), using the pure-Go modernc SQLite
+driver and zstd-compressed content-addressed packfiles in R2.
 
 ## Commands
 
@@ -14,7 +13,7 @@ that Litestream already uses.
 | --- | --- |
 | `bbd run` | The daemon (a systemd user service on each box). |
 | `bbd take [--force]` | Run on the box you want to use. |
-| `bbd status` | Owner, epoch, last renew, bb version, last upload, this box. |
+| `bbd status` | Owner, epoch, last renew, bb version, last upload, packs, this box. |
 | `bbd init` | Once, on the box with the real state, while the bucket is empty. |
 
 ## How it works
@@ -26,41 +25,61 @@ can never both win a write.
 The owner's daemon:
 
 - keeps `bb-app.service` running and renews the lease every 10 s;
-- replicates `~/.bb/bb.db` with Litestream, in process, to
-  `litestream/e<epoch>/` (a new path per tenure, so a box that lost the
-  lease but has not noticed yet cannot write into the new owner's replica);
-- every 60 s uploads changed files: `~/.bb` (minus bb.db, logs, runtime,
-  worktrees, bin, locks and per-box json), plus the Claude Code, Codex and
-  Devin sessions that live bb threads point at;
-- on a takeover request: stops bb-app, flushes Litestream, uploads files,
-  stops Litestream, and marks the lease released to the requester.
+- every 60 s (`BBD_UPLOAD_EVERY`) uploads a single immutable pack
+  (`packs/e<epoch>-<seq>.pack`) containing only what changed since the last
+  pass: dirty 64 KB blocks of `~/.bb/bb.db`, changed files under `~/.bb`
+  (minus logs, runtime, worktrees, bin, locks and per-box json), and
+  incremental deltas for the Claude Code, Codex and Devin sessions that live
+  bb threads point at;
+- updates `manifest.json` with `If-Match` (so a box that lost the lease can
+  never replace the new owner's manifest) and periodically compacts sparse
+  packs and prunes packs older than the previous tenure;
+- on a takeover request: stops bb-app, runs one final upload pass, and marks
+  the lease released to the requester.
 
 Every other daemon keeps bb-app stopped and polls every 30 s. If a daemon
 finds that the lease it thought it held now has another owner or epoch, it
 stops bb at once and uploads nothing until a `take`.
 
 `take` writes a takeover request, waits up to 2 min for the release (or goes
-ahead if the owner has not renewed in 2 min, or with `--force`), restores
-bb.db and the files, takes the lease with the next epoch, and starts bb-app.
-It refuses when the two boxes have different bb-app versions (read from the
-`package.json` of the `bb-app.js` in the unit's `ExecStart`).
+ahead if the owner has not renewed in 2 min, or with `--force`), patches
+bb.db, files, and sessions incrementally, takes the lease with the next
+epoch, and starts bb-app. It refuses when the two boxes have different bb-app
+versions (read from the `package.json` of the `bb-app.js` in the unit's
+`ExecStart`).
 
-### Files
+### Content-addressed packs, bb.db, and sessions
 
-Paths are relative to `$HOME`, so the boxes may keep home in different
-places. `manifest.json` lists each file's size, mtime, mode and sha256;
-the bytes live at `files/<path>@<sha prefix>.lz4`. A pass reads only files
-whose size or mtime changed, uploads only changed content, and deletes what
-is gone. Other SQLite files under `~/.bb` (plugin `data.db`) are copied with
-SQLite's online backup API, never read off disk.
+Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>.pack`)
+deduplicated by SHA-256 across all live blobs. Each upload pass writes at most
+one pack object plus `manifest.json` (two R2 PUTs). Restores coalesce nearby
+blobs per pack and fetch them in parallel with HTTP `Range` requests.
 
-Sessions: for claude-code, `~/.claude/projects/*/<id>.jsonl` and the `<id>/`
-directory beside it; for codex, `~/.codex/{sessions,archived_sessions}/**/rollout-*-<id>.jsonl`.
-Devin keeps all sessions in one SQLite file, so bbd moves rows, not the
-file: every row keyed by that session id goes into a JSON-lines bundle, and
-import replaces that one session's rows in a single transaction. Other
-sessions, including the other box's own, are never touched. Devin's FTS
-index is kept in step by its own triggers on `message_nodes`.
+- **`bb.db`:** Read in a brief read-only transaction through SQLite's
+  `sqlite_dbpage` virtual table (so WAL frames are merged consistently with no
+  long-lived read lock, no checkpointing by bbd, and no extra tables added to
+  `bb.db`), split into 64 KB blocks, and stored as a compact binary block
+  recipe in the pack. On `take`, bbd hashes the box's existing `bb.db`, clones
+  it (`FICLONE` where supported), downloads only the blocks that differ, runs
+  `PRAGMA quick_check`, and swaps it into place. The new tenure reuses all
+  unchanged blocks already in R2 without re-uploading a full snapshot.
+- **Files under `~/.bb`:** Paths are relative to `$HOME`. Plugin `*.db` files
+  are copied with SQLite's online backup API, never read off disk. Unchanged
+  files are skipped by `(size, mtime, mode)` cache, and deleted files are
+  removed on `take`.
+- **Sessions:** Only the sessions referenced by live bb threads sync.
+  - Claude Code (`~/.claude/projects/*/<id>.jsonl` and `<id>/`) and Codex
+    (`~/.codex/{sessions,archived_sessions}/**/rollout-*-<id>.jsonl`):
+    append-only `.jsonl` logs upload only newly appended trailing bytes as
+    incremental segments (resetting cleanly on truncation/rewrite or every 32
+    segments).
+  - Devin (`~/.local/share/devin/cli/sessions.db`): moves rows for referenced
+    sessions as a chain of JSON-lines segments — an initial `full` snapshot
+    followed by small `delta` segments carrying only new append-only rows
+    (`rowid > watermark`) plus updated metadata/tool-call rows. Import applies
+    only unseen segments in a single transaction, updating `sessions` in place
+    and inserting only new `message_nodes` so Devin's FTS5 triggers index only
+    new messages and other sessions on the box are never touched.
 
 ## Setup
 
@@ -115,31 +134,24 @@ Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 
 ```sh
 nix-build                 # default.nix, buildGoModule
-go test ./...             # lease rules, manifest diff, Devin round trip
+go test ./...             # lease rules, packs, bb.db blocks, append/Devin deltas
 e2e/run.sh                # two fake boxes against a local MinIO
 BB_DB=... DEVIN_DB=... e2e/run.sh   # same, seeded with copies of real dbs
-BB_DB=... BETTER_SQLITE3=... e2e/litestream.sh   # Litestream vs. bb's WAL and VACUUM
+BB_DB=... BETTER_SQLITE3=... e2e/wal.sh   # block sync vs. bb's WAL and VACUUM
 ```
 
 The e2e scripts need `go`, `minio`, `mc`, `sqlite3` and `curl` on PATH
 (MinIO left nixpkgs; `nix shell github:NixOS/nixpkgs/nixos-25.05#minio
 github:NixOS/nixpkgs/nixos-25.05#minio-client` still works).
-`e2e/litestream.sh` also needs node and a `better-sqlite3` module, such as
+`e2e/wal.sh` also needs node and a `better-sqlite3` module, such as
 the one in bb-app's own install, so the writer behaves like bb.
 
 ## Known limits
 
-- Litestream keeps a read transaction open on bb.db and checkpoints it
-  itself, holding the write lock while it does. Normally the WAL is a few
-  MB and that is instant. Right after bb compacts bb.db (VACUUM, when 128 MB
-  and 15% is reclaimable) the WAL is as large as the database, and in the
-  test one bb write waited out its 5 s busy_timeout and failed. bbd turns
-  off Litestream's blocking TRUNCATE checkpoint so this is the only stall.
-- Litestream adds two small tables to bb.db, `_litestream_seq` and
-  `_litestream_lock`.
-- Each tenure starts a fresh replica, so every `take` uploads a full
-  snapshot of bb.db, and Litestream rewrites it once more per compaction
-  level in its first hour (about 750 MB compressed per copy for a 1.5 GB
-  bb.db). Replicas older than the previous tenure are deleted.
-- A Devin session is exported whole whenever it changes, so a very large
-  session that is in active use costs a full upload each minute.
+- Crash RPO equals `BBD_UPLOAD_EVERY` (default 1 min): a clean `bbd take`
+  flushes the final state after stopping bb (zero data loss), whereas a sudden
+  hard power loss on the owner loses writes made since the last upload pass.
+  Lower `BBD_UPLOAD_EVERY` (e.g. `15s`) if you want a tighter window.
+- Right after bb runs `VACUUM` on `bb.db`, pages shift across blocks, so the
+  next upload pass ships a larger pack (blocks that stayed identical still
+  deduplicate by hash).

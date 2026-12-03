@@ -1,11 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -16,39 +16,43 @@ import (
 	"strings"
 	"time"
 
-	"github.com/pierrec/lz4/v4"
 	"modernc.org/sqlite"
 )
 
-// Entry is one mirrored file in the manifest. Paths are relative to $HOME so
-// the two boxes can disagree on where home is.
+// Entry is one mirrored file or session in the manifest. Paths are relative
+// to $HOME so the two boxes can disagree on where home is.
 type Entry struct {
-	Size  int64  `json:"size"`
-	MTime int64  `json:"mtime"` // unix ns
-	SHA   string `json:"sha256"`
-	Mode  uint32 `json:"mode,omitempty"`
-	Kind  string `json:"kind,omitempty"` // "", "sqlite", "devin", "link"
-	Link  string `json:"link,omitempty"`
+	Size     int64     `json:"size"`
+	MTime    int64     `json:"mtime"` // unix ns
+	SHA      string    `json:"sha256,omitempty"`
+	Mode     uint32    `json:"mode,omitempty"`
+	Kind     string    `json:"kind,omitempty"` // "", "sqlite", "append", "devin", "link"
+	Link     string    `json:"link,omitempty"`
+	Blob     *BlobRef  `json:"blob,omitempty"`
+	Segments []BlobRef `json:"segments,omitempty"`
 }
 
-// blob is where an entry's bytes live. The content hash is in the key so a
-// new upload never overwrites the bytes an older manifest points at; a crash
-// or a stale owner mid-pass leaves a manifest that still verifies.
-func (e Entry) blob(rel string) string {
-	return "files/" + rel + "@" + e.SHA[:16] + ".lz4"
-}
+const (
+	manifestKey      = "manifest.json"
+	manifestVersion  = 2
+	maxDeltaSegments = 32
+)
 
 type Manifest struct {
+	Version    int              `json:"version"`
 	Epoch      int64            `json:"epoch"`
+	PackSeq    int64            `json:"pack_seq"`
 	UploadedAt time.Time        `json:"uploaded_at"`
+	BBDB       *BBDBManifest    `json:"bb_db,omitempty"`
 	Files      map[string]Entry `json:"files"`
+	PackSizes  map[string]int64 `json:"pack_sizes,omitempty"`
+	PrevPacks  []string         `json:"prev_packs,omitempty"`
 }
-
-const manifestKey = "manifest.json"
 
 const (
 	kindPlain  = ""
 	kindSQLite = "sqlite"
+	kindAppend = "append"
 	kindDevin  = "devin"
 	kindLink   = "link"
 )
@@ -65,21 +69,28 @@ type item struct {
 }
 
 type cacheEnt struct {
-	FP   string `json:"fp"`
-	SHA  string `json:"sha"`
-	Size int64  `json:"size"`
+	FP      string             `json:"fp"`
+	SHA     string             `json:"sha"`
+	Size    int64              `json:"size"`
+	Applied []string           `json:"applied,omitempty"` // applied segment SHAs for devin
+	DevinWM map[string]tableWM `json:"devin_wm,omitempty"`
 }
 
-// Syncer mirrors ~/.bb and referenced agent sessions to the bucket.
+// Syncer mirrors bb.db (as 64 KB content-addressed blocks), ~/.bb, and
+// referenced agent sessions to immutable packfiles in the bucket.
 type Syncer struct {
 	home  string
 	state string
 	b     *Bucket
 	log   *slog.Logger
 	// cache maps rel -> fingerprint and hash from the last time we read the
-	// file, so an unchanged file is never read again.
+	// item, so an unchanged file or session is never read again.
 	cache map[string]cacheEnt
 	refs  refScan
+
+	// Cached bb.db block recipe and dirty-check fingerprint.
+	bbRecipe *BlockRecipe
+	bbFP     string
 }
 
 func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
@@ -99,8 +110,8 @@ func (s *Syncer) saveCache() {
 
 // --- what is in ~/.bb ----------------------------------------------------
 
-// bbSkip says which parts of ~/.bb never sync: bb.db (Litestream has it),
-// per-box runtime state, and SQLite sidecars (we copy dbs via backup).
+// bbSkip says which parts of ~/.bb never sync via plain file mirroring:
+// bb.db (synced as 64 KB blocks), per-box runtime state, and SQLite sidecars.
 func bbSkip(rel string) bool {
 	top, rest, _ := strings.Cut(rel, "/")
 	if rest == "" { // top-level entry
@@ -197,12 +208,9 @@ func (s *Syncer) collect() ([]item, []string, error) {
 
 // --- reading items -------------------------------------------------------
 
-// source opens the bytes an item stands for. SQLite files and Devin
-// sessions are first written to a temp file: a live database must be copied
-// through SQLite, never read off disk.
-func (s *Syncer) source(it item) (io.ReadCloser, error) {
+func (s *Syncer) openSource(it item) (io.ReadCloser, error) {
 	switch it.kind {
-	case kindPlain:
+	case kindPlain, kindAppend:
 		return os.Open(it.abs)
 	case kindSQLite:
 		tmp := s.tmp()
@@ -210,19 +218,6 @@ func (s *Syncer) source(it item) (io.ReadCloser, error) {
 			os.Remove(tmp)
 			return nil, err
 		}
-		return tempFile(tmp)
-	case kindDevin:
-		tmp := s.tmp()
-		f, err := os.Create(tmp)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.exportDevin(it.abs, f); err != nil {
-			f.Close()
-			os.Remove(tmp)
-			return nil, err
-		}
-		f.Close()
 		return tempFile(tmp)
 	}
 	return nil, fmt.Errorf("no source for %s", it.kind)
@@ -279,29 +274,18 @@ func backupSQLite(src, dst string) error {
 	})
 }
 
-// hashItem returns the item's sha256 and size, from cache when the
-// fingerprint is unchanged.
-func (s *Syncer) hashItem(it item) (string, int64, error) {
-	if it.kind == kindLink {
-		sum := sha256.Sum256([]byte(it.link))
-		return hex.EncodeToString(sum[:]), 0, nil
-	}
-	if c, ok := s.cache[it.rel]; ok && c.FP == it.fp {
-		return c.SHA, c.Size, nil
-	}
-	r, err := s.source(it)
+func hashFile(path string) (string, int64, error) {
+	f, err := os.Open(path)
 	if err != nil {
 		return "", 0, err
 	}
-	defer r.Close()
+	defer f.Close()
 	h := sha256.New()
-	n, err := io.Copy(h, r)
+	n, err := io.Copy(h, f)
 	if err != nil {
 		return "", 0, err
 	}
-	sha := hex.EncodeToString(h.Sum(nil))
-	s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: sha, Size: n}
-	return sha, n, nil
+	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
 
 // --- the upload pass -----------------------------------------------------
@@ -341,150 +325,460 @@ func sessionKeep(missing []string) func(string) bool {
 	}
 }
 
-// Upload makes the bucket match this box. remote is the manifest we last
-// wrote (or read); etag fences the manifest write so a box that lost the
-// lease cannot replace the new owner's manifest. check runs between files so
-// a long pass still renews the lease and notices a takeover.
+// Upload syncs bb.db (as 64 KB content-addressed blocks), ~/.bb files, and
+// referenced agent sessions into one immutable pack object and atomically
+// advances manifest.json via If-Match.
 func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epoch int64, check func() error) (int, error) {
+	if remote.Files == nil {
+		remote.Files = map[string]Entry{}
+	}
+	seq := remote.PackSeq + 1
+	pk := packKey(epoch, seq)
+	known := collectKnownBlobs(remote, s.bbRecipe)
+	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), known)
+	defer pw.Abort()
+
+	// 1. bb.db 64 KB block diff.
+	bbManifest, bbChanged, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
+	if err != nil {
+		return 0, fmt.Errorf("sync bb.db: %w", err)
+	}
+
+	// 2. ~/.bb files + referenced agent sessions (single-pass read + pack).
 	items, missing, err := s.collect()
 	if err != nil {
 		return 0, err
 	}
-	local := map[string]Entry{}
-	byRel := map[string]item{}
+	next := make(map[string]Entry, len(remote.Files))
+	for k, v := range remote.Files {
+		next[k] = v
+	}
+	present := make(map[string]bool, len(items))
 	failed := map[string]bool{}
+	changedFiles := 0
+	var cerr error
+
 	for _, it := range items {
-		// Hashing a big first pass takes a while; keep the lease fresh.
-		if err := check(); err != nil {
-			return 0, err
+		if cerr = check(); cerr != nil {
+			break
 		}
-		sha, size, err := s.hashItem(it)
+		present[it.rel] = true
+		old, hasOld := remote.Files[it.rel]
+		ce, hasCache := s.cache[it.rel]
+
+		// Fast path: fingerprint unchanged and remote already has this entry
+		// with matching metadata.
+		if hasOld && hasCache && ce.FP == it.fp && old.Kind == it.kind && old.Mode == it.mode && old.Link == it.link && entryHasContent(old) {
+			next[it.rel] = old
+			continue
+		}
+
+		e, changed, err := s.packItem(it, old, hasOld, ce, pw)
 		if err != nil {
 			// Files vanish under a live bb all the time, and a busy SQLite
-			// can refuse a backup. Either way retry next pass, and keep the
-			// bucket's copy rather than deleting it over a hiccup.
+			// can refuse a backup. Retry next pass and keep the bucket's copy.
 			s.log.Debug("skip", "path", it.rel, "err", err)
 			failed[it.rel] = true
 			continue
 		}
-		local[it.rel] = Entry{Size: size, MTime: it.mtime, SHA: sha, Mode: it.mode, Kind: it.kind, Link: it.link}
-		byRel[it.rel] = it
-	}
-	keepSession := sessionKeep(missing)
-	put, del := diffManifest(local, remote.Files, func(p string) bool { return failed[p] || keepSession(p) })
-	if len(put) == 0 && len(del) == 0 {
-		s.saveCache()
-		return 0, nil
-	}
-	var garbage []string
-	next := map[string]Entry{}
-	for k, v := range remote.Files {
-		next[k] = v
-	}
-	var cerr error
-	for _, p := range put {
-		if cerr = check(); cerr != nil {
-			break
+		next[it.rel] = e
+		if changed {
+			changedFiles++
 		}
-		e := local[p]
-		if e.Kind != kindLink {
-			if e, err = s.uploadBlob(ctx, byRel[p], e); err != nil {
-				s.log.Warn("upload", "path", p, "err", err)
-				continue
-			}
-		}
-		if old, ok := next[p]; ok && old.Kind != kindLink && old.blob(p) != e.blob(p) {
-			garbage = append(garbage, old.blob(p))
-		}
-		next[p] = e
 	}
+
+	var deleted int
 	if cerr == nil {
-		for _, p := range del {
-			if old := next[p]; old.Kind != kindLink {
-				garbage = append(garbage, old.blob(p))
+		keepSession := sessionKeep(missing)
+		for p := range remote.Files {
+			if !present[p] && !failed[p] && !keepSession(p) {
+				delete(next, p)
+				delete(s.cache, p)
+				deleted++
 			}
-			delete(next, p)
 		}
 	}
-	m := &Manifest{Epoch: epoch, UploadedAt: time.Now().UTC(), Files: next}
+
+	if !bbChanged && changedFiles == 0 && deleted == 0 {
+		s.saveCache()
+		return 0, cerr
+	}
+
+	uploadedKey, uploadedSize, err := pw.Finish(ctx, s.b)
+	if err != nil {
+		return 0, err
+	}
+
+	m := &Manifest{
+		Version:    manifestVersion,
+		Epoch:      epoch,
+		PackSeq:    remote.PackSeq,
+		UploadedAt: time.Now().UTC(),
+		BBDB:       bbManifest,
+		Files:      next,
+		PrevPacks:  remote.PrevPacks,
+	}
+	if uploadedKey != "" {
+		m.PackSeq = seq
+	}
+	// On the first upload of a new epoch, rotate PrevPacks to the prior
+	// tenure's directly referenced packs so one full fallback tenure stays
+	// protected until the next takeover.
+	if remote.Epoch > 0 && remote.Epoch != epoch {
+		m.PrevPacks = directLivePacks(remote)
+	}
+	live := collectLivePacks(m, nil)
+	m.PackSizes = make(map[string]int64, len(remote.PackSizes)+1)
+	for p, sz := range remote.PackSizes {
+		if live[p] {
+			m.PackSizes[p] = sz
+		}
+	}
+	if uploadedKey != "" {
+		m.PackSizes[uploadedKey] = uploadedSize
+	}
+
 	ne, err := s.b.PutJSON(ctx, manifestKey, m, *etag, *etag == "")
 	if err != nil {
 		return 0, fmt.Errorf("write manifest: %w", err)
 	}
 	*remote, *etag = *m, ne
-	for _, g := range garbage {
-		if err := s.b.Delete(ctx, g); err != nil && !errors.Is(err, errNotFound) {
-			s.log.Warn("delete", "key", g, "err", err)
-		}
-	}
 	s.saveCache()
-	s.log.Info("uploaded", "files", len(put), "deleted", len(del))
-	return len(put) + len(del), cerr
+	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "pack", uploadedKey, "pack_bytes", uploadedSize)
+	return bbDirty + changedFiles + deleted, cerr
 }
 
-// uploadBlob streams the item through sha256 and lz4 into a temp file and
-// uploads that, so memory stays flat for big files. The hash recorded is of
-// the bytes actually uploaded, even if the file changed since hashItem.
-func (s *Syncer) uploadBlob(ctx context.Context, it item, e Entry) (Entry, error) {
-	r, err := s.source(it)
-	if err != nil {
-		return e, err
+func entryHasContent(e Entry) bool {
+	switch e.Kind {
+	case kindLink:
+		return true
+	case kindAppend, kindDevin:
+		return len(e.Segments) > 0
+	default:
+		return e.Blob != nil && e.Blob.Pack != ""
 	}
-	defer r.Close()
-	tmp := s.tmp()
-	f, err := os.Create(tmp)
-	if err != nil {
-		return e, err
+}
+
+func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *PackWriter) (Entry, bool, error) {
+	switch it.kind {
+	case kindLink:
+		sum := sha256.Sum256([]byte(it.link))
+		sha := hex.EncodeToString(sum[:])
+		e := Entry{MTime: it.mtime, SHA: sha, Mode: it.mode, Kind: kindLink, Link: it.link}
+		s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: sha}
+		changed := !hasOld || old.Kind != kindLink || old.Link != e.Link
+		return e, changed, nil
+
+	case kindAppend:
+		return s.packAppend(it, old, hasOld, pw)
+
+	case kindDevin:
+		return s.packDevin(it, old, hasOld, ce, pw)
+
+	default: // kindPlain, kindSQLite
+		r, err := s.openSource(it)
+		if err != nil {
+			return Entry{}, false, err
+		}
+		defer r.Close()
+		ref, err := pw.AddReader(r)
+		if err != nil {
+			return Entry{}, false, err
+		}
+		e := Entry{Size: ref.Size, MTime: it.mtime, SHA: ref.SHA, Mode: it.mode, Kind: it.kind, Blob: &ref}
+		s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: ref.SHA, Size: ref.Size}
+		changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || old.Blob == nil
+		return e, changed, nil
 	}
-	defer os.Remove(tmp)
+}
+
+// packAppend uploads only the trailing bytes of an append-only .jsonl file
+// when its prefix still matches old.SHA. Falls back to a single fresh segment
+// on truncation, rewrite, or after maxDeltaSegments.
+func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (Entry, bool, error) {
+	f, err := os.Open(it.abs)
+	if err != nil {
+		return Entry{}, false, err
+	}
 	defer f.Close()
-	h := sha256.New()
-	zw := lz4.NewWriter(f)
-	n, err := io.Copy(io.MultiWriter(h, zw), r)
-	if err == nil {
-		err = zw.Close()
+
+	if hasOld && old.Kind == kindAppend && len(old.Segments) > 0 && len(old.Segments) < maxDeltaSegments && old.Size > 0 && it.size >= old.Size {
+		h := sha256.New()
+		n, err := io.CopyN(h, f, old.Size)
+		if err == nil && n == old.Size && hex.EncodeToString(h.Sum(nil)) == old.SHA {
+			if it.size == old.Size {
+				// Content is identical (only mtime/mode changed).
+				e := old
+				e.MTime, e.Mode = it.mtime, it.mode
+				s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+				return e, e.Mode != old.Mode, nil
+			}
+			// Stream only the appended suffix into pw while updating full SHA.
+			ref, err := pw.AddReader(io.TeeReader(f, h))
+			if err != nil {
+				return Entry{}, false, err
+			}
+			fullSHA := hex.EncodeToString(h.Sum(nil))
+			segs := append(append([]BlobRef(nil), old.Segments...), ref)
+			e := Entry{
+				Size:     old.Size + ref.Size,
+				MTime:    it.mtime,
+				SHA:      fullSHA,
+				Mode:     it.mode,
+				Kind:     kindAppend,
+				Segments: segs,
+			}
+			s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+			return e, true, nil
+		}
+		if _, err := f.Seek(0, io.SeekStart); err != nil {
+			return Entry{}, false, err
+		}
 	}
+
+	ref, err := pw.AddReader(f)
 	if err != nil {
-		return e, err
+		return Entry{}, false, err
 	}
-	e.SHA, e.Size = hex.EncodeToString(h.Sum(nil)), n
-	if it.kind != kindDevin {
-		s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: n}
+	e := Entry{
+		Size:     ref.Size,
+		MTime:    it.mtime,
+		SHA:      ref.SHA,
+		Mode:     it.mode,
+		Kind:     kindAppend,
+		Segments: []BlobRef{ref},
 	}
-	zsize, _ := f.Seek(0, io.SeekEnd)
-	f.Seek(0, io.SeekStart)
-	_, err = s.b.Put(ctx, e.blob(it.rel), f, zsize, "", false)
-	return e, err
+	s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+	changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || len(old.Segments) == 0
+	return e, changed, nil
+}
+
+// packDevin exports either a small incremental delta segment or a fresh full
+// snapshot segment for one Devin session.
+func (s *Syncer) packDevin(it item, old Entry, hasOld bool, ce cacheEnt, pw *PackWriter) (Entry, bool, error) {
+	var prevWM map[string]tableWM
+	canDelta := hasOld && old.Kind == kindDevin && len(old.Segments) > 0 && len(old.Segments) < maxDeltaSegments && len(ce.DevinWM) > 0 && sameSegSHAs(old.Segments, ce.Applied)
+	if canDelta {
+		prevWM = ce.DevinWM
+	}
+
+	var buf bytes.Buffer
+	newWM, mode, err := s.exportDevinDelta(it.abs, prevWM, &buf)
+	if err != nil {
+		return Entry{}, false, err
+	}
+	ref, err := pw.AddBytes(buf.Bytes())
+	if err != nil {
+		return Entry{}, false, err
+	}
+
+	var segs []BlobRef
+	var totalSize int64
+	if mode == "delta" && canDelta {
+		segs = append(append([]BlobRef(nil), old.Segments...), ref)
+		totalSize = old.Size + ref.Size
+	} else {
+		segs = []BlobRef{ref}
+		totalSize = ref.Size
+	}
+	sha := chainSHA(segs)
+	applied := make([]string, len(segs))
+	for i, seg := range segs {
+		applied[i] = seg.SHA
+	}
+	e := Entry{
+		Size:     totalSize,
+		MTime:    it.mtime,
+		SHA:      sha,
+		Kind:     kindDevin,
+		Segments: segs,
+	}
+	s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: sha, Size: totalSize, Applied: applied, DevinWM: newWM}
+	changed := !hasOld || old.SHA != e.SHA || old.Kind != kindDevin || len(old.Segments) != len(segs)
+	return e, changed, nil
+}
+
+func chainSHA(segs []BlobRef) string {
+	h := sha256.New()
+	for _, seg := range segs {
+		h.Write([]byte(seg.SHA))
+		h.Write([]byte{';'})
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func sameSegSHAs(segs []BlobRef, applied []string) bool {
+	if len(segs) != len(applied) {
+		return false
+	}
+	for i := range segs {
+		if segs[i].SHA != applied[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func prefixSegMatch(segs []BlobRef, applied []string) int {
+	if len(applied) == 0 || len(applied) > len(segs) {
+		return 0
+	}
+	for i := range applied {
+		if segs[i].SHA != applied[i] {
+			return 0
+		}
+	}
+	return len(applied)
 }
 
 // --- restore -------------------------------------------------------------
 
-// Apply makes this box match the manifest: changed files are downloaded and
-// verified, Devin sessions imported, and files in ~/.bb that the manifest
-// does not list are removed. Agent session files elsewhere are only ever
-// added or replaced, so this box's own sessions survive.
+type restorePlan struct {
+	rel          string
+	abs          string
+	e            Entry
+	matchedSegs  int   // for kindAppend / kindDevin
+	matchedBytes int64 // for kindAppend
+	refStart     int   // start index in batch refs
+	refCount     int
+}
+
+// Apply makes this box match the manifest: bb.db is patched incrementally via
+// 64 KB blocks, then files and sessions are restored.
 func (s *Syncer) Apply(ctx context.Context, m *Manifest) error {
+	if m.BBDB != nil {
+		dl, tot, err := s.restoreBBDB(ctx, m.BBDB)
+		if err != nil {
+			return err
+		}
+		s.log.Info("restored bb.db", "downloaded_blocks", dl, "total_blocks", tot)
+	}
+	return s.ApplyFiles(ctx, m)
+}
+
+// ApplyFiles restores ~/.bb files and referenced agent sessions in parallel
+// via coalesced Range GETs, applies Devin deltas in transactions, and removes
+// files in ~/.bb absent from the manifest.
+func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
+
 	paths := make([]string, 0, len(m.Files))
 	for p := range m.Files {
 		paths = append(paths, p)
 	}
 	sort.Strings(paths)
-	var n, failed int
+
+	var (
+		plans  []restorePlan
+		refs   []BlobRef
+		n      int
+		failed int
+	)
+
 	for _, p := range paths {
 		e := m.Files[p]
 		if strings.Contains(p, "..") {
 			return fmt.Errorf("manifest path %q escapes home", p)
 		}
-		changed, err := s.applyOne(ctx, p, e)
-		if err != nil {
-			s.log.Error("restore", "path", p, "err", err)
+		abs := filepath.Join(s.home, filepath.FromSlash(p))
+
+		switch e.Kind {
+		case kindLink:
+			if cur, err := os.Readlink(abs); err == nil && cur == e.Link {
+				continue
+			}
+			os.MkdirAll(filepath.Dir(abs), 0o755)
+			os.Remove(abs)
+			if err := os.Symlink(e.Link, abs); err != nil {
+				s.log.Error("restore", "path", p, "err", err)
+				failed++
+				continue
+			}
+			n++
+
+		case kindDevin:
+			c := s.cache[p]
+			matched := prefixSegMatch(e.Segments, c.Applied)
+			if matched == len(e.Segments) && matched > 0 {
+				continue
+			}
+			start := len(refs)
+			refs = append(refs, e.Segments[matched:]...)
+			plans = append(plans, restorePlan{
+				rel: p, abs: abs, e: e,
+				matchedSegs: matched, refStart: start, refCount: len(e.Segments) - matched,
+			})
+
+		case kindAppend:
+			fp := statFP(abs)
+			if c, ok := s.cache[p]; ok && c.FP == fp && c.SHA == e.SHA {
+				continue
+			}
+			matched, matchedBytes := matchAppendPrefix(abs, e.Segments)
+			if matched == len(e.Segments) && matchedBytes == e.Size {
+				if e.Mode != 0 {
+					os.Chmod(abs, fs.FileMode(e.Mode))
+				}
+				s.cache[p] = cacheEnt{FP: statFP(abs), SHA: e.SHA, Size: e.Size}
+				continue
+			}
+			start := len(refs)
+			refs = append(refs, e.Segments[matched:]...)
+			plans = append(plans, restorePlan{
+				rel: p, abs: abs, e: e,
+				matchedSegs: matched, matchedBytes: matchedBytes,
+				refStart: start, refCount: len(e.Segments) - matched,
+			})
+
+		default: // kindPlain, kindSQLite
+			fp := statFP(abs)
+			if e.Kind == kindSQLite {
+				fp += "|" + statFP(abs+"-wal")
+			}
+			if c, ok := s.cache[p]; ok && c.FP == fp && c.SHA == e.SHA {
+				continue
+			}
+			if e.Kind == kindPlain {
+				if sha, _, err := hashFile(abs); err == nil && sha == e.SHA {
+					if e.Mode != 0 {
+						os.Chmod(abs, fs.FileMode(e.Mode))
+					}
+					s.cache[p] = cacheEnt{FP: statFP(abs), SHA: e.SHA, Size: e.Size}
+					continue
+				}
+			}
+			if e.Blob == nil {
+				s.log.Error("restore", "path", p, "err", "missing blob ref")
+				failed++
+				continue
+			}
+			start := len(refs)
+			refs = append(refs, *e.Blob)
+			plans = append(plans, restorePlan{
+				rel: p, abs: abs, e: e, refStart: start, refCount: 1,
+			})
+		}
+	}
+
+	// Fetch all needed blobs/segments across packs in parallel.
+	blobs := make([][]byte, len(refs))
+	if len(refs) > 0 {
+		if err := FetchBlobs(ctx, s.b, refs, packWorkers, func(i int, raw []byte) error {
+			blobs[i] = raw
+			return nil
+		}); err != nil {
+			return fmt.Errorf("fetch blobs: %w", err)
+		}
+	}
+
+	for _, pl := range plans {
+		if err := s.applyPlan(pl, blobs[pl.refStart:pl.refStart+pl.refCount]); err != nil {
+			s.log.Error("restore", "path", pl.rel, "err", err)
 			failed++
 			continue
 		}
-		if changed {
-			n++
-		}
+		n++
 	}
+
 	// Remove ~/.bb files the owner no longer has.
 	var removed int
 	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb")) {
@@ -507,108 +801,140 @@ func (s *Syncer) Apply(ctx context.Context, m *Manifest) error {
 	return nil
 }
 
-func (s *Syncer) applyOne(ctx context.Context, rel string, e Entry) (bool, error) {
-	abs := filepath.Join(s.home, filepath.FromSlash(rel))
-	switch e.Kind {
-	case kindLink:
-		if cur, err := os.Readlink(abs); err == nil && cur == e.Link {
-			return false, nil
-		}
-		os.MkdirAll(filepath.Dir(abs), 0o755)
-		os.Remove(abs)
-		return true, os.Symlink(e.Link, abs)
-	case kindDevin:
-		id := strings.TrimSuffix(strings.TrimPrefix(rel, "@devin/"), ".jsonl")
-		if c, ok := s.cache[rel]; ok && c.SHA == e.SHA {
-			return false, nil
-		}
-		tmp, err := s.download(ctx, rel, e, filepath.Join(s.state, "tmp"))
-		if err != nil {
-			return false, err
-		}
-		defer os.Remove(tmp)
-		f, err := os.Open(tmp)
-		if err != nil {
-			return false, err
-		}
-		defer f.Close()
-		if err := s.importDevin(id, f); err != nil {
-			return false, err
-		}
-		// Record the bundle hash so the next take skips it. The probe
-		// fingerprint is recomputed on the first upload pass.
-		s.cache[rel] = cacheEnt{SHA: e.SHA, Size: e.Size}
-		return true, nil
-	}
-	fp := statFP(abs)
-	if e.Kind == kindSQLite {
-		fp += "|" + statFP(abs+"-wal")
-	}
-	if c, ok := s.cache[rel]; ok && c.FP == fp && c.SHA == e.SHA {
-		return false, nil
-	}
-	if e.Kind == kindPlain {
-		if sha, _, err := s.hashItem(item{rel: rel, abs: abs, fp: fp}); err == nil && sha == e.SHA {
-			os.Chmod(abs, fs.FileMode(e.Mode))
-			return false, nil
-		}
-	}
-	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
-		return false, err
-	}
-	tmp, err := s.download(ctx, rel, e, filepath.Dir(abs))
+func matchAppendPrefix(abs string, segs []BlobRef) (matched int, matchedBytes int64) {
+	f, err := os.Open(abs)
 	if err != nil {
-		return false, err
+		return 0, 0
 	}
-	if e.Mode != 0 {
-		os.Chmod(tmp, fs.FileMode(e.Mode))
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, 0
 	}
-	if e.MTime != 0 {
-		t := time.Unix(0, e.MTime)
-		os.Chtimes(tmp, t, t)
+	for _, seg := range segs {
+		if matchedBytes+seg.Size > fi.Size() {
+			break
+		}
+		h := sha256.New()
+		n, err := io.CopyN(h, f, seg.Size)
+		if err != nil || n != seg.Size || hex.EncodeToString(h.Sum(nil)) != seg.SHA {
+			break
+		}
+		matched++
+		matchedBytes += seg.Size
 	}
-	if e.Kind == kindSQLite {
-		// A leftover WAL from this box's older copy would be replayed
-		// into the new file and corrupt it.
-		os.Remove(abs + "-wal")
-		os.Remove(abs + "-shm")
-	}
-	if err := os.Rename(tmp, abs); err != nil {
-		os.Remove(tmp)
-		return false, err
-	}
-	fp = statFP(abs)
-	if e.Kind == kindSQLite {
-		fp += "|" + statFP(abs+"-wal")
-	}
-	s.cache[rel] = cacheEnt{FP: fp, SHA: e.SHA, Size: e.Size}
-	return true, nil
+	return matched, matchedBytes
 }
 
-// download fetches a blob into dir, checking it against the manifest hash so
-// a torn or foreign upload is caught here and not inside bb.
-func (s *Syncer) download(ctx context.Context, rel string, e Entry, dir string) (string, error) {
-	os.MkdirAll(dir, 0o700)
-	body, _, err := s.b.Open(ctx, e.blob(rel))
-	if err != nil {
-		return "", err
+func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
+	e := pl.e
+	switch e.Kind {
+	case kindDevin:
+		id := strings.TrimSuffix(strings.TrimPrefix(pl.rel, "@devin/"), ".jsonl")
+		wm, err := s.importDevinSegments(id, data)
+		if err != nil {
+			return err
+		}
+		applied := make([]string, len(e.Segments))
+		for i, seg := range e.Segments {
+			applied[i] = seg.SHA
+		}
+		s.cache[pl.rel] = cacheEnt{SHA: e.SHA, Size: e.Size, Applied: applied, DevinWM: wm}
+		return nil
+
+	case kindAppend:
+		if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		cleanup := true
+		defer func() {
+			if cleanup {
+				f.Close()
+				os.Remove(tmp)
+			}
+		}()
+		h := sha256.New()
+		if pl.matchedBytes > 0 {
+			src, err := os.Open(pl.abs)
+			if err != nil {
+				return err
+			}
+			_, cerr := io.CopyN(io.MultiWriter(f, h), src, pl.matchedBytes)
+			src.Close()
+			if cerr != nil {
+				return cerr
+			}
+		}
+		for _, seg := range data {
+			if _, err := io.MultiWriter(f, h).Write(seg); err != nil {
+				return err
+			}
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if e.SHA != "" && hex.EncodeToString(h.Sum(nil)) != e.SHA {
+			return fmt.Errorf("reassembled hash mismatch for %s", pl.rel)
+		}
+		if e.Mode != 0 {
+			os.Chmod(tmp, fs.FileMode(e.Mode))
+		}
+		if e.MTime != 0 {
+			t := time.Unix(0, e.MTime)
+			os.Chtimes(tmp, t, t)
+		}
+		if err := os.Rename(tmp, pl.abs); err != nil {
+			return err
+		}
+		cleanup = false
+		s.cache[pl.rel] = cacheEnt{FP: statFP(pl.abs), SHA: e.SHA, Size: e.Size}
+		return nil
+
+	default: // kindPlain, kindSQLite
+		if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
+		if err != nil {
+			return err
+		}
+		tmp := f.Name()
+		if _, err := f.Write(data[0]); err != nil {
+			f.Close()
+			os.Remove(tmp)
+			return err
+		}
+		if err := f.Close(); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		if e.Mode != 0 {
+			os.Chmod(tmp, fs.FileMode(e.Mode))
+		}
+		if e.MTime != 0 {
+			t := time.Unix(0, e.MTime)
+			os.Chtimes(tmp, t, t)
+		}
+		if e.Kind == kindSQLite {
+			// A leftover WAL from this box's older copy would be replayed
+			// into the new file and corrupt it.
+			os.Remove(pl.abs + "-wal")
+			os.Remove(pl.abs + "-shm")
+		}
+		if err := os.Rename(tmp, pl.abs); err != nil {
+			os.Remove(tmp)
+			return err
+		}
+		fp := statFP(pl.abs)
+		if e.Kind == kindSQLite {
+			fp += "|" + statFP(pl.abs+"-wal")
+		}
+		s.cache[pl.rel] = cacheEnt{FP: fp, SHA: e.SHA, Size: e.Size}
+		return nil
 	}
-	defer body.Close()
-	f, err := os.CreateTemp(dir, ".*.bbd-tmp")
-	if err != nil {
-		return "", err
-	}
-	h := sha256.New()
-	_, err = io.Copy(io.MultiWriter(f, h), lz4.NewReader(body))
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
-	if err == nil && hex.EncodeToString(h.Sum(nil)) != e.SHA {
-		err = fmt.Errorf("hash mismatch")
-	}
-	if err != nil {
-		os.Remove(f.Name())
-		return "", err
-	}
-	return f.Name(), nil
 }

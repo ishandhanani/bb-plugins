@@ -7,11 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"strconv"
-	"strings"
 	"time"
-
-	"github.com/benbjohnson/litestream"
 )
 
 const leaseKey = "lease.json"
@@ -24,10 +20,7 @@ type Daemon struct {
 	sy  *Syncer
 	log *slog.Logger
 
-	// Litestream, in process, only while we own the lease.
-	store *litestream.Store
-	ldb   *litestream.DB
-
+	owned bool
 	lease *Lease
 	etag  string
 
@@ -35,6 +28,7 @@ type Daemon struct {
 	metag     string
 	lastRenew time.Time
 	lastPass  time.Time
+	lastGC    time.Time
 	uploadAt  time.Time
 }
 
@@ -51,98 +45,6 @@ func (d *Daemon) getLease(ctx context.Context) (*Lease, string, error) {
 		return nil, "", err
 	}
 	return &l, etag, nil
-}
-
-// --- Litestream ----------------------------------------------------------
-
-// litestreamLog keeps Litestream quiet unless something is wrong.
-func (d *Daemon) litestreamLog() *slog.Logger {
-	return slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: d.cfg.LitestreamLevel}))
-}
-
-// metaDir is Litestream's local bookkeeping for one tenure. It is per epoch
-// so a new tenure never resumes positions that belong to an old replica.
-func (d *Daemon) metaDir(rel string) string {
-	return filepath.Join(d.cfg.State, "litestream", strings.ReplaceAll(rel, "/", "_"))
-}
-
-func (d *Daemon) startReplication(ctx context.Context, rel string) error {
-	if d.store != nil {
-		return nil
-	}
-	ll := d.litestreamLog()
-	db := litestream.NewDB(d.bbDB())
-	db.SetMetaPath(d.metaDir(rel))
-	// No blocking TRUNCATE checkpoints from Litestream. After bb's VACUUM
-	// the WAL is as big as bb.db, and checkpointing that under the write
-	// lock takes longer than bb's 5 s busy_timeout, so bb's own writes
-	// fail with SQLITE_BUSY (seen in e2e/litestream.sh). PASSIVE
-	// checkpoints, Litestream's and bb's, still let the WAL be reused.
-	db.TruncatePageN = -1
-	client := d.b.replica(rel)
-	client.SetLogger(ll)
-	db.Replica = litestream.NewReplicaWithClient(db, client)
-	store := litestream.NewStore([]*litestream.DB{db}, litestream.DefaultCompactionLevels)
-	store.Logger = ll
-	db.SetLogger(ll)
-	if err := store.Open(ctx); err != nil {
-		return fmt.Errorf("litestream: %w", err)
-	}
-	d.store, d.ldb = store, db
-	d.log.Info("replicating bb.db", "to", rel)
-	return nil
-}
-
-// stopReplication closes Litestream. With sync it flushes to the replica
-// first; without, it is a box that lost the lease and must not upload.
-func (d *Daemon) stopReplication(sync bool) error {
-	if d.store == nil {
-		return nil
-	}
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-	defer cancel()
-	if !sync {
-		cancel() // Close's final sync fails at once on a dead context.
-	}
-	err := d.store.Close(ctx)
-	d.store, d.ldb = nil, nil
-	if !sync {
-		return nil
-	}
-	return err
-}
-
-// restoreDB pulls bb.db from a replica into place. bb must be stopped.
-func (d *Daemon) restoreDB(ctx context.Context, rel string) error {
-	dst := d.bbDB()
-	out := dst + ".bbd-restore"
-	for _, p := range []string{out, out + "-wal", out + "-shm", out + "-txid"} {
-		os.Remove(p)
-	}
-	client := d.b.replica(rel)
-	client.SetLogger(d.litestreamLog())
-	if err := client.Init(ctx); err != nil {
-		return err
-	}
-	r := litestream.NewReplicaWithClient(nil, client)
-	opt := litestream.NewRestoreOptions()
-	opt.OutputPath = out
-	opt.IntegrityCheck = litestream.IntegrityCheckQuick
-	if err := r.Restore(ctx, opt); err != nil {
-		return fmt.Errorf("litestream restore %s: %w", rel, err)
-	}
-	os.MkdirAll(filepath.Dir(dst), 0o755)
-	// The old WAL belongs to the old file; replaying it onto the restored
-	// one would corrupt it.
-	os.Remove(dst + "-wal")
-	os.Remove(dst + "-shm")
-	if err := os.Rename(out, dst); err != nil {
-		return err
-	}
-	os.Remove(out + "-txid")
-	// Any older tenure's Litestream bookkeeping is now meaningless.
-	os.RemoveAll(filepath.Join(d.cfg.State, "litestream"))
-	return nil
 }
 
 // --- owner duties --------------------------------------------------------
@@ -162,8 +64,8 @@ func (d *Daemon) renew(ctx context.Context) error {
 	return nil
 }
 
-// check runs between files in a long upload pass: it keeps the lease
-// fresh and stops the pass the moment the lease is not plainly ours.
+// check runs between items in a long upload pass: it keeps the lease fresh
+// and stops the pass the moment the lease is not plainly ours.
 func (d *Daemon) check(ctx context.Context, want action) func() error {
 	return func() error {
 		if time.Since(d.lastRenew) < d.cfg.Renew {
@@ -218,6 +120,25 @@ func (d *Daemon) uploadPass(ctx context.Context, check func() error) error {
 	return err
 }
 
+func (d *Daemon) maintainPacks(ctx context.Context) {
+	if d.manifest == nil {
+		return
+	}
+	if _, err := d.sy.compactPacks(ctx, d.manifest, &d.metag, d.lease.Epoch, d.sy.bbRecipe); err != nil {
+		d.log.Warn("compact packs", "err", err)
+		if errors.Is(err, errPrecondition) {
+			d.manifest = nil
+			return
+		}
+	}
+	if n, err := prunePacks(ctx, d.b, d.manifest, 5*time.Minute); err != nil {
+		d.log.Warn("prune packs", "err", err)
+	} else if n > 0 {
+		d.log.Info("pruned packs", "deleted", n)
+	}
+	d.lastGC = time.Now()
+}
+
 // release hands the lease to the box that asked. Each step is safe to
 // repeat, so a failure just means the next tick tries again.
 func (d *Daemon) release(ctx context.Context) error {
@@ -226,19 +147,8 @@ func (d *Daemon) release(ctx context.Context) error {
 	if err := d.cfg.stopBB(); err != nil {
 		return err
 	}
-	// Opening Litestream here also covers a daemon restarted mid-release:
-	// it picks up from its bookkeeping and ships what is left.
-	if err := d.startReplication(ctx, d.lease.Replica); err != nil {
-		return err
-	}
-	if err := d.ldb.SyncAndWait(ctx); err != nil {
-		return fmt.Errorf("final bb.db sync: %w", err)
-	}
 	if err := d.uploadPass(ctx, d.check(ctx, actRelease)); err != nil {
 		return fmt.Errorf("final upload: %w", err)
-	}
-	if err := d.stopReplication(true); err != nil {
-		return fmt.Errorf("stop litestream: %w", err)
 	}
 	nl := *d.lease
 	nl.State, nl.ReleasedTo, nl.TakeoverBy, nl.TakeoverAt = stateReleased, to, "", time.Time{}
@@ -252,6 +162,7 @@ func (d *Daemon) release(ctx context.Context) error {
 	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch}); err != nil {
 		return err
 	}
+	d.owned = false
 	d.manifest = nil
 	d.log.Info("released", "to", to, "epoch", nl.Epoch)
 	return nil
@@ -265,7 +176,7 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	l, etag, err := d.getLease(ctx)
 	if err != nil && !errors.Is(err, errNotFound) {
 		d.log.Warn("read lease", "err", err)
-		if d.store != nil {
+		if d.owned {
 			return d.cfg.Renew
 		}
 		return d.cfg.Poll
@@ -275,7 +186,7 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	}
 	switch a := decide(l, d.cfg.Host, loc); a {
 	case actIdle:
-		d.stopReplication(false)
+		d.owned = false
 		if loadLocal(d.cfg.State) != loc {
 			return 0 // a take just finished; look again
 		}
@@ -293,7 +204,7 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		if err := d.cfg.stopBB(); err != nil {
 			d.log.Error("stop bb", "err", err)
 		}
-		d.stopReplication(false)
+		d.owned = false
 		saveLocal(d.cfg.State, Local{Epoch: loc.Epoch, Lost: a == actLost})
 		d.manifest = nil
 		return d.cfg.Poll
@@ -308,13 +219,12 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	}
 	// actOwn
 	d.lease, d.etag = l, etag
-	if d.store == nil {
+	if !d.owned {
 		// A new tenure: `take` just rewrote the hash cache on disk, so
 		// drop ours and read the manifest fresh.
 		d.sy, d.manifest = newSyncer(d.cfg.Home, d.cfg.State, d.b, d.log), nil
-	}
-	if err := d.startReplication(ctx, l.Replica); err != nil {
-		d.log.Error("start replication", "err", err)
+		d.owned = true
+		d.lastGC = time.Now()
 	}
 	if !d.cfg.bbActive() {
 		d.log.Info("owner; starting bb-app", "epoch", l.Epoch)
@@ -336,6 +246,9 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 				return 0
 			}
 		}
+	}
+	if time.Since(d.lastGC) >= time.Hour {
+		d.maintainPacks(ctx)
 	}
 	return d.cfg.Renew
 }
@@ -360,16 +273,15 @@ func (d *Daemon) Run(ctx context.Context) error {
 	for {
 		wait := d.tick(ctx)
 		// While idle, also wake when `take` rewrites local state, so the
-		// new owner starts replicating within a couple of seconds.
+		// new owner starts syncing within a couple of seconds.
 		before := statFP(statePath)
 		for end := time.Now().Add(wait); time.Now().Before(end); {
 			step := min(2*time.Second, time.Until(end))
 			select {
 			case <-ctx.Done():
 				d.log.Info("shutting down")
-				// Flush Litestream but leave bb alone: restarting bbd
-				// must not take bb down with it.
-				return d.stopReplication(true)
+				// Leave bb alone: restarting bbd must not take bb down.
+				return nil
 			case <-time.After(step):
 			}
 			if statFP(statePath) != before {
@@ -451,15 +363,16 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		if err := d.cfg.stopBB(); err != nil {
 			return err
 		}
-		fmt.Println("restoring bb.db from", l.Replica)
-		if err := d.restoreDB(ctx, l.Replica); err != nil {
-			return err
-		}
 		if err := d.loadManifest(ctx); err != nil {
 			return err
 		}
+		dl, tot, err := d.sy.restoreBBDB(ctx, d.manifest.BBDB)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("restored bb.db (%d/%d blocks downloaded)\n", dl, tot)
 		fmt.Printf("restoring %d files and sessions\n", len(d.manifest.Files))
-		if err := d.sy.Apply(ctx, d.manifest); err != nil && !force {
+		if err := d.sy.ApplyFiles(ctx, d.manifest); err != nil && !force {
 			return fmt.Errorf("%w; nothing taken, bb-app left stopped (use --force to take anyway)", err)
 		}
 
@@ -468,7 +381,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		// it finished releasing after we gave up on it), what we restored
 		// may be older than what it uploaded, so restore again.
 		nl = nextLease(l, me, ver, time.Now().UTC())
-		_, err := d.b.PutJSON(ctx, leaseKey, nl, etag, false)
+		_, err = d.b.PutJSON(ctx, leaseKey, nl, etag, false)
 		if err == nil {
 			break
 		}
@@ -490,7 +403,9 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	if err := d.cfg.startBB(); err != nil {
 		return err
 	}
-	d.pruneReplicas(ctx, epoch)
+	if _, err := prunePacks(ctx, d.b, d.manifest, 5*time.Minute); err != nil {
+		d.log.Warn("prune packs", "err", err)
+	}
 	return nil
 }
 
@@ -503,26 +418,6 @@ func (d *Daemon) withdraw(ctx context.Context, epoch int64) {
 	}
 	l.TakeoverBy, l.TakeoverAt = "", time.Time{}
 	d.b.PutJSON(ctx, leaseKey, l, etag, false)
-}
-
-// pruneReplicas drops Litestream replicas older than the one we restored
-// from. That one stays until the next take, as a fallback.
-func (d *Daemon) pruneReplicas(ctx context.Context, keepFrom int64) {
-	keys, err := d.b.List(ctx, "litestream/")
-	if err != nil {
-		return
-	}
-	seen := map[int64]bool{}
-	for _, k := range keys {
-		e, _, _ := strings.Cut(strings.TrimPrefix(k, "litestream/e"), "/")
-		n, err := strconv.ParseInt(e, 10, 64)
-		if err == nil && n < keepFrom && !seen[n] {
-			seen[n] = true
-			if err := d.b.DeletePrefix(ctx, replicaPath(n)); err != nil {
-				d.log.Warn("prune replica", "epoch", n, "err", err)
-			}
-		}
-	}
 }
 
 func (d *Daemon) Init(ctx context.Context) error {
@@ -538,19 +433,9 @@ func (d *Daemon) Init(ctx context.Context) error {
 	if _, err := os.Stat(d.bbDB()); err != nil {
 		return fmt.Errorf("no bb.db here: %w", err)
 	}
-	l := &Lease{Owner: d.cfg.Host, Epoch: 1, State: stateHeld, BBVersion: ver, Replica: replicaPath(1)}
+	l := &Lease{Owner: d.cfg.Host, Epoch: 1, State: stateHeld, BBVersion: ver}
 	d.lease = l
-	fmt.Println("uploading bb.db snapshot")
-	if err := d.startReplication(ctx, l.Replica); err != nil {
-		return err
-	}
-	if err := d.ldb.SyncAndWait(ctx); err != nil {
-		return err
-	}
-	if err := d.stopReplication(true); err != nil {
-		return err
-	}
-	fmt.Println("uploading files and sessions")
+	fmt.Println("uploading bb.db, files, and sessions")
 	// No lease exists yet, so there is nothing to renew mid-pass.
 	if err := d.uploadPass(ctx, func() error { return nil }); err != nil {
 		return err
@@ -590,7 +475,13 @@ func (d *Daemon) Status(ctx context.Context) error {
 		fmt.Printf("last renew:   %s\n", age(l.RenewedAt))
 		fmt.Printf("bb version:   %s (this box: %s)\n", l.BBVersion, ver)
 		fmt.Printf("last upload:  %s\n", age(l.LastUploadAt))
-		fmt.Printf("db replica:   %s\n", l.Replica)
+		if d.loadManifest(ctx) == nil && d.manifest != nil {
+			var total int64
+			for _, sz := range d.manifest.PackSizes {
+				total += sz
+			}
+			fmt.Printf("packs:        %d (%.1f MB)\n", len(d.manifest.PackSizes), float64(total)/(1024*1024))
+		}
 		if l.TakeoverBy != "" {
 			fmt.Printf("takeover:     requested by %s %s\n", l.TakeoverBy, age(l.TakeoverAt))
 		}
