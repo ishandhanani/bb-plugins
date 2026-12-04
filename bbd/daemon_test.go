@@ -333,3 +333,50 @@ func TestForcedTakeAndRestoreErrors(t *testing.T) {
 		}
 	})
 }
+
+// The final pass before a release runs with bb-app stopped. If it cannot
+// read an item, releasing would hand the taker the bucket's older copy, and
+// on take-back that copy would replace the newer file here.
+func TestReleaseWaitsForUnreadItems(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads unreadable files")
+	}
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	locked := filepath.Join(a.cfg.Home, ".bb", "locked.txt")
+	mustWrite(t, locked, "newer than the bucket")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := *a.lease
+	asked.TakeoverBy, asked.TakeoverAt = "b", time.Now().UTC()
+	if _, err := a.putLease(ctx, &asked, a.etag, false); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(ctx)
+	l, _, _ := a.getLease(ctx)
+	if l.State != stateHeld || l.Owner != "a" {
+		t.Fatalf("released with an item unread: %+v", l)
+	}
+
+	os.Chmod(locked, 0o644)
+	a.tick(ctx)
+	if l, _, _ = a.getLease(ctx); l.State != stateReleased || l.ReleasedTo != "b" {
+		t.Fatalf("not released once the item could be read: %+v", l)
+	}
+	if e, ok := a.manifestInBucket(t).Files[".bb/locked.txt"]; !ok || e.Blob == nil {
+		t.Fatal("the released manifest lacks the item")
+	}
+}
+
+func (d *Daemon) manifestInBucket(t *testing.T) *Manifest {
+	t.Helper()
+	var m Manifest
+	if _, err := d.b.GetJSON(context.Background(), manifestKey, &m); err != nil {
+		t.Fatal(err)
+	}
+	return &m
+}

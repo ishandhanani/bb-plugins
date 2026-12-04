@@ -198,6 +198,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 		dv, derr := s.devinItems(ids, found)
 		if derr != nil {
 			s.log.Warn("devin sessions skipped", "err", derr)
+			s.failed = append(s.failed, "devin sessions: "+derr.Error())
 		}
 		items = append(items, dv...)
 	}

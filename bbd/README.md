@@ -35,7 +35,9 @@ The owner's daemon:
   never replace the new owner's manifest) and periodically compacts sparse
   packs and prunes packs older than the previous tenure;
 - on a takeover request: stops bb-app, runs one final upload pass, and marks
-  the lease released to the requester.
+  the lease released to the requester. If that pass could not read an item
+  (the owner's log names it), the owner keeps the lease and tries again on
+  its next tick, so a release never hands over an older copy.
 
 Every other daemon keeps bb-app stopped and polls every 30 s. If a daemon
 finds that the lease it thought it held now has another owner or epoch, it

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -241,6 +242,12 @@ func (d *Daemon) release(ctx context.Context) error {
 	if err := d.uploadPass(ctx, actRelease); err != nil {
 		return fmt.Errorf("final upload: %w", err)
 	}
+	// bb-app is stopped, so nothing is in flux: an item the pass could not
+	// read is a newer copy the taker would not get. Keep the lease and let
+	// the next tick try again.
+	if f := d.sy.failed; len(f) > 0 {
+		return fmt.Errorf("final upload could not read %d items (%s)", len(f), strings.Join(f[:min(len(f), 3)], "; "))
+	}
 	nl := *d.lease
 	nl.State, nl.ReleasedTo, nl.TakeoverBy, nl.TakeoverAt = stateReleased, to, "", time.Time{}
 	nl.RenewedAt = time.Now().UTC()
@@ -463,7 +470,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 				break
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("%s did not release within %s; it may be busy uploading. Retry, or use --force if it is gone", l.Owner, d.cfg.TakeWait)
+				return fmt.Errorf("%s did not release within %s; it may be busy uploading, or its final upload is failing (see its bbd log). Retry, or use --force if it is gone", l.Owner, d.cfg.TakeWait)
 			}
 			select {
 			case <-ctx.Done():

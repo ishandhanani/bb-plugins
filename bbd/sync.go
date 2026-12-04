@@ -98,6 +98,11 @@ type Syncer struct {
 	bbRecipe *BlockRecipe
 	bbFP     string
 
+	// failed lists what the last Upload could not read. The bucket keeps
+	// its older copy of each, which is right under a live bb and wrong for
+	// the final pass before a release.
+	failed []string
+
 	// packSeq is the highest pack sequence this process has tried to upload.
 	// A pass that failed after its pack PUT (or whose manifest PUT landed
 	// with the response lost) leaves an object under that key, so the next
@@ -352,6 +357,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), known)
 	defer pw.Abort()
 	s.staged = map[string]cacheEnt{}
+	s.failed = nil
 
 	// 1. bb.db 64 KB block diff.
 	bbManifest, bbRecipe, bbFP, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
@@ -396,6 +402,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			// can refuse a backup. Retry next pass and keep the bucket's copy.
 			s.log.Debug("skip", "path", it.rel, "err", err)
 			failed[it.rel] = true
+			s.failed = append(s.failed, it.rel+": "+err.Error())
 			continue
 		}
 		next[it.rel] = e
