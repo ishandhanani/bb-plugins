@@ -957,6 +957,17 @@ func checkManifestPath(p string, files map[string]Entry) error {
 	return nil
 }
 
+// checkManifest runs checkManifestPath over the whole file table. A take
+// calls it before it writes anything, bb.db included.
+func checkManifest(m *Manifest) error {
+	for p := range m.Files {
+		if err := checkManifestPath(p, m.Files); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 type restorePlan struct {
 	rel          string
 	abs          string
@@ -986,10 +997,8 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		failed int
 	)
 
-	for _, p := range paths {
-		if err := checkManifestPath(p, m.Files); err != nil {
-			return err
-		}
+	if err := checkManifest(m); err != nil {
+		return err
 	}
 
 	// Remove ~/.bb files the owner no longer has. This comes before anything

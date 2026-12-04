@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -1079,5 +1080,52 @@ func TestNoPruneAfterFailedCompaction(t *testing.T) {
 		if _, ok := ms.objs["bbd/"+p]; !ok {
 			t.Errorf("%s is named by the bucket's manifest and was pruned", p)
 		}
+	}
+}
+
+// A manifest that names a path outside the synced roots is refused whole,
+// before the take writes anything: not after bb.db has been replaced.
+func TestTakeChecksManifestBeforeBBDB(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "f.txt"), "a file")
+	initOwner(t, a)
+
+	// The bucket's manifest gets one more entry, outside the roots.
+	m := a.manifestInBucket(t)
+	m.Files[".ssh/authorized_keys"] = m.Files[".bb/f.txt"]
+	var all [fileChunkCount]bool
+	for i := range all {
+		all[i] = true
+	}
+	pw := newPackWriter(ctx, b, func() string { return "packs/e1-000900.pack" }, t.TempDir(), nil)
+	chunks, err := packFileChunks(pw, m.Files, nil, &all)
+	if err != nil {
+		t.Fatal(err)
+	}
+	packs, err := pw.Finish()
+	if err != nil {
+		t.Fatal(err)
+	}
+	m.FileChunks = chunks
+	for _, p := range packs {
+		m.PackSizes[p.Key] = p.Size
+	}
+	if _, err := b.PutJSON(ctx, manifestKey, m, manifestETag(t, ms), false); err != nil {
+		t.Fatal(err)
+	}
+
+	bx := newTestBox(t, b, "b")
+	dbPath := filepath.Join(bx.cfg.Home, ".bb", "bb.db")
+	before, err := os.ReadFile(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := bx.Take(ctx, true); err == nil || !strings.Contains(err.Error(), "outside what bbd syncs") {
+		t.Fatalf("take = %v, want the manifest refused for its path", err)
+	}
+	if after, _ := os.ReadFile(dbPath); !bytes.Equal(before, after) {
+		t.Fatal("bb.db was replaced from a manifest that was then refused")
 	}
 }

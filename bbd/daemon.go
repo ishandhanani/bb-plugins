@@ -525,6 +525,11 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		if err := d.loadManifest(ctx); err != nil {
 			return err
 		}
+		// Before bb.db is touched: a manifest that names a path it may
+		// not is refused whole.
+		if err := checkManifest(d.manifest); err != nil {
+			return err
+		}
 		dl, tot, err := d.sy.restoreBBDB(ctx, d.manifest.BBDB)
 		if err != nil {
 			return err
