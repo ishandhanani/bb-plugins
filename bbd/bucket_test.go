@@ -44,7 +44,7 @@ func TestBucketConditional(t *testing.T) {
 	if _, err := put("3", e2, false); err != nil {
 		t.Fatal("update with fresh etag:", err)
 	}
-	if _, _, err := b.Open(ctx, "missing"); !errors.Is(err, errNotFound) {
+	if _, _, _, err := b.open(ctx, "missing"); !errors.Is(err, errNotFound) {
 		t.Fatal("missing key must be errNotFound, got", err)
 	}
 	b.Delete(ctx, "x")

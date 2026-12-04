@@ -139,14 +139,9 @@ func classify(err error) error {
 	return err
 }
 
-func (b *Bucket) Open(ctx context.Context, rel string) (io.ReadCloser, string, error) {
-	r, etag, _, err := b.open(ctx, rel)
-	return r, etag, err
-}
-
-// open also returns the object's age by the bucket's own clock: the Date of
-// the response minus the object's Last-Modified. It is -1 when the bucket
-// did not send both.
+// open returns the object's body, its ETag, and its age by the bucket's own
+// clock: the Date of the response minus the object's Last-Modified. The age
+// is -1 when the bucket did not send both.
 func (b *Bucket) open(ctx context.Context, rel string) (r io.ReadCloser, etag string, age time.Duration, err error) {
 	out, body, err := b.get(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel))})
 	if err != nil {
