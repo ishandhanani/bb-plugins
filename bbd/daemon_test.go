@@ -258,3 +258,78 @@ func TestLeaseFollowsOwnerBBVersion(t *testing.T) {
 		t.Errorf("bb-app: a %s, b %s; want a inactive, b active", bbState(a), bbState(bx))
 	}
 }
+
+// --force is for an owner that will not release. It may go ahead with items
+// that could not be put in place, but not when the files were never fetched:
+// the new owner's first upload would then publish its old tree over the
+// bucket's.
+func TestForcedTakeAndRestoreErrors(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (a, bx *Daemon, ms *memS3) {
+		b, ms := newTestBucket(t)
+		a = newTestBox(t, b, "a")
+		initOwner(t, a)
+		// A second pass, so this file's blob is in a pack of its own.
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "later.txt"), "second pack")
+		if err := a.uploadPass(ctx, actOwn); err != nil {
+			t.Fatal(err)
+		}
+		return a, newTestBox(t, b, "b"), ms
+	}
+	owner := func(t *testing.T, d *Daemon) string {
+		l, _, err := d.getLease(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%s/%d/%s", l.Owner, l.Epoch, l.TakeoverBy)
+	}
+
+	t.Run("fetch failure stops a forced take", func(t *testing.T) {
+		a, bx, ms := setup(t)
+		ms.mu.Lock()
+		delete(ms.objs, "bbd/"+a.manifest.Files[".bb/later.txt"].Blob.Pack)
+		ms.mu.Unlock()
+		if err := bx.Take(ctx, true); err == nil {
+			t.Fatal("forced take went ahead with no files restored")
+		}
+		if got := owner(t, a); got != "a/1/" {
+			t.Fatalf("lease = %s, want it untouched", got)
+		}
+		if bbState(bx) == "active" {
+			t.Fatal("bb-app started on a box that restored nothing")
+		}
+	})
+
+	t.Run("one bad item needs --force", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes into read-only directories")
+		}
+		a, bx, _ := setup(t)
+		// This box cannot write where one file belongs.
+		ro := filepath.Join(bx.cfg.Home, ".bb", "ro")
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "ro", "f.txt"), "x")
+		if err := os.MkdirAll(ro, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(ro, 0o755) })
+
+		tctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); runTicks(tctx, a) }()
+		err := bx.Take(ctx, false)
+		stop()
+		<-done
+		if !errors.Is(err, errPartialRestore) || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("plain take = %v, want a refusal that names --force", err)
+		}
+		if got := owner(t, a); got != "a/1/" {
+			t.Fatalf("lease = %s, want a still at epoch 1", got)
+		}
+		if err := bx.Take(ctx, true); err != nil {
+			t.Fatalf("forced take: %v", err)
+		}
+		if got := owner(t, a); got != "b/2/" {
+			t.Fatalf("lease = %s, want b at epoch 2", got)
+		}
+	})
+}

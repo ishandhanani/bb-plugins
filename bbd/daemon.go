@@ -495,8 +495,17 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		}
 		fmt.Printf("restored bb.db (%d/%d blocks downloaded)\n", dl, tot)
 		fmt.Printf("restoring %d files and sessions\n", len(d.manifest.Files))
-		if err := d.sy.ApplyFiles(ctx, d.manifest); err != nil && !force {
-			return fmt.Errorf("%w; nothing taken, bb-app left stopped (use --force to take anyway)", err)
+		if err := d.sy.ApplyFiles(ctx, d.manifest); err != nil {
+			// --force may accept items that could not be put in place. It
+			// never accepts a tree that was not restored: the first upload
+			// from here would publish this box's old tree as the truth.
+			if !errors.Is(err, errPartialRestore) {
+				return fmt.Errorf("%w; nothing taken, bb-app left stopped", err)
+			}
+			if !force {
+				return fmt.Errorf("%w; nothing taken, bb-app left stopped (use --force to take anyway)", err)
+			}
+			fmt.Fprintf(os.Stderr, "bbd: warning: %v (logged above); taking anyway because of --force. Those items keep this box's copy, which the next upload publishes\n", err)
 		}
 
 		// The compare-and-swap against the lease we decided on is what

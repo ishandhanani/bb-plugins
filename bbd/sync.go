@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -664,6 +665,11 @@ func prefixSegMatch(segs []BlobRef, applied []string) int {
 
 // --- restore -------------------------------------------------------------
 
+// errPartialRestore is ApplyFiles's error when everything was fetched but
+// some items could not be put in place. Each one is logged. Any other error
+// from ApplyFiles means the tree was not restored.
+var errPartialRestore = errors.New("items failed to restore")
+
 type restorePlan struct {
 	rel          string
 	abs          string
@@ -827,7 +833,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	s.saveCache()
 	s.log.Info("restored files", "changed", n, "removed", removed, "failed", failed)
 	if failed > 0 {
-		return fmt.Errorf("%d files failed to restore", failed)
+		return fmt.Errorf("%d %w", failed, errPartialRestore)
 	}
 	return nil
 }
