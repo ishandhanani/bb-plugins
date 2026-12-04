@@ -174,3 +174,17 @@ func TestParseArgs(t *testing.T) {
 		}
 	}
 }
+
+// A duration setting that is zero or negative is as unusable as one that
+// does not parse: BBD_RENEW=0 made the renewal ticker panic in the first
+// upload pass.
+func TestEnvDurRefusesNonPositive(t *testing.T) {
+	for v, want := range map[string]time.Duration{
+		"15s": 15 * time.Second, "": time.Minute, "0s": time.Minute, "0": time.Minute, "-5s": time.Minute, "soon": time.Minute,
+	} {
+		t.Setenv("BBD_TEST_DUR", v)
+		if got := envDur("BBD_TEST_DUR", time.Minute); got != want {
+			t.Errorf("BBD_TEST_DUR=%q gives %s, want %s", v, got, want)
+		}
+	}
+}

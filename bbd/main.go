@@ -46,7 +46,9 @@ func env(k, def string) string {
 
 func envDur(k string, def time.Duration) time.Duration {
 	if v := os.Getenv(k); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
+		// Zero and below are refused too: every one of these is an
+		// interval or a limit, and a ticker panics on one that is not positive.
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
 			return d
 		}
 		fmt.Fprintf(os.Stderr, "bbd: bad %s=%q, using %s\n", k, v, def)
