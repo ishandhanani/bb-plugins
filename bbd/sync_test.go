@@ -14,6 +14,15 @@ import (
 	"testing"
 )
 
+// Apply makes this box match the manifest: bb.db first, then files and
+// sessions, in the order take does it.
+func (s *Syncer) Apply(ctx context.Context, m *Manifest) error {
+	if _, _, err := s.restoreBBDB(ctx, m.BBDB); err != nil {
+		return err
+	}
+	return s.ApplyFiles(ctx, m)
+}
+
 func mustWrite(t *testing.T, p, s string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
@@ -157,10 +166,10 @@ func TestDevinRoundTrip(t *testing.T) {
 	exec(b, `INSERT INTO message_nodes (session_id,node_id,chat_message) VALUES ('own',1,'{"content":"keep me"}'),('red-fox',1,'{"content":"stale words"}')`)
 
 	var buf bytes.Buffer
-	if err := a.exportDevin("red-fox", &buf); err != nil {
+	if _, _, err := a.exportDevinDelta("red-fox", nil, &buf); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.importDevin("red-fox", bytes.NewReader(buf.Bytes())); err != nil {
+	if _, err := b.importDevinSegments("red-fox", [][]byte{buf.Bytes()}); err != nil {
 		t.Fatal(err)
 	}
 	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='red-fox'`); n != 2 {
@@ -184,7 +193,7 @@ func TestDevinRoundTrip(t *testing.T) {
 	// Exporting the imported copy yields the same bundle, so the next
 	// upload from b sees no change.
 	var again bytes.Buffer
-	if err := b.exportDevin("red-fox", &again); err != nil {
+	if _, _, err := b.exportDevinDelta("red-fox", nil, &again); err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.Equal(buf.Bytes(), again.Bytes()) {

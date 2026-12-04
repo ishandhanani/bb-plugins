@@ -9,7 +9,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path"
 	"strings"
 	"time"
 
@@ -73,13 +72,10 @@ type Bucket struct {
 	s3     *s3.Client
 	name   string
 	prefix string
-	cr     creds
-	region string
 }
 
 type ObjectInfo struct {
 	Key          string
-	Size         int64
 	LastModified time.Time
 }
 
@@ -105,7 +101,7 @@ func newBucket(c *Config, cr creds) *Bucket {
 		o.RequestChecksumCalculation = aws.RequestChecksumCalculationWhenRequired
 		o.ResponseChecksumValidation = aws.ResponseChecksumValidationWhenRequired
 	})
-	return &Bucket{s3: cl, name: c.Bucket, prefix: strings.Trim(c.Prefix, "/"), cr: cr, region: c.Region}
+	return &Bucket{s3: cl, name: c.Bucket, prefix: strings.Trim(c.Prefix, "/")}
 }
 
 func (b *Bucket) key(rel string) string {
@@ -214,34 +210,8 @@ func (b *Bucket) ListObjects(ctx context.Context, rel string) ([]ObjectInfo, err
 			if b.prefix != "" {
 				k = strings.TrimPrefix(k, b.prefix+"/")
 			}
-			out = append(out, ObjectInfo{Key: k, Size: aws.ToInt64(o.Size), LastModified: aws.ToTime(o.LastModified)})
+			out = append(out, ObjectInfo{Key: k, LastModified: aws.ToTime(o.LastModified)})
 		}
 	}
 	return out, nil
-}
-
-// List returns keys under rel, relative to our prefix.
-func (b *Bucket) List(ctx context.Context, rel string) ([]string, error) {
-	objs, err := b.ListObjects(ctx, rel)
-	if err != nil {
-		return nil, err
-	}
-	keys := make([]string, len(objs))
-	for i, o := range objs {
-		keys[i] = o.Key
-	}
-	return keys, nil
-}
-
-func (b *Bucket) DeletePrefix(ctx context.Context, rel string) error {
-	keys, err := b.List(ctx, path.Clean(rel)+"/")
-	if err != nil {
-		return err
-	}
-	for _, k := range keys {
-		if err := b.Delete(ctx, k); err != nil && !errors.Is(err, errNotFound) {
-			return err
-		}
-	}
-	return nil
 }

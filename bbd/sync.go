@@ -73,7 +73,6 @@ type item struct {
 type cacheEnt struct {
 	FP      string             `json:"fp"`
 	SHA     string             `json:"sha"`
-	Size    int64              `json:"size"`
 	Applied []string           `json:"applied,omitempty"` // applied segment SHAs for devin
 	DevinWM map[string]tableWM `json:"devin_wm,omitempty"`
 }
@@ -505,7 +504,7 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 			return Entry{}, false, err
 		}
 		e := Entry{Size: ref.Size, MTime: it.mtime, SHA: ref.SHA, Mode: it.mode, Kind: it.kind, Blob: &ref}
-		s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: ref.SHA, Size: ref.Size}
+		s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: ref.SHA}
 		changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || old.Blob == nil
 		return e, changed, nil
 	}
@@ -529,7 +528,7 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 				// Content is identical (only mtime/mode changed).
 				e := old
 				e.MTime, e.Mode = it.mtime, it.mode
-				s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+				s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA}
 				return e, e.Mode != old.Mode, nil
 			}
 			// Stream only the appended suffix into pw while updating full SHA.
@@ -547,7 +546,7 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 				Kind:     kindAppend,
 				Segments: segs,
 			}
-			s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+			s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA}
 			return e, true, nil
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -567,7 +566,7 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 		Kind:     kindAppend,
 		Segments: []BlobRef{ref},
 	}
-	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA}
 	changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || len(old.Segments) == 0
 	return e, changed, nil
 }
@@ -612,7 +611,7 @@ func (s *Syncer) packDevin(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pac
 		Kind:     kindDevin,
 		Segments: segs,
 	}
-	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: sha, Size: totalSize, Applied: applied, DevinWM: newWM}
+	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: sha, Applied: applied, DevinWM: newWM}
 	changed := !hasOld || old.SHA != e.SHA || old.Kind != kindDevin || len(old.Segments) != len(segs)
 	return e, changed, nil
 }
@@ -719,19 +718,6 @@ type restorePlan struct {
 	refCount     int
 }
 
-// Apply makes this box match the manifest: bb.db is patched incrementally via
-// 64 KB blocks, then files and sessions are restored.
-func (s *Syncer) Apply(ctx context.Context, m *Manifest) error {
-	if m.BBDB != nil {
-		dl, tot, err := s.restoreBBDB(ctx, m.BBDB)
-		if err != nil {
-			return err
-		}
-		s.log.Info("restored bb.db", "downloaded_blocks", dl, "total_blocks", tot)
-	}
-	return s.ApplyFiles(ctx, m)
-}
-
 // ApplyFiles restores ~/.bb files and referenced agent sessions: it fetches
 // what differs in parallel via coalesced Range GETs, removes files in ~/.bb
 // that are absent from the manifest, then writes files and symlinks and
@@ -790,7 +776,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 				if e.Mode != 0 {
 					os.Chmod(abs, fs.FileMode(e.Mode))
 				}
-				s.cache[p] = cacheEnt{FP: statFP(abs), SHA: e.SHA, Size: e.Size}
+				s.cache[p] = cacheEnt{FP: statFP(abs), SHA: e.SHA}
 				continue
 			}
 			start := len(refs)
@@ -814,7 +800,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 					if e.Mode != 0 {
 						os.Chmod(abs, fs.FileMode(e.Mode))
 					}
-					s.cache[p] = cacheEnt{FP: statFP(abs), SHA: e.SHA, Size: e.Size}
+					s.cache[p] = cacheEnt{FP: statFP(abs), SHA: e.SHA}
 					continue
 				}
 			}
@@ -957,7 +943,7 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 		for i, seg := range e.Segments {
 			applied[i] = seg.SHA
 		}
-		s.cache[pl.rel] = cacheEnt{SHA: e.SHA, Size: e.Size, Applied: applied, DevinWM: wm}
+		s.cache[pl.rel] = cacheEnt{SHA: e.SHA, Applied: applied, DevinWM: wm}
 		return nil
 
 	case kindAppend:
@@ -1007,7 +993,7 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 			return err
 		}
 		cleanup = false
-		s.cache[pl.rel] = cacheEnt{FP: statFP(pl.abs), SHA: e.SHA, Size: e.Size}
+		s.cache[pl.rel] = cacheEnt{FP: statFP(pl.abs), SHA: e.SHA}
 		return nil
 
 	default: // kindPlain, kindSQLite
@@ -1046,7 +1032,7 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 		if e.Kind == kindSQLite {
 			fp += "|" + statFP(pl.abs+"-wal")
 		}
-		s.cache[pl.rel] = cacheEnt{FP: fp, SHA: e.SHA, Size: e.Size}
+		s.cache[pl.rel] = cacheEnt{FP: fp, SHA: e.SHA}
 		return nil
 	}
 }

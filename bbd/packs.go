@@ -605,13 +605,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		if err != nil {
 			return false, err
 		}
-		next.BBDB = &BBDBManifest{
-			FileSize:  nr.FileSize,
-			BlockSize: nr.BlockSize,
-			PageSize:  nr.PageSize,
-			Recipe:    rref,
-			Packs:     recipePacks(nr),
-		}
+		next.BBDB = &BBDBManifest{FileSize: nr.FileSize, Recipe: rref, Packs: recipePacks(nr)}
 	}
 
 	if pw.off > 0 {

@@ -343,11 +343,6 @@ type devinLine struct {
 	Row   map[string]any `json:"r,omitempty"`
 }
 
-func (s *Syncer) exportDevin(id string, w io.Writer) error {
-	_, _, err := s.exportDevinDelta(id, nil, w)
-	return err
-}
-
 // exportDevinDelta writes either a "delta" segment (if prevWM is valid and no
 // append-only rows were deleted) or a "full" snapshot segment. Runs in one
 // read transaction for snapshot consistency even while Devin is writing.
@@ -461,15 +456,6 @@ func (s *Syncer) exportDevinDelta(id string, prevWM map[string]tableWM, w io.Wri
 		return nil, "", err
 	}
 	return newWM, mode, nil
-}
-
-func (s *Syncer) importDevin(id string, r io.Reader) error {
-	raw, err := io.ReadAll(r)
-	if err != nil {
-		return err
-	}
-	_, err = s.importDevinSegments(id, [][]byte{raw})
-	return err
 }
 
 // importDevinSegments applies one or more ordered Devin segments in a single

@@ -24,11 +24,9 @@ const (
 // Packs lists every unique pack referenced by the block recipe so GC does not
 // have to download the recipe to know which packs are live.
 type BBDBManifest struct {
-	FileSize  int64    `json:"file_size"`
-	BlockSize int64    `json:"block_size"`
-	PageSize  int64    `json:"page_size"`
-	Recipe    BlobRef  `json:"recipe"`
-	Packs     []string `json:"packs"`
+	FileSize int64    `json:"file_size"`
+	Recipe   BlobRef  `json:"recipe"`
+	Packs    []string `json:"packs"`
 }
 
 // BlockRecipe is the ordered list of content-addressed 64 KB blocks that make
@@ -425,13 +423,7 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 	if err != nil {
 		return prev, nil, "", 0, err
 	}
-	bm = &BBDBManifest{
-		FileSize:  fileSize,
-		BlockSize: usedBlockSize,
-		PageSize:  pageSize,
-		Recipe:    rref,
-		Packs:     recipePacks(newRec),
-	}
+	bm = &BBDBManifest{FileSize: fileSize, Recipe: rref, Packs: recipePacks(newRec)}
 	return bm, newRec, fp, dirty, nil
 }
 
