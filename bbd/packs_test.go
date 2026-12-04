@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -31,6 +32,9 @@ type memS3 struct {
 	seq     int
 	getReqs int
 	putReqs int
+	// stallGet names a key whose range reads send half of what was asked
+	// for and then nothing more, with the connection left open.
+	stallGet string
 	// onPut, when set, runs before each PUT outside the lock (so it may
 	// block). A non-zero status is sent back as the response; store says
 	// whether the object is written anyway, which is what a client sees when
@@ -142,6 +146,14 @@ func (m *memS3) serve(w http.ResponseWriter, r *http.Request) {
 			slice := o.data[s : e+1]
 			w.Header().Set("Content-Length", strconv.Itoa(len(slice)))
 			w.WriteHeader(http.StatusPartialContent)
+			if key == m.stallGet {
+				_, _ = w.Write(slice[:len(slice)/2])
+				w.(http.Flusher).Flush()
+				m.mu.Unlock()
+				<-r.Context().Done() // until the client gives up
+				m.mu.Lock()
+				return
+			}
 			_, _ = w.Write(slice)
 			return
 		}
@@ -704,5 +716,41 @@ func TestFetchBlobsReportsCancellation(t *testing.T) {
 	}
 	if err == nil {
 		t.Fatalf("FetchBlobs returned nil after delivering %d of %d blobs", got, len(refs))
+	}
+}
+
+// A range read whose body stops arriving, on a connection that stays open,
+// has to fail. It used to block for good: nothing bounded a body once its
+// headers were in.
+func TestStalledRangeReadFails(t *testing.T) {
+	defer func(d time.Duration) { stallTimeout = d }(stallTimeout)
+	stallTimeout = 100 * time.Millisecond
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	pw := newPackWriter(ctx, b, func() string { return packKey(1, 1) }, t.TempDir(), nil)
+	ref, err := pw.AddBytes(bytes.Repeat([]byte("a blob that is long enough to be cut in half "), 50))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pw.Finish(); err != nil {
+		t.Fatal(err)
+	}
+	fetch := func() error {
+		result := make(chan error, 1)
+		go func() { result <- FetchBlobs(ctx, b, []BlobRef{ref}, 1, func(int, []byte) error { return nil }) }()
+		select {
+		case err := <-result:
+			return err
+		case <-time.After(5 * time.Second):
+			t.Fatal("the fetch is still waiting for a body that stopped")
+			return nil
+		}
+	}
+	if err := fetch(); err != nil {
+		t.Fatalf("a healthy read: %v", err)
+	}
+	ms.stallGet = "bbd/" + ref.Pack
+	if err := fetch(); !errors.Is(err, errStalled) {
+		t.Fatalf("a stalled read = %v, want it reported as stalled", err)
 	}
 }

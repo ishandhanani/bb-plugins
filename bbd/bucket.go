@@ -148,30 +148,77 @@ func (b *Bucket) Open(ctx context.Context, rel string) (io.ReadCloser, string, e
 // the response minus the object's Last-Modified. It is -1 when the bucket
 // did not send both.
 func (b *Bucket) open(ctx context.Context, rel string) (r io.ReadCloser, etag string, age time.Duration, err error) {
-	out, err := b.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel))})
+	out, body, err := b.get(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel))})
 	if err != nil {
-		return nil, "", 0, classify(err)
+		return nil, "", 0, err
 	}
 	age = -1
 	if now, ok := awsmiddleware.GetServerTime(out.ResultMetadata); ok && out.LastModified != nil {
 		age = max(now.Sub(*out.LastModified), 0)
 	}
-	return out.Body, aws.ToString(out.ETag), age, nil
+	return body, aws.ToString(out.ETag), age, nil
 }
 
 // GetRange fetches the inclusive byte range [start, end] of rel.
 func (b *Bucket) GetRange(ctx context.Context, rel string, start, end int64) ([]byte, error) {
-	rng := fmt.Sprintf("bytes=%d-%d", start, end)
-	out, err := b.s3.GetObject(ctx, &s3.GetObjectInput{
+	_, body, err := b.get(ctx, &s3.GetObjectInput{
 		Bucket: &b.name,
 		Key:    aws.String(b.key(rel)),
-		Range:  aws.String(rng),
+		Range:  aws.String(fmt.Sprintf("bytes=%d-%d", start, end)),
 	})
 	if err != nil {
-		return nil, classify(err)
+		return nil, err
 	}
-	defer out.Body.Close()
-	return io.ReadAll(out.Body)
+	defer body.Close()
+	return io.ReadAll(body)
+}
+
+// stallTimeout is how long a response body may go without a byte. The
+// client's header timeout ends when the response begins, and the calls here
+// run on contexts with no deadline. A body that stopped arriving on a
+// connection that stayed open would block its reader for good: a take with
+// bb-app already stopped on both boxes, or a daemon that keeps renewing its
+// lease and never uploads again.
+var stallTimeout = time.Minute
+
+var errStalled = errors.New("the bucket stopped sending")
+
+// get is GetObject with a body that fails when it stalls. A body of any
+// length is fine as long as it keeps arriving.
+func (b *Bucket) get(ctx context.Context, in *s3.GetObjectInput) (*s3.GetObjectOutput, io.ReadCloser, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	out, err := b.s3.GetObject(ctx, in)
+	if err != nil {
+		cancel(nil)
+		return nil, nil, classify(err)
+	}
+	body := &stallBody{ReadCloser: out.Body, ctx: ctx, cancel: cancel}
+	body.timer = time.AfterFunc(stallTimeout, func() { cancel(errStalled) })
+	return out, body, nil
+}
+
+type stallBody struct {
+	io.ReadCloser
+	ctx    context.Context
+	cancel context.CancelCauseFunc
+	timer  *time.Timer
+}
+
+func (s *stallBody) Read(p []byte) (int, error) {
+	n, err := s.ReadCloser.Read(p)
+	if n > 0 {
+		s.timer.Reset(stallTimeout)
+	}
+	if err != nil && errors.Is(context.Cause(s.ctx), errStalled) {
+		err = fmt.Errorf("%w for %s", errStalled, stallTimeout)
+	}
+	return n, err
+}
+
+func (s *stallBody) Close() error {
+	s.timer.Stop()
+	s.cancel(nil)
+	return s.ReadCloser.Close()
 }
 
 func (b *Bucket) GetJSON(ctx context.Context, rel string, v any) (etag string, err error) {
