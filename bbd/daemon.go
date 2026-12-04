@@ -376,6 +376,10 @@ func epochOf(l *Lease) int64 {
 
 func (d *Daemon) Run(ctx context.Context) error {
 	d.log.Info("bbd running", "host", d.cfg.Host, "home", d.cfg.Home)
+	// A bbd that was killed mid-pass leaves its pack and backup temp files
+	// behind, and a pack temp can be gigabytes. Nothing else of ours is
+	// kept there, and a writer that still has one open keeps its file.
+	os.RemoveAll(filepath.Join(d.cfg.State, "tmp"))
 	statePath := filepath.Join(d.cfg.State, "state.json")
 	for {
 		wait := d.tick(ctx)

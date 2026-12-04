@@ -413,3 +413,20 @@ func TestManifestVersionIsChecked(t *testing.T) {
 		t.Fatal("take restored from a manifest it cannot read")
 	}
 }
+
+// A daemon killed in the middle of a pass leaves its temp files in the state
+// dir; the next start has to clear them.
+func TestRunClearsLeftoverTempFiles(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	left := filepath.Join(a.cfg.State, "tmp", "pack-123.bbd-tmp")
+	mustWrite(t, left, "left by a killed pass")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Fatalf("%s survived a restart (%v)", left, err)
+	}
+}
