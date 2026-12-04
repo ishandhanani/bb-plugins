@@ -404,6 +404,15 @@ func hashRawFileBlocks(path string, blockSize int64, cachePath string) (hashes [
 	return hashes, fileSize, true, nil
 }
 
+// forgetBBDB drops the block recipe, fingerprint and fast hashes, so that the
+// next scan reads the recipe of the manifest it is given and compares
+// against that. A scan against a recipe the manifest does not have would
+// upload again what the bucket holds, and could reuse a block ref that the
+// manifest no longer keeps alive.
+func (s *Syncer) forgetBBDB() {
+	s.bbRecipe, s.bbFP, s.bbFast = nil, "", nil
+}
+
 // bbScan is what one scan of bb.db leaves for the next: the block recipe,
 // the stat fingerprint it was read at, and a fast hash per block.
 type bbScan struct {

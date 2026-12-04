@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -963,5 +964,72 @@ func TestLossRecordDoesNotReplaceANewerTake(t *testing.T) {
 	a.tick(ctx)
 	if got := loadLocal(a.cfg.State); got != taken {
 		t.Fatalf("local state = %+v, want the take's record %+v", got, taken)
+	}
+}
+
+// When a manifest write lands but its answer is lost, the syncer still holds
+// the recipe from before it. Once the daemon has re-read the manifest, the
+// next scan must compare against the recipe that manifest names, not the
+// older one in memory.
+func TestReloadedManifestRebindsBlockState(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	w := seedBBDBWriter(t, a.cfg.Home)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	recipe := func() []BlobRef {
+		t.Helper()
+		rec, err := fetchRecipe(ctx, b, a.manifestInBucket(t).BBDB)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return rec.Blocks
+	}
+	r1 := recipe()
+
+	// Pass 2 changes a block in the middle. Its manifest lands; the answer is lost.
+	exec(`UPDATE blobs SET body = randomblob(12000) WHERE id = 20`)
+	ms.onPut = func(key string) (int, bool) {
+		if key == "bbd/"+manifestKey {
+			return http.StatusForbidden, true
+		}
+		return 0, true
+	}
+	if err := a.uploadPass(ctx); err == nil {
+		t.Fatal("pass 2 must see its manifest write fail")
+	}
+	ms.onPut = nil
+	r2 := recipe()
+
+	// Pass 3 is refused (the bucket moved on); pass 4 re-reads the manifest.
+	exec(`INSERT INTO blobs(body) VALUES (randomblob(30000))`)
+	if err := a.uploadPass(ctx); !errors.Is(err, errPrecondition) {
+		t.Fatalf("pass 3 = %v, want a refused manifest write", err)
+	}
+	if err := a.uploadPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	r4 := recipe()
+
+	// The blocks pass 2 changed are in the bucket under r2's refs. Unless a
+	// later write touched them too, pass 4 must keep those refs and not
+	// upload the blocks a second time.
+	changed, kept := 0, 0
+	for i := range r1 {
+		if i < len(r2) && r1[i] != r2[i] {
+			changed++
+			if i < len(r4) && r4[i] == r2[i] {
+				kept++
+			}
+		}
+	}
+	if changed == 0 || kept == 0 {
+		t.Fatalf("pass 2 changed %d blocks; pass 4 kept the bucket's ref for %d of them", changed, kept)
 	}
 }

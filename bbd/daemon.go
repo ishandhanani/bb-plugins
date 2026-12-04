@@ -177,6 +177,10 @@ func (d *Daemon) loadManifest(ctx context.Context) error {
 		return err
 	}
 	d.manifest, d.metag = m, etag
+	// What the syncer holds about bb.db belongs to the manifest it last
+	// published or restored. This one may be another: a write of ours that
+	// landed without its answer, or another box's.
+	d.sy.forgetBBDB()
 	return nil
 }
 
