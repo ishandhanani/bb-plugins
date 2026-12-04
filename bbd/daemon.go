@@ -336,8 +336,15 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 			d.log.Error("stop bb", "err", err)
 		}
 		d.owned = false
-		saveLocal(d.cfg.State, Local{Epoch: loc.Epoch, Lost: a == actLost})
 		d.manifest = nil
+		// Stopping bb-app can take a while. A `bbd take` on this box that
+		// finished meanwhile has written a newer record than the one this
+		// tick decided on; writing ours over it would make the next tick
+		// stop the bb-app that take just started.
+		if loadLocal(d.cfg.State) != loc {
+			return 0
+		}
+		saveLocal(d.cfg.State, Local{Epoch: loc.Epoch, Lost: a == actLost})
 		return d.cfg.Poll
 	case actRelease:
 		d.lease, d.etag = l, etag

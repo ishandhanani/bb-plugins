@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -16,6 +17,7 @@ import (
 // newTestBox is one fake box on the shared bucket: its own HOME and state
 // dir, a seeded bb.db, and a stub systemctl that remembers in bb.state
 // whether "bb-app" runs and reports the bb-app version in bbapp/package.json.
+// An executable on-stop in the home runs at the end of every stop.
 func newTestBox(t *testing.T, b *Bucket, host string) *Daemon {
 	t.Helper()
 	home := t.TempDir()
@@ -27,7 +29,7 @@ shift # --user
 case "$1" in
   cat) printf '[Service]\nExecStart=/usr/bin/node %[1]s/bbapp/dist/bb-app.js\n' ;;
   start) echo active >%[1]s/bb.state ;;
-  stop) echo inactive >%[1]s/bb.state ;;
+  stop) echo inactive >%[1]s/bb.state; [ ! -x %[1]s/on-stop ] || %[1]s/on-stop ;;
   is-active) [ "$(cat %[1]s/bb.state 2>/dev/null)" = active ] ;;
 esac
 `, home))
@@ -920,5 +922,29 @@ func TestTakeWatchesSilentOwnerPastTakeWait(t *testing.T) {
 	}
 	if l, _, _ := bx.getLease(ctx); l.Owner != "b" || l.Epoch != 2 {
 		t.Fatalf("lease after take: %+v", l)
+	}
+}
+
+// A tick that finds the lease lost stops bb-app and then records the loss.
+// The stop can take a while. A `bbd take` on the same box that finishes in
+// that time has written a newer record, and the tick must leave it alone.
+func TestLossRecordDoesNotReplaceANewerTake(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	mutateLease(t, a, func(l *Lease) { l.Owner, l.Epoch = "b", 2 }) // a lost epoch 1
+
+	// While the tick's stop runs, a take on this box gets epoch 3 and records it.
+	taken := Local{Epoch: 3, Held: true}
+	rec, _ := json.Marshal(taken)
+	hook := filepath.Join(a.cfg.Home, "on-stop")
+	mustWrite(t, hook, fmt.Sprintf("#!/bin/sh\nmkdir -p %[1]s && printf '%%s' '%[2]s' >%[1]s/state.json\n", a.cfg.State, rec))
+	if err := os.Chmod(hook, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(ctx)
+	if got := loadLocal(a.cfg.State); got != taken {
+		t.Fatalf("local state = %+v, want the take's record %+v", got, taken)
 	}
 }
