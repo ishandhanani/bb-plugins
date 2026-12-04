@@ -111,13 +111,16 @@ func (d *Daemon) renew(ctx context.Context) error {
 }
 
 // heartbeat is one renewal while a long step runs. It re-reads the lease and
-// returns errStop when the lease is not plainly ours any more.
-func (d *Daemon) heartbeat(ctx context.Context, want action) error {
+// returns errStop when the lease is no longer ours. A takeover request that
+// arrives or is withdrawn meanwhile does not stop the step: the lease is
+// still ours, what the step uploads still counts, and the next tick acts on
+// the request.
+func (d *Daemon) heartbeat(ctx context.Context) error {
 	l, etag, err := d.getLease(ctx)
 	if err != nil {
 		return nil // a blip; keep going
 	}
-	if a := decide(l, d.cfg.Host, loadLocal(d.cfg.State)); a != want {
+	if a := decide(l, d.cfg.Host, loadLocal(d.cfg.State)); a != actOwn && a != actRelease {
 		return fmt.Errorf("%w (%s)", errStop, a)
 	}
 	d.lease, d.etag = l, etag
@@ -130,12 +133,13 @@ func (d *Daemon) heartbeat(ctx context.Context, want action) error {
 // keepLease runs fn and renews the lease every cfg.Renew until it returns,
 // so that one long step (a pack PUT, a plugin db backup, compaction, a slow
 // bb-app stop) cannot make a live owner look silent to `take`. The moment the
-// lease is not plainly ours, fn's context is cancelled and keepLease returns
-// errStop, so nothing more is written to the bucket.
+// lease is not ours, fn's context is cancelled and keepLease returns errStop,
+// so nothing more is written to the bucket.
 //
 // The renewing goroutine owns d.lease and d.etag while fn runs: fn must not
-// touch them, nor anything renew reads.
-func (d *Daemon) keepLease(ctx context.Context, want action, fn func(context.Context) error) error {
+// touch them, nor anything renew reads. When keepLease returns they are the
+// lease as last read, takeover request included.
+func (d *Daemon) keepLease(ctx context.Context, fn func(context.Context) error) error {
 	fctx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	stop, done := make(chan struct{}), make(chan struct{})
@@ -151,7 +155,7 @@ func (d *Daemon) keepLease(ctx context.Context, want action, fn func(context.Con
 			}
 			// On the caller's context: a renewal that is in flight when fn
 			// returns finishes, so d.etag is never left behind the bucket.
-			if err := d.heartbeat(ctx, want); err != nil {
+			if err := d.heartbeat(ctx); err != nil {
 				cancel(err)
 				return
 			}
@@ -175,12 +179,11 @@ func (d *Daemon) loadManifest(ctx context.Context) error {
 	return nil
 }
 
-// uploadPass runs one upload pass under keepLease. want is what decide must
-// keep saying for the pass to go on.
-func (d *Daemon) uploadPass(ctx context.Context, want action) error {
+// uploadPass runs one upload pass under keepLease.
+func (d *Daemon) uploadPass(ctx context.Context) error {
 	epoch := d.lease.Epoch
 	var n int
-	err := d.keepLease(ctx, want, func(ctx context.Context) error {
+	err := d.keepLease(ctx, func(ctx context.Context) error {
 		if d.manifest == nil {
 			if err := d.loadManifest(ctx); err != nil {
 				return err
@@ -206,7 +209,7 @@ func (d *Daemon) maintainPacks(ctx context.Context) {
 		return
 	}
 	epoch := d.lease.Epoch
-	d.keepLease(ctx, actOwn, func(ctx context.Context) error {
+	d.keepLease(ctx, func(ctx context.Context) error {
 		// Pruning deletes every pack d.manifest does not name. If anything
 		// has written manifest.json since we read or wrote it (an owner
 		// that was replaced can still land one write), ours is out of date
@@ -239,10 +242,10 @@ func (d *Daemon) release(ctx context.Context) error {
 	to := d.lease.TakeoverBy
 	d.log.Info("takeover requested", "by", to)
 	// Stopping bb-app can take as long as the unit's stop timeout.
-	if err := d.keepLease(ctx, actRelease, func(context.Context) error { return d.cfg.stopBB() }); err != nil {
+	if err := d.keepLease(ctx, func(context.Context) error { return d.cfg.stopBB() }); err != nil {
 		return err
 	}
-	if err := d.uploadPass(ctx, actRelease); err != nil {
+	if err := d.uploadPass(ctx); err != nil {
 		return fmt.Errorf("final upload: %w", err)
 	}
 	// bb-app is stopped, so nothing is in flux: an item the pass could not
@@ -252,6 +255,13 @@ func (d *Daemon) release(ctx context.Context) error {
 		return fmt.Errorf("final upload could not read %d items (%s)", len(f), strings.Join(f[:min(len(f), 3)], "; "))
 	}
 	d.sy.flushCache()
+	// The lease was renewed all through the pass, so it is current. If the
+	// request is gone, the taker gave up while we uploaded: releasing now
+	// would leave bb-app down on both boxes. The pass still counted.
+	if d.lease.TakeoverBy != to {
+		d.log.Info("takeover withdrawn during the final upload; keeping the lease", "by", to)
+		return nil
+	}
 	nl := *d.lease
 	nl.State, nl.ReleasedTo, nl.TakeoverBy, nl.TakeoverAt = stateReleased, to, "", time.Time{}
 	nl.RenewedAt = time.Now().UTC()
@@ -322,6 +332,8 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 			d.log.Error("release", "err", err)
 			// Keep the lease fresh so the taker knows we are alive and working.
 			d.renew(ctx)
+		} else if d.owned {
+			return 0 // not released after all: the request was withdrawn
 		}
 		return d.cfg.Renew
 	}
@@ -348,11 +360,14 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		return d.cfg.Renew
 	}
 	if time.Since(d.lastPass) >= d.cfg.UploadEvery {
-		if err := d.uploadPass(ctx, actOwn); err != nil {
+		if err := d.uploadPass(ctx); err != nil {
 			d.log.Warn("upload pass", "err", err)
 			if errors.Is(err, errStop) {
 				return 0
 			}
+		}
+		if by := d.lease.TakeoverBy; by != "" && by != d.cfg.Host {
+			return 0 // a takeover was asked for during the pass; release now
 		}
 	}
 	if time.Since(d.lastGC) >= time.Hour {

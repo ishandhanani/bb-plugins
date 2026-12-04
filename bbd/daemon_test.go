@@ -87,7 +87,7 @@ func TestLeaseRenewedDuringSlowPackPut(t *testing.T) {
 		}
 		return 0, true
 	}
-	if err := a.uploadPass(context.Background(), actOwn); err != nil {
+	if err := a.uploadPass(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if n := renewals.Load(); n < 3 {
@@ -116,7 +116,7 @@ func TestUploadPassStopsWhenLeaseMoves(t *testing.T) {
 		}
 		return 0, true
 	}
-	if err := a.uploadPass(ctx, actOwn); !errors.Is(err, errStop) {
+	if err := a.uploadPass(ctx); !errors.Is(err, errStop) {
 		t.Fatalf("uploadPass = %v, want errStop", err)
 	}
 	if after := manifestETag(t, ms); after != before {
@@ -275,7 +275,7 @@ func TestForcedTakeAndRestoreErrors(t *testing.T) {
 		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "later.txt"), "second pack")
 		defer func(n int64) { packMaxBytes = n }(packMaxBytes)
 		packMaxBytes = 1
-		if err := a.uploadPass(ctx, actOwn); err != nil {
+		if err := a.uploadPass(ctx); err != nil {
 			t.Fatal(err)
 		}
 		return a, newTestBox(t, b, "b"), ms
@@ -407,7 +407,7 @@ func TestManifestVersionIsChecked(t *testing.T) {
 	}
 	a.manifest = nil
 	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "x")
-	if err := a.uploadPass(ctx, actOwn); err == nil {
+	if err := a.uploadPass(ctx); err == nil {
 		t.Fatal("upload pass went ahead on a manifest it cannot read")
 	}
 	if manifestETag(t, ms) != before {
@@ -632,6 +632,116 @@ func TestTakeFencesManifest(t *testing.T) {
 		}
 		if m := bx.manifestInBucket(t); m.Epoch != 2 {
 			t.Fatalf("manifest epoch %d after the take, want 2", m.Epoch)
+		}
+	})
+}
+
+// mutateLease changes the lease in the bucket the way another box would,
+// retrying while the owner's renewals win the swap.
+func mutateLease(t *testing.T, d *Daemon, change func(*Lease)) {
+	t.Helper()
+	ctx := context.Background()
+	for range 50 {
+		l, etag, err := d.getLease(ctx)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		change(l)
+		if _, err := d.putLease(ctx, l, etag, false); err == nil {
+			return
+		} else if !errors.Is(err, errPrecondition) {
+			t.Error(err)
+			return
+		}
+	}
+	t.Error("could not change the lease")
+}
+
+// packsNotInManifest lists the pack objects in the bucket that the manifest
+// there does not name.
+func packsNotInManifest(t *testing.T, d *Daemon, ms *memS3) (orphans []string) {
+	t.Helper()
+	m := d.manifestInBucket(t)
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for key := range ms.objs {
+		if rel := strings.TrimPrefix(key, "bbd/"); strings.HasPrefix(rel, "packs/") {
+			if _, ok := m.PackSizes[rel]; !ok {
+				orphans = append(orphans, rel)
+			}
+		}
+	}
+	return orphans
+}
+
+// A takeover request, or its withdrawal, while a pass is running does not
+// make the lease someone else's. The pass must finish and publish: stopping
+// it threw away the packs it had uploaded, and a pass longer than
+// BBD_TAKE_WAIT could then never be handed over, because the request killed
+// the pass in flight and the withdrawal killed the release pass after it.
+func TestTakeoverRequestDoesNotAbortPass(t *testing.T) {
+	slowPack := func(ms *memS3, d *Daemon, during func()) {
+		once := false
+		ms.onPut = func(key string) (int, bool) {
+			if strings.HasPrefix(key, "bbd/packs/") && !once {
+				once = true
+				during()
+				time.Sleep(10 * d.cfg.Renew) // several renewals see the change
+			}
+			return 0, true
+		}
+	}
+
+	t.Run("request arrives during a pass", func(t *testing.T) {
+		b, ms := newTestBucket(t)
+		ctx := context.Background()
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "something to upload")
+		before := manifestETag(t, ms)
+		slowPack(ms, a, func() {
+			mutateLease(t, a, func(l *Lease) { l.TakeoverBy, l.TakeoverAt = "b", time.Now().UTC() })
+		})
+		if err := a.uploadPass(ctx); err != nil {
+			t.Fatalf("uploadPass = %v, want the pass to finish", err)
+		}
+		if manifestETag(t, ms) == before {
+			t.Fatal("the pass published nothing")
+		}
+		if orphans := packsNotInManifest(t, a, ms); len(orphans) > 0 {
+			t.Fatalf("uploaded packs left out of the manifest: %v", orphans)
+		}
+		if a.lease.TakeoverBy != "b" {
+			t.Fatalf("the daemon did not see the request: %+v", a.lease)
+		}
+	})
+
+	t.Run("request withdrawn during the release pass", func(t *testing.T) {
+		b, ms := newTestBucket(t)
+		ctx := context.Background()
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		a.cfg.startBB()
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "something to upload")
+		mutateLease(t, a, func(l *Lease) { l.TakeoverBy, l.TakeoverAt = "b", time.Now().UTC() })
+		before := manifestETag(t, ms)
+		slowPack(ms, a, func() {
+			mutateLease(t, a, func(l *Lease) { l.TakeoverBy, l.TakeoverAt = "", time.Time{} })
+		})
+		a.tick(ctx) // release: stop bb-app, final pass
+		if manifestETag(t, ms) == before {
+			t.Fatal("the release pass published nothing")
+		}
+		if orphans := packsNotInManifest(t, a, ms); len(orphans) > 0 {
+			t.Fatalf("uploaded packs left out of the manifest: %v", orphans)
+		}
+		if l, _, _ := a.getLease(ctx); l.State != stateHeld || l.Owner != "a" {
+			t.Fatalf("released to a box that had withdrawn: %+v", l)
+		}
+		a.tick(ctx)
+		if bbState(a) != "active" {
+			t.Fatal("bb-app stayed stopped after the request was withdrawn")
 		}
 	})
 }
