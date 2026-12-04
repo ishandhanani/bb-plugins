@@ -438,6 +438,10 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 	var blocks []BlobRef
 	var fast []uint64
 	prevRec, prevFast := s.bbRecipe, s.bbFast
+	// The scan runs inside bb.db's read transaction. A pack that fills up
+	// meanwhile (a first pass, or the one after a VACUUM) waits on disk, so
+	// that the snapshot is not held open across an upload.
+	pw.Hold()
 	fileSize, pageSize, usedBlockSize, err := readDBBlocks(dbPath, bbBlockSize, func(idx int, blk []byte) error {
 		if idx&255 == 0 {
 			if err := check(); err != nil {
@@ -465,6 +469,9 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 		dirty++
 		return nil
 	})
+	if rerr := pw.Release(); err == nil {
+		err = rerr
+	}
 	if err != nil {
 		return prev, nil, 0, err
 	}

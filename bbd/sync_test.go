@@ -901,3 +901,39 @@ func TestPassSplitsIntoSeveralPacks(t *testing.T) {
 		t.Fatalf("restored %d rows (%v), want %d", got, err, want)
 	}
 }
+
+// When bb.db alone fills several packs (a first pass, or the one after a
+// VACUUM), none of them may be uploaded while the scan's read transaction is
+// open: an open snapshot keeps bb from resetting its WAL, and an upload can
+// take minutes.
+func TestNoUploadInsideBBDBReadTransaction(t *testing.T) {
+	defer func(n int64) { packMaxBytes = n }(packMaxBytes)
+	packMaxBytes = 64 << 10
+	b, ms := newTestBucket(t)
+	home := t.TempDir()
+	w := seedBBDB(t, home) // 480 KB that does not compress, in WAL mode
+	var packs, blocked int
+	ms.onPut = func(key string) (int, bool) {
+		if !strings.HasPrefix(key, "bbd/packs/") {
+			return 0, true
+		}
+		packs++
+		// A TRUNCATE checkpoint reports busy while any reader holds a snapshot.
+		var busy, logFrames, done int
+		if err := w.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err != nil || busy != 0 {
+			blocked++
+		}
+		return 0, true
+	}
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := sy.Upload(context.Background(), m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if packs < 4 {
+		t.Fatalf("%d packs uploaded, want several", packs)
+	}
+	if blocked > 0 {
+		t.Fatalf("%d of %d pack uploads ran while bb.db's read transaction was open", blocked, packs)
+	}
+}

@@ -63,10 +63,13 @@ type PackWriter struct {
 	known     map[string]BlobRef
 	loadKnown func() map[string]BlobRef
 
-	key       string // of the pack being written
-	f         *os.File
-	off       int64
-	done      []packObj
+	key  string // of the pack being written
+	f    *os.File
+	off  int64
+	full []fullPack // closed, not uploaded yet
+	hold bool       // see Hold
+	done []packObj
+
 	blockEnc  *zstd.Encoder
 	streamEnc *zstd.Encoder
 	zbuf      []byte
@@ -116,34 +119,62 @@ func (pw *PackWriter) ensureOpen() error {
 	return nil
 }
 
-// seal uploads the open pack, if it holds anything, and closes it.
+// fullPack is a pack that is complete on disk and waits for its PUT.
+type fullPack struct {
+	f    *os.File
+	key  string
+	size int64
+}
+
+// Hold makes packs that fill up wait on disk; Release uploads them and goes
+// back to uploading each as it fills. For a caller that adds blobs while it
+// holds something that must not wait on the network: the bb.db scan adds
+// blocks from inside its read transaction.
+func (pw *PackWriter) Hold() { pw.hold = true }
+
+func (pw *PackWriter) Release() error {
+	pw.hold = false
+	return pw.upload()
+}
+
+// seal closes the open pack if it holds anything, and uploads it unless the
+// writer is on hold.
 func (pw *PackWriter) seal() error {
 	if pw.f == nil {
 		return nil
 	}
-	defer pw.closeFile()
 	if pw.off == 0 {
+		pw.f.Close()
+		os.Remove(pw.f.Name())
+	} else {
+		pw.full = append(pw.full, fullPack{pw.f, pw.key, pw.off})
+	}
+	pw.f = nil
+	if pw.hold {
 		return nil
 	}
-	if _, err := pw.f.Seek(0, io.SeekStart); err != nil {
-		return err
+	return pw.upload()
+}
+
+// upload sends every full pack, oldest first.
+func (pw *PackWriter) upload() error {
+	for len(pw.full) > 0 {
+		p := pw.full[0]
+		if _, err := p.f.Seek(0, io.SeekStart); err != nil {
+			return err
+		}
+		if _, err := pw.b.Put(pw.ctx, p.key, p.f, p.size, "", false); err != nil {
+			return fmt.Errorf("upload %s: %w", p.key, err)
+		}
+		p.f.Close()
+		os.Remove(p.f.Name())
+		pw.full = pw.full[1:]
+		pw.done = append(pw.done, packObj{p.key, p.size})
 	}
-	if _, err := pw.b.Put(pw.ctx, pw.key, pw.f, pw.off, "", false); err != nil {
-		return fmt.Errorf("upload %s: %w", pw.key, err)
-	}
-	pw.done = append(pw.done, packObj{pw.key, pw.off})
 	return nil
 }
 
-func (pw *PackWriter) closeFile() {
-	if pw.f != nil {
-		pw.f.Close()
-		os.Remove(pw.f.Name())
-		pw.f = nil
-	}
-}
-
-// added records a blob written at [start, end) of the open pack and uploads
+// added records a blob written at [start, end) of the open pack and closes
 // the pack once it is full.
 func (pw *PackWriter) added(sha string, size, start, end int64) (BlobRef, error) {
 	if pw.key == "" {
@@ -227,10 +258,11 @@ func (pw *PackWriter) AddReader(r io.Reader) (BlobRef, error) {
 	return pw.added(sha, n, start, end)
 }
 
-// Finish uploads the open pack if any bytes were written to it and returns
-// every pack this writer uploaded, in order.
+// Finish uploads what is not uploaded yet and returns every pack this writer
+// uploaded, in order.
 func (pw *PackWriter) Finish() ([]packObj, error) {
 	defer pw.Abort()
+	pw.hold = false
 	if err := pw.seal(); err != nil {
 		return nil, err
 	}
@@ -246,7 +278,16 @@ func (pw *PackWriter) Abort() {
 		pw.streamEnc.Close()
 		pw.streamEnc = nil
 	}
-	pw.closeFile()
+	for _, p := range pw.full {
+		p.f.Close()
+		os.Remove(p.f.Name())
+	}
+	pw.full = nil
+	if pw.f != nil {
+		pw.f.Close()
+		os.Remove(pw.f.Name())
+		pw.f = nil
+	}
 }
 
 type fetchReq struct {
