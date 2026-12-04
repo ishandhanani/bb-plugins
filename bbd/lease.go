@@ -109,6 +109,7 @@ type ownerWatch struct {
 	renewedAt time.Time     // the owner's stamp last seen
 	since     time.Time     // when this box first saw that stamp
 	before    time.Duration // how old the lease already was then
+	renewed   bool          // the owner has renewed while we watched
 }
 
 func watchOwner(l *Lease) *ownerWatch {
@@ -117,7 +118,7 @@ func watchOwner(l *Lease) *ownerWatch {
 
 func (w *ownerWatch) quiet(l *Lease) time.Duration {
 	if !l.RenewedAt.Equal(w.renewedAt) {
-		w.renewedAt, w.since, w.before = l.RenewedAt, time.Now(), 0
+		w.renewedAt, w.since, w.before, w.renewed = l.RenewedAt, time.Now(), 0, true
 	}
 	return w.before + time.Since(w.since)
 }

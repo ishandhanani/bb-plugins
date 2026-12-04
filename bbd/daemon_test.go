@@ -893,3 +893,32 @@ func TestFailedTakeGivesLeaseBack(t *testing.T) {
 		t.Fatalf("a's local state: %+v", loc)
 	}
 }
+
+// BBD_TAKE_WAIT is for an owner that is alive. A dead one has to be watched
+// for BBD_STALE whatever the wait is. When take gave up first, it withdrew
+// its request, which made the lease object new again, and the next take
+// began counting from zero: with a wait shorter than BBD_STALE, a dead
+// owner's lease could never be taken without --force.
+func TestTakeWatchesSilentOwnerPastTakeWait(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	bx := newTestBox(t, b, "b")
+	// The bucket dates the lease to the second, so BBD_STALE is seconds here.
+	bx.cfg.TakeWait, bx.cfg.Stale = 50*time.Millisecond, 2500*time.Millisecond
+	// The owner's last renewal, just now. After it, it is dead.
+	if err := a.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	start := time.Now()
+	if err := bx.Take(ctx, false); err != nil {
+		t.Fatalf("take from an owner that stopped renewing: %v", err)
+	}
+	if waited := time.Since(start); waited < time.Second {
+		t.Fatalf("took after %s: the owner had not been silent for BBD_STALE", waited)
+	}
+	if l, _, _ := bx.getLease(ctx); l.Owner != "b" || l.Epoch != 2 {
+		t.Fatalf("lease after take: %+v", l)
+	}
+}

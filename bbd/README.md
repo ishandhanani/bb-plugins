@@ -42,7 +42,7 @@ stops bb at once and uploads nothing until a `take`.
 
 A take that fails or is interrupted undoes what it left in the lease: it clears its request, and if the owner had already released, it gives the lease back and the owner's daemon starts bb-app again. Only a take that is killed outright leaves a released lease behind; run `bbd take` on either box then.
 
-Whether the owner has gone silent is judged from the age the bucket reports for `lease.json` and from how long `take` has watched it since. The two boxes' clocks are never compared, so they do not have to agree.
+Whether the owner has gone silent is judged from the age the bucket reports for `lease.json` and from how long `take` has watched it since. The two boxes' clocks are never compared, so they do not have to agree. `BBD_TAKE_WAIT` is the patience for an owner that is renewing; one that has not renewed once since `take` began is watched until `BBD_STALE` has passed, also when that is longer.
 
 ### Content-addressed packs, bb.db, and sessions
 

@@ -537,7 +537,13 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 				fmt.Println("taking:", why)
 				break
 			}
-			if time.Now().After(deadline) {
+			// TakeWait is what an owner that is alive gets to release. One
+			// that has not renewed once since we began watching may be
+			// dead, and the only way to tell is to watch it for BBD_STALE.
+			// Giving up earlier would also start the count again: our own
+			// request and its withdrawal rewrite the lease object, so the
+			// next take would see it as new.
+			if time.Now().After(deadline) && watch.renewed {
 				return fmt.Errorf("%s did not release within %s; it may be busy uploading, or its final upload is failing (see its bbd log). Retry, or use --force if it is gone", l.Owner, d.cfg.TakeWait)
 			}
 			select {
