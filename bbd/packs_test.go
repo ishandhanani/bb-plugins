@@ -623,3 +623,37 @@ func TestPackCompaction(t *testing.T) {
 		t.Fatalf("compacted restore mismatch: %q %q", b1, b2)
 	}
 }
+
+// A fetch that is cancelled part-way must say so. It used to return nil with
+// some blobs never delivered, and restore then wrote an empty file over a
+// real one.
+func TestFetchBlobsReportsCancellation(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	// Two blobs in packs of their own, so they are two requests.
+	var refs []BlobRef
+	for i := range 2 {
+		pw := newPackWriter(ctx, b, func() string { return packKey(1, int64(i+1)) }, t.TempDir(), nil)
+		ref, err := pw.AddBytes([]byte(strings.Repeat("payload ", 100+i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := pw.Finish(); err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, ref)
+	}
+	got := 0
+	err := FetchBlobs(ctx, b, refs, 1, func(int, []byte) error {
+		got++
+		cancel() // the caller gives up after the first blob
+		return nil
+	})
+	if got == len(refs) {
+		t.Skip("both blobs arrived before the cancel took effect")
+	}
+	if err == nil {
+		t.Fatalf("FetchBlobs returned nil after delivering %d of %d blobs", got, len(refs))
+	}
+}

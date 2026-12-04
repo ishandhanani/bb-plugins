@@ -388,6 +388,11 @@ func fetchFrames(ctx context.Context, b *Bucket, refs []BlobRef, workers int, on
 	}
 	close(ch)
 	wg.Wait()
+	if firstErr == nil {
+		// Cancelled from outside: spans were skipped without an error of
+		// their own, and the caller must not take the gaps for blobs.
+		return ctx.Err()
+	}
 	return firstErr
 }
 
