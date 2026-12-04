@@ -1033,3 +1033,51 @@ func TestReloadedManifestRebindsBlockState(t *testing.T) {
 		t.Fatalf("pass 2 changed %d blocks; pass 4 kept the bucket's ref for %d of them", changed, kept)
 	}
 }
+
+// Compaction ends with a manifest write. When that write lands but reports
+// an error, the manifest in hand is behind the bucket's and does not name
+// the pack compaction just uploaded; pruning with it would delete that pack.
+func TestNoPruneAfterFailedCompaction(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	for _, name := range []string{"f1.txt", "f2.txt"} { // a pack each
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", name), "contents of "+name)
+		if err := a.uploadPass(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for p := range a.manifest.PackSizes {
+		a.manifest.PackSizes[p] = 40 << 20 // make every pack look sparse
+	}
+	ms.onPut = func(key string) (int, bool) {
+		if key != "bbd/"+manifestKey {
+			return 0, true
+		}
+		// Age every pack past the prune grace period, the new one included.
+		ms.mu.Lock()
+		for k, o := range ms.objs {
+			if strings.HasPrefix(k, "bbd/packs/") {
+				o.mod = time.Now().Add(-time.Hour).UTC()
+				ms.objs[k] = o
+			}
+		}
+		ms.mu.Unlock()
+		return http.StatusForbidden, true // lands; the answer is lost
+	}
+	a.maintainPacks(ctx)
+	ms.onPut = nil
+
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatalf("the manifest the bucket holds: %v", err)
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	for p := range collectLivePacks(stored, nil) {
+		if _, ok := ms.objs["bbd/"+p]; !ok {
+			t.Errorf("%s is named by the bucket's manifest and was pruned", p)
+		}
+	}
+}

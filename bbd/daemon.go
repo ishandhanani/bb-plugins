@@ -226,10 +226,11 @@ func (d *Daemon) maintainPacks(ctx context.Context) {
 		}
 		if _, err := d.sy.compactPacks(ctx, d.manifest, &d.metag, epoch, d.sy.bbRecipe); err != nil {
 			d.log.Warn("compact packs", "err", err)
-			if errors.Is(err, errPrecondition) {
-				d.manifest = nil
-				return nil
-			}
+			// No pruning after a failed compaction. Its manifest write may
+			// have landed all the same, and the manifest in hand would
+			// then lack the pack it just wrote. Read the manifest again.
+			d.manifest = nil
+			return nil
 		}
 		if n, err := prunePacks(ctx, d.b, d.manifest, epoch, 5*time.Minute); err != nil {
 			d.log.Warn("prune packs", "err", err)
