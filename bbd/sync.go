@@ -468,8 +468,9 @@ func sessionKeep(missing []string) func(string) bool {
 }
 
 // Upload syncs bb.db (as 64 KB content-addressed blocks), ~/.bb files, and
-// referenced agent sessions into one immutable pack object and atomically
-// advances manifest.json via If-Match. check is polled between items and
+// referenced agent sessions into immutable pack objects (one, unless the
+// pass has more than packMaxBytes to send) and atomically advances
+// manifest.json via If-Match. check is polled between items and
 // bb.db blocks; when it returns an error the pass ends with that error and
 // writes no manifest.
 func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epoch int64, check func() error) (int, error) {

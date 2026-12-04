@@ -212,7 +212,9 @@ func decodeRecipe(data []byte) (*BlockRecipe, error) {
 }
 
 // readDBBlocks reads a consistent snapshot of a live (or stopped) WAL SQLite
-// database via sqlite_dbpage in a brief read-only transaction. Pages are
+// database via sqlite_dbpage in one read-only transaction, which stays open
+// for the whole scan (about 1 s for a 1.5 GB db), so fn must not wait on
+// anything but the local disk. Pages are
 // placed at their exact byte offset (pgno-1)*pageSize so sparse gaps such as
 // SQLite's 1 GiB lock-byte page stay zero-filled at the right offset.
 func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte) error) (fileSize, pageSize, usedBlockSize int64, err error) {
