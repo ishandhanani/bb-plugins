@@ -806,3 +806,43 @@ func TestOldOwnerCannotPublishOverFencedManifest(t *testing.T) {
 		t.Fatalf("the old owner uploaded packs: %v", orphans)
 	}
 }
+
+// Two takes at once: this box writes the lease at epoch 2, and before it has
+// fenced the manifest the other box forces a take at epoch 3 and fences it.
+// This box must not start bb-app or record the lease as held.
+func TestTakeStopsWhenLeaseIsTakenAgain(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	bx := newTestBox(t, b, "b")
+	raced := false
+	ms.onPut = func(key string) (int, bool) {
+		// b's fence is on its way: a's forced take gets in first.
+		if key == "bbd/"+manifestKey && !raced {
+			raced = true
+			mutateLease(t, a, func(l *Lease) { l.Owner, l.Epoch, l.TakeoverBy = "a", 3, "" })
+			theirs := *a.manifestInBucket(t)
+			theirs.Epoch = 3
+			if _, err := b.PutJSON(ctx, manifestKey, &theirs, manifestETag(t, ms), false); err != nil {
+				t.Error(err)
+			}
+		}
+		return 0, true
+	}
+	if err := bx.Take(ctx, true); err == nil {
+		t.Fatal("take finished although another take got the lease")
+	}
+	if !raced {
+		t.Fatal("the race did not happen")
+	}
+	if bbState(bx) == "active" {
+		t.Error("bb-app started on a box that no longer holds the lease")
+	}
+	if loc := loadLocal(bx.cfg.State); loc.Held {
+		t.Errorf("local state records the lease as held: %+v", loc)
+	}
+	if m := a.manifestInBucket(t); m.Epoch != 3 {
+		t.Errorf("manifest epoch = %d, want the later take's 3", m.Epoch)
+	}
+}

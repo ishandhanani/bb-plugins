@@ -599,6 +599,18 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		if err := restore(); err != nil {
 			return err
 		}
+		// Unless it was not the previous owner: a manifest from a later
+		// epoch means another take has the lease by now.
+		if d.manifest.Epoch > nl.Epoch {
+			return fmt.Errorf("the lease was taken again during this take (manifest is at epoch %d, this take got epoch %d); bb-app is not started", d.manifest.Epoch, nl.Epoch)
+		}
+	}
+	// The restores above took time. Start bb-app only if the lease is still
+	// the one this take wrote; after this, the daemon's renewals watch it.
+	if cur, _, err := d.getLease(ctx); err != nil {
+		return fmt.Errorf("re-read lease before starting bb-app: %w", err)
+	} else if cur.Owner != me || cur.Epoch != nl.Epoch {
+		return fmt.Errorf("the lease was taken again during this take (now %s epoch %d); bb-app is not started", cur.Owner, cur.Epoch)
 	}
 	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch, Held: true}); err != nil {
 		return err
