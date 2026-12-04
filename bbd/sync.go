@@ -218,8 +218,11 @@ type Syncer struct {
 
 	// failed lists what the last Upload could not read. The bucket keeps
 	// its older copy of each, which is right under a live bb and wrong for
-	// the final pass before a release.
-	failed []string
+	// the final pass before a release. unreadDirs are the paths among them
+	// that could not be listed: what the manifest has below one is unknown
+	// to this pass, not gone.
+	failed     []string
+	unreadDirs []string
 
 	// packSeq is the highest pack sequence this process has handed out;
 	// see packNamer.
@@ -309,16 +312,42 @@ func fpOf(fi fs.FileInfo) string {
 	return string(b)
 }
 
+// unread records a path an upload pass could not read. "It is not there" is
+// not such a case: files and directories vanish under a live bb all the
+// time, and then they are simply gone.
+func (s *Syncer) unread(rel string, err error) {
+	if err == nil || errors.Is(err, fs.ErrNotExist) {
+		return
+	}
+	s.failed = append(s.failed, rel+": "+err.Error())
+	s.unreadDirs = append(s.unreadDirs, rel)
+}
+
+// underUnread says p is, or lies below, a path this pass could not read.
+func (s *Syncer) underUnread(p string) bool {
+	for _, dir := range s.unreadDirs {
+		if p == dir || strings.HasPrefix(p, dir+"/") {
+			return true
+		}
+	}
+	return false
+}
+
 // walkPlain lists files under root (or root itself) as items keyed by their
-// path relative to $HOME.
-func (s *Syncer) walkPlain(root string) []item {
+// path relative to $HOME. onErr, when not nil, is told each path that could
+// not be read; the walk goes on without it.
+func (s *Syncer) walkPlain(root string, onErr func(rel string, err error)) []item {
 	var out []item
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
 		rel, _ := filepath.Rel(s.home, p)
 		rel = filepath.ToSlash(rel)
+		if err != nil {
+			// root itself, or a directory that could not be listed.
+			if onErr != nil {
+				onErr(rel, err)
+			}
+			return nil
+		}
 		if strings.HasPrefix(rel, ".bb/") && bbSkip(strings.TrimPrefix(rel, ".bb/")) {
 			if d.IsDir() {
 				return filepath.SkipDir
@@ -330,6 +359,9 @@ func (s *Syncer) walkPlain(root string) []item {
 		}
 		fi, err := d.Info()
 		if err != nil {
+			if onErr != nil {
+				onErr(rel, err)
+			}
 			return nil
 		}
 		it := item{rel: rel, abs: p, size: fi.Size(), mtime: fi.ModTime().UnixNano(), mode: uint32(fi.Mode().Perm())}
@@ -360,7 +392,7 @@ func mustReadlink(p string) string {
 }
 
 func (s *Syncer) collect() ([]item, []string, error) {
-	items := s.walkPlain(filepath.Join(s.home, ".bb"))
+	items := s.walkPlain(filepath.Join(s.home, ".bb"), s.unread)
 	sess, missing, err := s.sessionItems()
 	if err != nil {
 		return nil, nil, err
@@ -489,7 +521,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	})
 	defer pw.Abort()
 	s.staged = map[string]cacheEnt{}
-	s.failed = nil
+	s.failed, s.unreadDirs = nil, nil
 
 	// 1. bb.db 64 KB block diff.
 	bbManifest, bbNext, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
@@ -553,7 +585,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	var deleted int
 	keepSession := sessionKeep(missing)
 	for p := range remote.Files {
-		if _, ok := present[p]; ok || keepSession(p) {
+		if _, ok := present[p]; ok || keepSession(p) || s.underUnread(p) {
 			continue
 		}
 		touch(p)
@@ -965,7 +997,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	// into a directory, or the reverse, the old entry here is in the way of
 	// the new one.
 	var removed int
-	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb")) {
+	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), nil) {
 		if _, ok := m.Files[it.rel]; ok {
 			continue
 		}

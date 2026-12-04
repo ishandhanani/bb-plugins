@@ -9,6 +9,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -116,12 +117,14 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 	if ids := refs["claude-code"]; len(ids) > 0 {
 		want := set(ids)
 		root := filepath.Join(s.home, ".claude", "projects")
-		projects, _ := os.ReadDir(root)
+		projects, err := os.ReadDir(root)
+		s.unread(".claude/projects", err)
 		for _, p := range projects {
 			if !p.IsDir() {
 				continue
 			}
-			ents, _ := os.ReadDir(filepath.Join(root, p.Name()))
+			ents, err := os.ReadDir(filepath.Join(root, p.Name()))
+			s.unread(".claude/projects/"+p.Name(), err)
 			for _, e := range ents {
 				id := strings.TrimSuffix(e.Name(), ".jsonl")
 				if !want[id] {
@@ -131,7 +134,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 					continue // <id>.jsonl must be a file, <id> a dir
 				}
 				found[id] = true
-				items = append(items, markAppendable(s.walkPlain(filepath.Join(root, p.Name(), e.Name())))...)
+				items = append(items, markAppendable(s.walkPlain(filepath.Join(root, p.Name(), e.Name()), s.unread))...)
 			}
 		}
 	}
@@ -142,7 +145,12 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 		for _, sub := range []string{"sessions", "archived_sessions"} {
 			root := filepath.Join(s.home, ".codex", sub)
 			_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-				if err != nil || d.IsDir() {
+				if err != nil {
+					rel, _ := filepath.Rel(s.home, p)
+					s.unread(filepath.ToSlash(rel), err)
+					return nil
+				}
+				if d.IsDir() {
 					return nil
 				}
 				n := d.Name()
@@ -153,7 +161,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 				for _, id := range ids {
 					if want[id] && strings.HasSuffix(base, "-"+id) {
 						found[id] = true
-						items = append(items, markAppendable(s.walkPlain(p))...)
+						items = append(items, markAppendable(s.walkPlain(p, s.unread))...)
 					}
 				}
 				return nil
@@ -376,8 +384,10 @@ func qident(s string) string { return `"` + strings.ReplaceAll(s, `"`, `""`) + `
 // fingerprint is a cheap SQL probe so an unchanged session is not exported.
 func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error) {
 	path := s.devinDB()
-	if _, err := os.Stat(path); err != nil {
-		return nil, nil
+	if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil // Devin was never run on this box
+	} else if err != nil {
+		return nil, err
 	}
 	db, err := openSQLite(path, true)
 	if err != nil {
@@ -392,7 +402,9 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 	var items []item
 	for _, id := range ids {
 		var n int
-		if err := db.QueryRow(`SELECT count(*) FROM sessions WHERE id = ?`, id).Scan(&n); err != nil || n == 0 {
+		if err := db.QueryRow(`SELECT count(*) FROM sessions WHERE id = ?`, id).Scan(&n); err != nil {
+			return items, fmt.Errorf("look up session %s: %w", id, err)
+		} else if n == 0 {
 			continue
 		}
 		// Row counts and the highest rowid per table, plus the whole

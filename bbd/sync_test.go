@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -533,7 +534,7 @@ func TestWalkFingerprintMatchesStatFP(t *testing.T) {
 	mustWrite(t, filepath.Join(home, ".bb", "run.sh"), "#!/bin/sh\n")
 	os.Chmod(filepath.Join(home, ".bb", "run.sh"), 0o755)
 	s := &Syncer{home: home}
-	items := s.walkPlain(filepath.Join(home, ".bb"))
+	items := s.walkPlain(filepath.Join(home, ".bb"), nil)
 	if len(items) != 2 {
 		t.Fatalf("items = %+v", items)
 	}
@@ -1085,5 +1086,68 @@ func TestRestoreReportsFileItCannotRemove(t *testing.T) {
 	}
 	if got, _ := os.ReadFile(filepath.Join(homeB, ".bb", "kept.txt")); string(got) != "kept" {
 		t.Errorf("the rest of the restore did not happen: kept.txt = %q", got)
+	}
+}
+
+// A directory the pass cannot list tells it nothing about what is inside.
+// The entries the manifest has below it must stay, and the pass must not
+// count as a clean one: a release after it would hand over older copies, and
+// with the entries dropped the taker would delete the files.
+func TestUnreadableDirectoryIsNotADeletion(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists unreadable directories")
+	}
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	home := t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL), ('t2', 'codex', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-1','thread/identity'), ('e2','t2','sess-2','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	in := func(rel string) string { return filepath.Join(home, filepath.FromSlash(rel)) }
+	kept := []string{
+		".bb/sub/a.txt", ".bb/sub/deep/b.txt",
+		".claude/projects/p/sess-1.jsonl",
+		".codex/sessions/2026/12/rollout-x-sess-2.jsonl",
+	}
+	for _, rel := range append(kept, ".bb/gone.txt") {
+		mustWrite(t, in(rel), rel)
+	}
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upload()
+	if len(sy.failed) != 0 {
+		t.Fatalf("clean pass has failures: %v", sy.failed)
+	}
+
+	locked := []string{".bb/sub", ".claude/projects/p", ".codex/sessions/2026"}
+	for _, rel := range locked {
+		if err := os.Chmod(in(rel), 0); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(in(rel), 0o755) })
+	}
+	os.Remove(in(".bb/gone.txt")) // a real deletion, in a directory that can be read
+	upload()
+
+	for _, rel := range kept {
+		if _, ok := m.Files[rel]; !ok {
+			t.Errorf("%s was dropped from the manifest because its directory could not be read", rel)
+		}
+	}
+	if _, ok := m.Files[".bb/gone.txt"]; ok {
+		t.Error(".bb/gone.txt is still in the manifest")
+	}
+	for _, rel := range locked {
+		if !slices.ContainsFunc(sy.failed, func(f string) bool { return strings.HasPrefix(f, rel+": ") }) {
+			t.Errorf("the pass does not report %s as unread: %v", rel, sy.failed)
+		}
 	}
 }
