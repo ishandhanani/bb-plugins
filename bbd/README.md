@@ -31,53 +31,24 @@ The owner's daemon:
   (minus logs, runtime, worktrees, bin, locks and per-box json), and
   incremental deltas for the Claude Code, Codex and Devin sessions that live
   bb threads point at;
-- updates `manifest.json` with `If-Match` and periodically compacts sparse
-  packs and prunes packs older than the previous tenure. A box that lost the
-  lease cannot replace the new owner's manifest: `take` rewrites
-  `manifest.json` once as soon as it has the lease, which makes the ETag the
-  old owner holds stale, and if the old owner published first, `take`
-  restores again from what it published;
-- on a takeover request: stops bb-app, runs one final upload pass, and marks
-  the lease released to the requester. If that pass could not read an item
-  (the owner's log names it), the owner keeps the lease and tries again on
-  its next tick, so a release never hands over an older copy.
+- updates `manifest.json` with `If-Match` and periodically compacts sparse packs and prunes packs older than the previous tenure. A box that lost the lease cannot replace the new owner's manifest: `take` rewrites `manifest.json` once as soon as it has the lease, which makes the ETag the old owner holds stale, and if the old owner published first, `take` restores again from what it published;
+- on a takeover request: stops bb-app, runs one final upload pass, and marks the lease released to the requester. If that pass could not read an item (the owner's log names it), the owner keeps the lease and tries again on its next tick, so a release never hands over an older copy.
 
 Every other daemon keeps bb-app stopped and polls every 30 s. If a daemon
 finds that the lease it thought it held now has another owner or epoch, it
 stops bb at once and uploads nothing until a `take`.
 
-`take` writes a takeover request, waits up to 2 min for the release (or goes
-ahead if the owner has not renewed in 2 min, or with `--force`), patches
-bb.db, files, and sessions incrementally, takes the lease with the next
-epoch, and starts bb-app. It refuses when this box's bb-app version differs
-from the one in the lease. A box reads its version from the `package.json` of
-the `bb-app.js` in the unit's `ExecStart`; the owner writes its own into the
-lease as it renews (re-read every `BBD_UPLOAD_EVERY`) and once more when it
-releases, so the lease follows an upgrade made during a tenure. `take` checks
-before it asks and again before it restores.
+`take` writes a takeover request, waits up to 2 min for the release (or goes ahead if the owner has not renewed in 2 min, or with `--force`), patches bb.db, files, and sessions incrementally, takes the lease with the next epoch, and starts bb-app. It refuses when this box's bb-app version differs from the one in the lease. A box reads its version from the `package.json` of the `bb-app.js` in the unit's `ExecStart`; the owner writes its own into the lease as it renews (re-read every `BBD_UPLOAD_EVERY`) and once more when it releases, so the lease follows an upgrade made during a tenure. `take` checks before it asks and again before it restores.
 
 Whether the owner has gone silent is judged from the age the bucket reports for `lease.json` and from how long `take` has watched it since. The two boxes' clocks are never compared, so they do not have to agree.
 
 ### Content-addressed packs, bb.db, and sessions
 
-Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>.pack`)
-deduplicated by SHA-256 across all live blobs. Each upload pass writes one
-pack object plus `manifest.json` (two R2 PUTs). A pack is closed at 256 MB, so
-a pass with more than that to send, such as the first one, writes several
-packs, each its own PUT. Restores coalesce nearby blobs per pack and fetch
-them in parallel with HTTP `Range` requests.
+Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>.pack`) deduplicated by SHA-256 across all live blobs. Each upload pass writes one pack object plus `manifest.json` (two R2 PUTs). A pack is closed at 256 MB, so a pass with more than that to send, such as the first one, writes several packs, each its own PUT. Restores coalesce nearby blobs per pack and fetch them in parallel with HTTP `Range` requests.
 
 `manifest.json` is only the root of a snapshot: the epoch, the live packs, the ref of the `bb.db` recipe, and the refs of 256 file-table chunks. The table itself (one entry per mirrored file or session) is stored as those chunks inside the packs. A file's chunk depends on its path alone, so a pass uploads the chunks whose entries changed and leaves the rest. With the 88,000 files of a real `~/.bb` the table is 40 MB as one JSON object; as chunks, a pass that changes one file uploads a 46 KB `manifest.json` and a 29 KB pack.
 
-- **`bb.db`:** Read in a brief read-only transaction through SQLite's
-  `sqlite_dbpage` virtual table (so WAL frames are merged consistently with no
-  long-lived read lock, no checkpointing by bbd, and no extra tables added to
-  `bb.db`), split into 64 KB blocks, and stored as a compact binary block
-  recipe in the pack, itself in chunks of 256 block refs so that a pass
-  uploads only the recipe chunks with a changed block. On `take`, bbd hashes the box's existing `bb.db`, clones
-  it (`FICLONE` where supported), downloads only the blocks that differ, runs
-  `PRAGMA quick_check`, and swaps it into place. The new tenure reuses all
-  unchanged blocks already in R2 without re-uploading a full snapshot.
+- **`bb.db`:** Read in a brief read-only transaction through SQLite's `sqlite_dbpage` virtual table (so WAL frames are merged consistently with no long-lived read lock, no checkpointing by bbd, and no extra tables added to `bb.db`), split into 64 KB blocks, and stored as a compact binary block recipe in the pack, itself in chunks of 256 block refs so that a pass uploads only the recipe chunks with a changed block. On `take`, bbd hashes the box's existing `bb.db`, clones it (`FICLONE` where supported), downloads only the blocks that differ, runs `PRAGMA quick_check`, and swaps it into place. The new tenure reuses all unchanged blocks already in R2 without re-uploading a full snapshot.
 - **Files under `~/.bb`:** Paths are relative to `$HOME`. Plugin `*.db` files
   are copied with SQLite's online backup API, never read off disk. Unchanged
   files are skipped by `(size, mtime, mode)` cache, and deleted files are
@@ -88,15 +59,7 @@ them in parallel with HTTP `Range` requests.
     append-only `.jsonl` logs upload only newly appended trailing bytes as
     incremental segments (resetting cleanly on truncation/rewrite or every 32
     segments).
-  - Devin (`~/.local/share/devin/cli/sessions.db`): moves rows for referenced
-    sessions as a chain of JSON-lines segments — an initial `full` snapshot
-    followed by small `delta` segments carrying only new append-only rows
-    (`rowid > watermark`), the session row, and the tool-call and other
-    rewritten-in-place rows whose content changed since the last segment
-    (plus the keys of rows that are gone). Import applies
-    only unseen segments in a single transaction, updating `sessions` in place
-    and inserting only new `message_nodes` so Devin's FTS5 triggers index only
-    new messages and other sessions on the box are never touched.
+  - Devin (`~/.local/share/devin/cli/sessions.db`): moves rows for referenced sessions as a chain of JSON-lines segments — an initial `full` snapshot followed by small `delta` segments carrying only new append-only rows (`rowid > watermark`), the session row, and the tool-call and other rewritten-in-place rows whose content changed since the last segment (plus the keys of rows that are gone). Import applies only unseen segments in a single transaction, updating `sessions` in place and inserting only new `message_nodes` so Devin's FTS5 triggers index only new messages and other sessions on the box are never touched.
 
 ## Setup
 
@@ -108,10 +71,7 @@ You need, before anything runs:
 2. **A 1Password item** (default `op://ssh/bbd-r2`) with the fields
    `access-key-id` (the token id), `secret-access-key` (SHA-256 of the token
    value) and `endpoint` (`https://<account>.r2.cloudflarestorage.com`).
-3. **A 1Password service-account token on each box** that can read that
-   item, at `~/.config/op/ssh-agent-token`. bbd reads the credentials with
-   `op read` at startup and never writes them to disk. (Without 1Password:
-   see `BBD_S3_*` under Settings.)
+3. **A 1Password service-account token on each box** that can read that item, at `~/.config/op/ssh-agent-token`. bbd reads the credentials with `op read` at startup and never writes them to disk. (Without 1Password: see `BBD_S3_*` under Settings.)
 4. **The same home path on both boxes,** because bb and the agents store
    absolute paths. A box whose user differs bind-mounts its home there.
 5. **The same bb-app version on both boxes;** `take` refuses otherwise.
@@ -137,17 +97,9 @@ WantedBy=default.target
 Then on the box with the real state: `bbd init`, and `systemctl --user
 enable --now bbd` on both boxes.
 
-The lease names a box by `BBD_HOST`, which defaults to the short hostname, so
-the two boxes must differ in it. If their hostnames are the same, set a
-different `BBD_HOST` on each box, both in the unit and in the shell that runs
-`bbd init` and `bbd take`: a box that uses one name in the service and
-another on the command line does not recognise its own lease.
+The lease names a box by `BBD_HOST`, which defaults to the short hostname, so the two boxes must differ in it. If their hostnames are the same, set a different `BBD_HOST` on each box, both in the unit and in the shell that runs `bbd init` and `bbd take`: a box that uses one name in the service and another on the command line does not recognise its own lease.
 
-Also run `systemctl --user disable bb-app.service` on both boxes, so that
-only bbd starts bb-app. An enabled `bb-app.service` comes up at boot on the
-standby box as well and runs on that box's stale state until bbd stops it.
-bbd does stop it as its first step on a box that does not hold the lease,
-before it reads credentials, but a bbd that is not running at all cannot.
+Also run `systemctl --user disable bb-app.service` on both boxes, so that only bbd starts bb-app. An enabled `bb-app.service` comes up at boot on the standby box as well and runs on that box's stale state until bbd stops it. bbd does stop it as its first step on a box that does not hold the lease, before it reads credentials, but a bbd that is not running at all cannot.
 
 Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 `BBD_HOST` [short hostname], `BBD_BUCKET` [bbd], `BBD_PREFIX` [bbd],
@@ -160,13 +112,9 @@ Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 [10s], `BBD_POLL` [30s], `BBD_UPLOAD_EVERY` [1m], `BBD_TAKE_WAIT` [2m],
 `BBD_STALE` [2m]. `BBD_DEBUG=1` for verbose logs.
 
-When `BBD_S3_ACCESS_KEY_ID`, `BBD_S3_SECRET_ACCESS_KEY` and `BBD_S3_ENDPOINT`
-are all set, bbd uses them as the credentials and does not call `op`. The e2e
-scripts run this way; so can a box without 1Password.
+When `BBD_S3_ACCESS_KEY_ID`, `BBD_S3_SECRET_ACCESS_KEY` and `BBD_S3_ENDPOINT` are all set, bbd uses them as the credentials and does not call `op`. The e2e scripts run this way; so can a box without 1Password.
 
-`bbd init` only checks that no lease exists. It does not require an empty
-bucket: if an earlier run left a `manifest.json` under the prefix, init
-uploads what differs from it and then creates the lease.
+`bbd init` only checks that no lease exists. It does not require an empty bucket: if an earlier run left a `manifest.json` under the prefix, init uploads what differs from it and then creates the lease.
 
 ## Build and test
 
