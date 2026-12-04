@@ -107,12 +107,13 @@ You need, before anything runs:
 # ~/.config/systemd/user/bbd.service
 [Unit]
 Description=bbd: hand bb between boxes
-After=network-online.target
 
 [Service]
 ExecStart=%h/.local/bin/bbd run
 # bb runs with HOME=/home/ubuntu on both boxes; bbd must see the same home.
 Environment=HOME=/home/ubuntu
+# The user manager has no network-online.target to wait for. When bbd starts
+# before the network is up it exits, and this starts it again.
 Restart=always
 RestartSec=10
 
