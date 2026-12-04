@@ -49,7 +49,8 @@ while (Date.now() < end) {
   if (i % 10 === 0) {
     maintenance(() => {
       // bb's incremental vacuum; with a 100 ms busy timeout it may lose to
-      // a Litestream checkpoint, which bb tolerates.
+      // the read snapshot bbd holds during its sqlite_dbpage scan, which
+      // bb tolerates.
       try {
         db.pragma("wal_checkpoint(PASSIVE)");
         db.pragma("incremental_vacuum(200)");
