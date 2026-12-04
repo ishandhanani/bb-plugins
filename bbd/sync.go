@@ -207,7 +207,9 @@ type Syncer struct {
 	// Upload merges staged into cache after that PUT and drops it otherwise.
 	staged map[string]cacheEnt
 	// cacheDirty says the cache in memory differs from cache.json, and
-	// cacheSaved when cache.json was last written.
+	// cacheSaved when cache.json was last written. devinDirty says a Devin
+	// entry changed since devin.json was written.
+	devinDirty bool
 	cacheDirty bool
 	cacheSaved time.Time
 
@@ -245,15 +247,52 @@ func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
 	if f, err := os.ReadFile(filepath.Join(state, "cache.json")); err == nil {
 		_ = json.Unmarshal(f, &s.cache)
 	}
+	// devin.json is the newer word on every Devin entry: it is written with
+	// each delta, cache.json only now and then.
+	if f, err := os.ReadFile(filepath.Join(state, "devin.json")); err == nil {
+		var devin map[string]cacheEnt
+		if json.Unmarshal(f, &devin) == nil {
+			for rel := range s.cache {
+				if isDevinRel(rel) {
+					delete(s.cache, rel)
+				}
+			}
+			maps.Copy(s.cache, devin)
+		}
+	}
 	return s
 }
 
+func isDevinRel(rel string) bool { return strings.HasPrefix(rel, "@devin/") }
+
+// saveCache writes the whole cache: cache.json, and devin.json beside it.
 func (s *Syncer) saveCache() {
 	b, _ := json.Marshal(s.cache)
 	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, 0o600, false); err != nil {
 		s.log.Warn("save cache", "err", err)
 	}
+	s.saveDevin()
 	s.cacheDirty, s.cacheSaved = false, time.Now()
+}
+
+// saveDevin writes the Devin entries alone, to devin.json. They are a few
+// hundred KB at most, where cache.json is 20 MB for a real ~/.bb, and unlike
+// a file's fingerprint they must not wait: a Devin entry records which
+// segments of the session's chain this box holds, and restore applies the
+// rest. With the manifest ahead of the disk, an owner that died and later
+// took the session back would apply a delta to rows it wrote itself, and a
+// table without a unique key (Devin's prompt_history) would get them twice.
+func (s *Syncer) saveDevin() {
+	devin := map[string]cacheEnt{}
+	for rel, ce := range s.cache {
+		if isDevinRel(rel) {
+			devin[rel] = ce
+		}
+	}
+	b, _ := json.Marshal(devin)
+	if err := writeFileAtomic(filepath.Join(s.state, "devin.json"), b, 0o600, false); err != nil {
+		s.log.Warn("save devin cache", "err", err)
+	}
 }
 
 // cacheSaveEvery bounds how often an upload pass writes cache.json for file
@@ -262,10 +301,10 @@ func (s *Syncer) saveCache() {
 // again every minute. For a file, what a crash loses is its fingerprint: it
 // is read once more and found to be in the bucket already.
 //
-// A Devin entry is not covered by the interval; see commitStaged.
+// A Devin entry is not covered by the interval; see saveDevin.
 var cacheSaveEvery = 10 * time.Minute
 
-// flushCache writes cache.json now if the cache has unsaved entries.
+// flushCache writes the cache now if it has unsaved entries.
 func (s *Syncer) flushCache() {
 	if s.cacheDirty {
 		s.saveCache()
@@ -608,6 +647,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		if _, ok := s.cache[p]; ok {
 			delete(s.cache, p)
 			s.cacheDirty = true
+			s.devinDirty = s.devinDirty || isDevinRel(p)
 		}
 		deleted++
 	}
@@ -700,23 +740,20 @@ func (s *Syncer) packNamer(epoch int64, seq *int64) func() string {
 // commitStaged makes the pass's cache entries real. Call it only when the
 // bucket holds the bytes they describe.
 func (s *Syncer) commitStaged() {
-	chain := false
 	for rel, ce := range s.staged {
 		s.cache[rel] = ce
 		s.cacheDirty = true
-		chain = chain || len(ce.Applied) > 0
+		s.devinDirty = s.devinDirty || isDevinRel(rel)
 	}
 	s.staged = nil
 	// An idle pass leaves nothing dirty and writes nothing. File entries
-	// wait for cacheSaveEvery. A Devin entry does not: it records which
-	// segments of the session's chain this box holds, and restore applies
-	// the rest. If the manifest had the longer chain and the disk the
-	// shorter one, an owner that died there would, on taking the session
-	// back, apply a delta to rows it wrote itself, and a table without a
-	// unique key (Devin's prompt_history) would get them twice.
-	if s.cacheDirty && (chain || time.Since(s.cacheSaved) >= cacheSaveEvery) {
+	// wait for cacheSaveEvery; Devin entries go to devin.json at once.
+	if s.cacheDirty && time.Since(s.cacheSaved) >= cacheSaveEvery {
 		s.saveCache()
+	} else if s.devinDirty {
+		s.saveDevin()
 	}
+	s.devinDirty = false
 }
 
 func entryHasContent(e Entry) bool {

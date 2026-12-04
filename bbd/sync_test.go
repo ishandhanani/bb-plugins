@@ -670,12 +670,21 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 		}
 	}
 	upload()
+	cacheFile, err := os.Stat(filepath.Join(state, "cache.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	// A second prompt goes out as a delta, well inside cacheSaveEvery.
 	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('second', 'sess-d')`)
 	exec(`UPDATE sessions SET last_activity_at = 2 WHERE id = 'sess-d'`)
 	upload()
 	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
 		t.Fatalf("session chain has %d segments, want a full one and a delta", n)
+	}
+	// The chain went to devin.json; the file entries' cache.json, which is
+	// megabytes for a real tree, was not written again for it.
+	if now, err := os.Stat(filepath.Join(state, "cache.json")); err != nil || !os.SameFile(cacheFile, now) {
+		t.Errorf("a Devin delta rewrote cache.json (%v)", err)
 	}
 
 	// The owner dies here. A later take on this box knows what is on disk.
