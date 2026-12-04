@@ -267,3 +267,95 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 		})
 	}
 }
+
+func TestManifestPathCheck(t *testing.T) {
+	ok := []string{
+		".bb/thread-storage/t1/main..feature.diff", // ".." inside a name is not a parent
+		".bb/auth.json",
+		".claude/projects/-home-x/11111111.jsonl",
+		".codex/sessions/2026/12/01/rollout-x.jsonl",
+		".codex/archived_sessions/rollout-x.jsonl",
+		"@devin/sess.jsonl",
+	}
+	bad := []string{
+		"../x", ".bb/../.ssh/authorized_keys", ".bb/a/../../.bashrc", "/etc/passwd", ".bb//x", "",
+		".ssh/authorized_keys", ".bashrc", ".config/systemd/user/evil.service", ".claude/settings.json",
+		// What ~/.bb keeps for one box alone, which Upload never reads.
+		".bb/bin/bb", ".bb/logs/x/y.log", ".bb/runtime/sock", ".bb/bb.db", ".bb/config.json",
+		".bb/plugins/p/data.db-wal",
+	}
+	for _, p := range ok {
+		if err := checkManifestPath(p, nil); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
+	}
+	for _, p := range bad {
+		if err := checkManifestPath(p, nil); err == nil {
+			t.Errorf("%q accepted", p)
+		}
+	}
+	// An entry is a file or a symlink, so nothing may lie below one.
+	table := map[string]Entry{".bb/x": {Kind: kindLink}, ".bb/x-ray/f": {}, ".claude/projects/p/s.jsonl": {}}
+	for p, want := range map[string]bool{
+		".bb/x": true, ".bb/x-ray/f": true, ".bb/xy": true,
+		".bb/x/authorized_keys": false, ".bb/x/a/b": false, ".claude/projects/p/s.jsonl/sub": false,
+	} {
+		if err := checkManifestPath(p, table); (err == nil) != want {
+			t.Errorf("%q with the table: err = %v, want accepted = %v", p, err, want)
+		}
+	}
+}
+
+// A file whose name contains ".." must go through a take, and a manifest
+// that names a path outside the synced roots must not be written at all.
+func TestRestoreChecksPaths(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	rel := ".bb/thread-storage/t1/main..feature.diff"
+	mustWrite(t, filepath.Join(homeA, rel), "diff")
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	if err := syB.ApplyFiles(ctx, m); err != nil {
+		t.Fatalf("restore of %s: %v", rel, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(homeB, rel)); string(got) != "diff" {
+		t.Fatalf("%s = %q", rel, got)
+	}
+
+	// A symlink entry with another entry below it: the lower one would be
+	// written through the link, here into ~/.ssh.
+	through := &Manifest{Files: map[string]Entry{
+		rel:                     m.Files[rel],
+		".bb/x":                 {Kind: kindLink, Link: "../.ssh", SHA: "00"},
+		".bb/x/authorized_keys": m.Files[rel],
+	}}
+	if err := os.MkdirAll(filepath.Join(homeB, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syB.ApplyFiles(ctx, through); err == nil {
+		t.Fatal("manifest with an entry below a symlink entry was applied")
+	}
+	for _, p := range []string{".bb/x", ".ssh/authorized_keys"} {
+		if _, err := os.Lstat(filepath.Join(homeB, p)); err == nil {
+			t.Errorf("%s was written from a refused manifest", p)
+		}
+	}
+
+	m.Files[".ssh/authorized_keys"] = m.Files[rel]
+	mustWrite(t, filepath.Join(homeA, ".bb", "more.txt"), "more")
+	m.Files[".bb/more.txt"] = m.Files[rel]
+	if err := syB.ApplyFiles(ctx, m); err == nil {
+		t.Fatal("manifest naming ~/.ssh was applied")
+	}
+	for _, p := range []string{".ssh/authorized_keys", ".bb/more.txt"} {
+		if _, err := os.Lstat(filepath.Join(homeB, p)); err == nil {
+			t.Errorf("%s was written from a refused manifest", p)
+		}
+	}
+}

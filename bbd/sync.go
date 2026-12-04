@@ -12,6 +12,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -677,6 +678,58 @@ func prefixSegMatch(segs []BlobRef, applied []string) int {
 // from ApplyFiles means the tree was not restored.
 var errPartialRestore = errors.New("items failed to restore")
 
+// syncRoots are the only places Upload reads, so they are the only places a
+// manifest may name.
+var syncRoots = []string{".bb/", ".claude/projects/", ".codex/sessions/", ".codex/archived_sessions/", "@devin/"}
+
+// checkManifestPath refuses a path that Upload could not have produced and
+// that restore must therefore not write. files is the manifest's table. The
+// manifest decides file contents, modes and symlink targets, so whoever can
+// write the bucket could otherwise plant ~/.ssh or a systemd unit on the
+// next take; the check also stops a damaged manifest early. A path passes
+// when all of this holds:
+//
+//   - it is in clean relative form, with no parent component;
+//   - it lies under one of syncRoots;
+//   - under ~/.bb, neither it nor a directory above it is something bbSkip
+//     keeps for one box alone (bin, logs, runtime, bb.db, ...);
+//   - no directory above it is itself an entry. An entry is a file or a
+//     symlink, never a directory, so the pair cannot come from a real tree,
+//     and with a symlink as the upper entry the lower one would be written
+//     through it to wherever it points.
+//
+// This is about what the manifest names. It does not look at this box: a
+// directory that is already a symlink here is not seen by it.
+func checkManifestPath(p string, files map[string]Entry) error {
+	if p != path.Clean(p) || !filepath.IsLocal(filepath.FromSlash(p)) {
+		return fmt.Errorf("manifest path %q escapes home", p)
+	}
+	var root string
+	for _, r := range syncRoots {
+		if strings.HasPrefix(p, r) {
+			root = r
+			break
+		}
+	}
+	if root == "" {
+		return fmt.Errorf("manifest path %q is outside what bbd syncs", p)
+	}
+	// Every directory above p within the root, and then p itself.
+	rel := p[len(root):]
+	for i := 0; i <= len(rel); i++ {
+		if i < len(rel) && rel[i] != '/' {
+			continue
+		}
+		if root == ".bb/" && bbSkip(rel[:i]) {
+			return fmt.Errorf("manifest path %q is outside what bbd syncs", p)
+		}
+		if _, ok := files[p[:len(root)+i]]; ok && i < len(rel) {
+			return fmt.Errorf("manifest path %q lies under the entry %q", p, p[:len(root)+i])
+		}
+	}
+	return nil
+}
+
 type restorePlan struct {
 	rel          string
 	abs          string
@@ -719,10 +772,12 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	)
 
 	for _, p := range paths {
-		e := m.Files[p]
-		if strings.Contains(p, "..") {
-			return fmt.Errorf("manifest path %q escapes home", p)
+		if err := checkManifestPath(p, m.Files); err != nil {
+			return err
 		}
+	}
+	for _, p := range paths {
+		e := m.Files[p]
 		abs := filepath.Join(s.home, filepath.FromSlash(p))
 
 		switch e.Kind {
