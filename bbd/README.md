@@ -134,10 +134,7 @@ the one in bb-app's own install, so the writer behaves like bb.
 
 ## Known limits
 
-- Crash RPO equals `BBD_UPLOAD_EVERY` (default 1 min): a clean `bbd take`
-  flushes the final state after stopping bb (zero data loss), whereas a sudden
-  hard power loss on the owner loses writes made since the last upload pass.
-  Lower `BBD_UPLOAD_EVERY` (e.g. `15s`) if you want a tighter window.
+- Crash RPO is the time since the last upload pass that succeeded: `BBD_UPLOAD_EVERY` (default 1 min) while passes succeed, longer while the bucket cannot be reached (`bbd status` shows the last upload). A clean `bbd take` flushes the final state after stopping bb (zero data loss), whereas a sudden hard power loss on the owner loses writes made since that pass. Lower `BBD_UPLOAD_EVERY` (e.g. `15s`) if you want a tighter window.
 - Right after bb runs `VACUUM` on `bb.db`, pages shift across blocks, so the
   next upload pass ships a larger pack (blocks that stayed identical still
   deduplicate by hash).
