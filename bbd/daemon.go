@@ -642,12 +642,16 @@ func (d *Daemon) Init(ctx context.Context) error {
 	if _, err := os.Stat(d.bbDB()); err != nil {
 		return fmt.Errorf("no bb.db here: %w", err)
 	}
-	l := &Lease{Owner: d.cfg.Host, Epoch: 1, State: stateHeld, BBVersion: ver}
 	fmt.Println("uploading bb.db, files, and sessions")
-	// No lease exists yet, so there is nothing to renew mid-pass.
 	if err := d.loadManifest(ctx); err != nil {
 		return err
 	}
+	// A manifest.json an earlier run left carries the epoch of the tenure
+	// that wrote it, and an upload under an earlier epoch than that is
+	// refused as an old owner's. This tenure is the one after it: epoch 1
+	// in an empty bucket.
+	l := &Lease{Owner: d.cfg.Host, Epoch: d.manifest.Epoch + 1, State: stateHeld, BBVersion: ver}
+	// No lease exists yet, so there is nothing to renew mid-pass.
 	if _, err := d.sy.Upload(ctx, d.manifest, &d.metag, l.Epoch, func() error { return nil }); err != nil {
 		return err
 	}
@@ -655,10 +659,10 @@ func (d *Daemon) Init(ctx context.Context) error {
 	if _, err := d.putLease(ctx, l, "", true); err != nil {
 		return fmt.Errorf("create lease: %w", err)
 	}
-	if err := saveLocal(d.cfg.State, Local{Epoch: 1, Held: true}); err != nil {
+	if err := saveLocal(d.cfg.State, Local{Epoch: l.Epoch, Held: true}); err != nil {
 		return err
 	}
-	fmt.Println("initialized; this box holds epoch 1")
+	fmt.Printf("initialized; this box holds epoch %d\n", l.Epoch)
 	return nil
 }
 

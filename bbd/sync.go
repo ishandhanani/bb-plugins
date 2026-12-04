@@ -474,6 +474,9 @@ func sessionKeep(missing []string) func(string) bool {
 // bb.db blocks; when it returns an error the pass ends with that error and
 // writes no manifest.
 func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epoch int64, check func() error) (int, error) {
+	if err := staleEpoch(remote, epoch); err != nil {
+		return 0, err
+	}
 	if remote.Files == nil {
 		remote.Files = map[string]Entry{}
 	}
@@ -621,6 +624,17 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	s.commitStaged()
 	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "packs", len(packs), "pack_bytes", uploaded)
 	return bbDirty + changedFiles + deleted, nil
+}
+
+// staleEpoch refuses to write over a manifest from a later tenure. A take
+// stamps manifest.json with its epoch as it fences it. A box that read the
+// manifest after that holds a current ETag, so the ETag alone would let it
+// publish; the epoch says its lease is gone.
+func staleEpoch(remote *Manifest, epoch int64) error {
+	if remote.Epoch > epoch {
+		return fmt.Errorf("%w: manifest.json is from epoch %d, this box holds epoch %d", errStop, remote.Epoch, epoch)
+	}
+	return nil
 }
 
 // packNamer returns the function a PackWriter calls for each pack it opens.

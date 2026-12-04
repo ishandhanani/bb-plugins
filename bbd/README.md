@@ -116,7 +116,7 @@ Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 
 When `BBD_S3_ACCESS_KEY_ID`, `BBD_S3_SECRET_ACCESS_KEY` and `BBD_S3_ENDPOINT` are all set, bbd uses them as the credentials and does not call `op`. The e2e scripts run this way; so can a box without 1Password.
 
-`bbd init` only checks that no lease exists. It does not require an empty bucket: if an earlier run left a `manifest.json` under the prefix, init uploads what differs from it and then creates the lease.
+`bbd init` only checks that no lease exists. It does not require an empty bucket: if an earlier run left a `manifest.json` under the prefix, init uploads what differs from it and then creates the lease, at the epoch after that manifest's.
 
 ## Build and test
 

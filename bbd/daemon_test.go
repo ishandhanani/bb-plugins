@@ -745,3 +745,64 @@ func TestTakeoverRequestDoesNotAbortPass(t *testing.T) {
 		}
 	})
 }
+
+// `bbd init` asks only that no lease exists; a manifest.json an earlier run
+// left is fine. That manifest carries the epoch of the tenure that wrote it,
+// so init takes the one after it. At epoch 1 its own upload was refused as
+// an old owner's.
+func TestInitOverManifestFromLaterEpoch(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	if err := newTestBox(t, b, "b").Take(ctx, true); err != nil { // the manifest is at epoch 2 now
+		t.Fatal(err)
+	}
+	if err := b.Delete(ctx, leaseKey); err != nil {
+		t.Fatal(err)
+	}
+
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "since.txt"), "written after the first init")
+	if err := a.Init(ctx); err != nil {
+		t.Fatal("init over the manifest an earlier run left:", err)
+	}
+	l, _, err := a.getLease(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var m Manifest
+	if _, err := b.GetJSON(ctx, manifestKey, &m); err != nil {
+		t.Fatal(err)
+	}
+	if loc := loadLocal(a.cfg.State); l.Owner != "a" || l.Epoch != 3 || m.Epoch != 3 || !loc.Held || loc.Epoch != 3 {
+		t.Fatalf("after init: lease %s at epoch %d, manifest at epoch %d, state %+v; want a at epoch 3 everywhere", l.Owner, l.Epoch, m.Epoch, loc)
+	}
+}
+
+// The fence makes the old owner's ETag stale. An old owner that had no
+// manifest in hand reads the fenced one and so holds a current ETag; what
+// must stop it is the epoch the take stamped on the manifest.
+func TestOldOwnerCannotPublishOverFencedManifest(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	if err := newTestBox(t, b, "b").Take(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	fenced := manifestETag(t, ms)
+
+	// a has not looked at the lease since. It starts a pass with no manifest
+	// in hand, so it loads the one b fenced.
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "late.txt"), "written after the take")
+	a.manifest = nil
+	if err := a.uploadPass(ctx); !errors.Is(err, errStop) {
+		t.Fatalf("old owner's pass = %v, want errStop", err)
+	}
+	if manifestETag(t, ms) != fenced {
+		t.Fatal("the old owner published over the new owner's manifest")
+	}
+	if orphans := packsNotInManifest(t, a, ms); len(orphans) > 0 {
+		t.Fatalf("the old owner uploaded packs: %v", orphans)
+	}
+}

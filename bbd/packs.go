@@ -573,6 +573,9 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 	if m == nil || len(m.PackSizes) == 0 {
 		return false, nil
 	}
+	if err := staleEpoch(m, epoch); err != nil {
+		return false, err
+	}
 	// Count live compressed bytes per pack (deduping identical pack offsets).
 	type loc struct {
 		pack string
