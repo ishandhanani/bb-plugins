@@ -124,6 +124,12 @@ WantedBy=default.target
 Then on the box with the real state: `bbd init`, and `systemctl --user
 enable --now bbd` on both boxes.
 
+Also run `systemctl --user disable bb-app.service` on both boxes, so that
+only bbd starts bb-app. An enabled `bb-app.service` comes up at boot on the
+standby box as well and runs on that box's stale state until bbd stops it.
+bbd does stop it as its first step on a box that does not hold the lease,
+before it reads credentials, but a bbd that is not running at all cannot.
+
 Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 `BBD_HOST` [short hostname], `BBD_BUCKET` [bbd], `BBD_PREFIX` [bbd],
 `BBD_REGION` [auto], `BBD_STATE_DIR` [~/.local/state/bbd],

@@ -297,11 +297,13 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		if loadLocal(d.cfg.State) != loc {
 			return 0 // a take just finished; look again
 		}
+		// Stop it whether or not it is active: a unit that is failing and
+		// restarting is not "active" at the moment we ask, yet comes up.
 		if d.cfg.bbActive() {
 			d.log.Info("not the owner; stopping bb-app")
-			if err := d.cfg.stopBB(); err != nil {
-				d.log.Error("stop bb", "err", err)
-			}
+		}
+		if err := d.cfg.stopBB(); err != nil {
+			d.log.Error("stop bb", "err", err)
 		}
 		return d.cfg.Poll
 	case actLost, actFinish:

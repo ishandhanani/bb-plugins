@@ -430,3 +430,31 @@ func TestRunClearsLeftoverTempFiles(t *testing.T) {
 		t.Fatalf("%s survived a restart (%v)", left, err)
 	}
 }
+
+// On a box that does not hold the lease, bb-app must be stopped even when
+// systemd does not call it active right now (a unit between restarts), and
+// before credentials are read (they may be unreadable for a long time).
+func TestStandbyStopsBBApp(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	state := func(d *Daemon, v string) { mustWrite(t, filepath.Join(d.cfg.Home, "bb.state"), v+"\n") }
+
+	bx := newTestBox(t, b, "b")
+	state(bx, "activating") // is-active says no
+	bx.tick(context.Background())
+	if got := bbState(bx); got != "inactive" {
+		t.Errorf("idle tick left bb-app %s on the standby", got)
+	}
+
+	state(bx, "active")
+	fenceStandby(bx.cfg, bx.log)
+	if got := bbState(bx); got != "inactive" {
+		t.Errorf("daemon start left bb-app %s on the standby", got)
+	}
+	state(a, "active")
+	fenceStandby(a.cfg, a.log)
+	if got := bbState(a); got != "active" {
+		t.Errorf("daemon start made bb-app %s on the owner", got)
+	}
+}

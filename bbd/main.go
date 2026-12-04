@@ -138,6 +138,9 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	if cmd == "run" {
+		fenceStandby(cfg, log)
+	}
 	cr, err := loadCreds(cfg)
 	if err != nil {
 		fail(err)
@@ -155,6 +158,21 @@ func main() {
 	}
 	if err != nil {
 		fail(err)
+	}
+}
+
+// fenceStandby stops bb-app at daemon start on a box that does not hold the
+// lease. bb-app's own unit may be enabled and up since boot, and the daemon
+// loop only gets to stop it after the credentials are read and the lease is
+// fetched. When either fails (no network yet, op missing, an expired token)
+// bbd exits and is restarted, and without this bb-app would run on the
+// standby's stale state, automations included, for as long as that lasts.
+func fenceStandby(cfg *Config, log *slog.Logger) {
+	if loadLocal(cfg.State).Held {
+		return
+	}
+	if err := cfg.stopBB(); err != nil {
+		log.Warn("stop bb-app on a box without the lease", "err", err)
 	}
 }
 
