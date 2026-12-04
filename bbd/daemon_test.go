@@ -1095,7 +1095,7 @@ func TestTakeChecksManifestBeforeBBDB(t *testing.T) {
 	// The bucket's manifest gets one more entry, outside the roots.
 	m := a.manifestInBucket(t)
 	m.Files[".ssh/authorized_keys"] = m.Files[".bb/f.txt"]
-	var all [fileChunkCount]bool
+	var all [chunkCount]bool
 	for i := range all {
 		all[i] = true
 	}

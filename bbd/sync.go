@@ -39,20 +39,30 @@ type Entry struct {
 
 const (
 	manifestKey      = "manifest.json"
-	manifestVersion  = 3
+	manifestVersion  = 4
 	maxDeltaSegments = 32
-	// fileChunkCount is how many chunks the file table is split into. It
-	// is part of the manifest layout, as is the hash in fileChunkOf: an
+	// fileChunkCount is how many chunks the file table is split into for
+	// every entry but a session's (see hotChunkCount for those). It is
+	// part of the manifest layout, as is the hash in fileChunkOf: an
 	// entry is found, and replaced, in the chunk the two name. With either
 	// changed, an updated entry would land in another chunk while its old
 	// copy stayed behind, and loadFiles would merge the two in no set
 	// order. Changing either needs a new manifestVersion.
 	fileChunkCount = 256
+	// hotChunkCount is how many further chunks hold the entries that change
+	// on every pass while they are in use: session logs and Devin sessions.
+	// A chunk is uploaded whole when one entry in it changes. Among the
+	// other files, an active log took the 340 entries of its chunk along
+	// on every pass (19 KB for one appended line at 88,000 files); here it
+	// shares a chunk only with other sessions. Part of the layout too.
+	hotChunkCount = 64
+	chunkCount    = fileChunkCount + hotChunkCount
 )
 
 // Manifest is the root object of a snapshot. manifest.json itself stays
 // small: the file table, which has one entry per mirrored file, lives in the
-// packs as fileChunkCount content-addressed chunks, and manifest.json holds
+// packs as chunkCount content-addressed chunks (fileChunkCount of them for
+// files, hotChunkCount more for session entries), and manifest.json holds
 // only their refs. A pass therefore uploads the chunks whose entries changed
 // and not the whole table (40 MB for the 88,000 files of a real ~/.bb).
 type Manifest struct {
@@ -72,12 +82,16 @@ type Manifest struct {
 	Files map[string]Entry `json:"-"`
 }
 
-// fileChunkOf says which chunk a path's entry belongs to. It depends on the
-// path alone, so adding or removing a file touches one chunk.
-func fileChunkOf(rel string) int {
+// fileChunkOf says which chunk an entry belongs to. It depends on the path
+// and on whether the entry is of a kind that changes all the time, so adding
+// or removing a file touches one chunk.
+func fileChunkOf(rel, kind string) int {
 	h := uint32(2166136261) // FNV-1a
 	for i := 0; i < len(rel); i++ {
 		h = (h ^ uint32(rel[i])) * 16777619
+	}
+	if kind == kindAppend || kind == kindDevin {
+		return fileChunkCount + int(h%hotChunkCount)
 	}
 	return int(h % fileChunkCount)
 }
@@ -85,14 +99,14 @@ func fileChunkOf(rel string) int {
 // packFileChunks returns the chunk refs for files. A chunk for which dirty
 // is false keeps its ref from prev; the others are encoded again and added
 // to pw.
-func packFileChunks(pw *PackWriter, files map[string]Entry, prev map[int]BlobRef, dirty *[fileChunkCount]bool) (map[int]BlobRef, error) {
-	if *dirty == ([fileChunkCount]bool{}) && (len(prev) > 0 || len(files) == 0) {
+func packFileChunks(pw *PackWriter, files map[string]Entry, prev map[int]BlobRef, dirty *[chunkCount]bool) (map[int]BlobRef, error) {
+	if *dirty == ([chunkCount]bool{}) && (len(prev) > 0 || len(files) == 0) {
 		return prev, nil // the table did not change
 	}
 	out := make(map[int]BlobRef, len(prev))
-	var parts [fileChunkCount]map[string]Entry
+	var parts [chunkCount]map[string]Entry
 	for rel, e := range files {
-		c := fileChunkOf(rel)
+		c := fileChunkOf(rel, e.Kind)
 		if _, has := prev[c]; has && !dirty[c] {
 			continue
 		}
@@ -101,7 +115,7 @@ func packFileChunks(pw *PackWriter, files map[string]Entry, prev map[int]BlobRef
 		}
 		parts[c][rel] = e
 	}
-	for c := range fileChunkCount {
+	for c := range chunkCount {
 		if ref, has := prev[c]; has && !dirty[c] {
 			out[c] = ref
 			continue
@@ -560,17 +574,20 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			}
 		}
 	}()
-	var dirtyChunk [fileChunkCount]bool
+	var dirtyChunk [chunkCount]bool
 	touch := func(rel string) {
 		if _, ok := undo[rel]; !ok {
 			e, had := remote.Files[rel]
 			undo[rel] = was{e, had}
+			if had {
+				dirtyChunk[fileChunkOf(rel, e.Kind)] = true
+			}
 		}
-		dirtyChunk[fileChunkOf(rel)] = true
 	}
 	set := func(rel string, e Entry) {
 		touch(rel)
 		remote.Files[rel] = e
+		dirtyChunk[fileChunkOf(rel, e.Kind)] = true
 	}
 	changedFiles := 0
 	met := 0 // remote entries that have an item behind them

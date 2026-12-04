@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -761,7 +762,7 @@ func TestFileTableChunks(t *testing.T) {
 		return got
 	}
 	changed := func(before, after map[int]BlobRef) (n int) {
-		for c := range fileChunkCount {
+		for c := range chunkCount {
 			if before[c] != after[c] {
 				n++
 			}
@@ -1362,5 +1363,67 @@ func TestWalkRelativePaths(t *testing.T) {
 		if want := []string{".bb/a.txt", ".bb/sub/b.txt"}; !reflect.DeepEqual(rels, want) {
 			t.Errorf("home %q: walked %v, want %v", given, rels, want)
 		}
+	}
+}
+
+// A session log changes on every pass while the session is active, and a
+// chunk of the file table is uploaded whole when one entry in it changes.
+// Logs therefore live in chunks of their own, so that appending a line does
+// not send the entries of a few hundred files that did not change.
+func TestSessionEntriesHaveTheirOwnChunks(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	home := t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-1','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2000 {
+		mustWrite(t, filepath.Join(home, ".bb", "ts", fmt.Sprintf("f%04d.md", i)), fmt.Sprint(i))
+	}
+	logRel := ".claude/projects/p/sess-1.jsonl"
+	logPath := filepath.Join(home, filepath.FromSlash(logRel))
+	mustWrite(t, logPath, "{\"n\":1}\n")
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() map[int]BlobRef {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return maps.Clone(m.FileChunks)
+	}
+	first := upload()
+	if c := fileChunkOf(logRel, kindAppend); c < fileChunkCount {
+		t.Fatalf("a log's entry is in chunk %d, among the plain files", c)
+	}
+
+	f, err := os.OpenFile(logPath, os.O_APPEND|os.O_WRONLY, 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.WriteString("{\"n\":2}\n")
+	f.Close()
+	second := upload()
+	var changed []int
+	for c := range chunkCount {
+		if first[c] != second[c] {
+			changed = append(changed, c)
+		}
+	}
+	if len(changed) != 1 || changed[0] < fileChunkCount {
+		t.Fatalf("one appended line rewrote chunks %v, want one chunk of session entries", changed)
+	}
+	ms.mu.Lock()
+	pack := len(ms.objs["bbd/"+taggedPackKey(1, m.PackSeq, sy.packTag)].data)
+	ms.mu.Unlock()
+	if pack == 0 || pack > 1024 {
+		t.Fatalf("one appended line uploaded a %d-byte pack", pack)
+	}
+	// What is in the bucket reads back as the table in memory.
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil || !reflect.DeepEqual(stored.Files, m.Files) {
+		t.Fatalf("file table in the bucket differs from the one in memory (%v)", err)
 	}
 }

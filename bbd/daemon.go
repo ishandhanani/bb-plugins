@@ -1,7 +1,9 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -71,7 +73,10 @@ func (d *Daemon) putLease(ctx context.Context, l *Lease, etag string, create boo
 	}
 	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
 	defer cancel()
-	return d.b.PutJSON(ctx, leaseKey, l, etag, create)
+	// Indented, unlike the manifest: lease.json is small, it is the object
+	// a person looks at, and the e2e scripts grep it.
+	j, _ := json.MarshalIndent(l, "", " ")
+	return d.b.Put(ctx, leaseKey, bytes.NewReader(j), int64(len(j)), etag, create)
 }
 
 // --- owner duties --------------------------------------------------------

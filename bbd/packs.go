@@ -705,7 +705,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 	}
 	// File table and recipe chunks are not moved: a chunk in a sparse pack,
 	// or one with a ref that moves, is encoded again below.
-	var dirtyChunk [fileChunkCount]bool
+	var dirtyChunk [chunkCount]bool
 	chunksMove := false
 	for c, ref := range m.FileChunks {
 		if sparse[ref.Pack] {
@@ -781,7 +781,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 			e.Segments = segs
 		}
 		if moved {
-			dirtyChunk[fileChunkOf(k)] = true
+			dirtyChunk[fileChunkOf(k, e.Kind)] = true
 		}
 		next.Files[k] = e
 	}

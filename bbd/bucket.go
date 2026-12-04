@@ -249,7 +249,7 @@ func (b *Bucket) Put(ctx context.Context, rel string, body io.ReadSeeker, size i
 }
 
 func (b *Bucket) PutJSON(ctx context.Context, rel string, v any, ifMatch string, create bool) (string, error) {
-	j, _ := json.MarshalIndent(v, "", " ")
+	j, _ := json.Marshal(v)
 	return b.Put(ctx, rel, bytes.NewReader(j), int64(len(j)), ifMatch, create)
 }
 
