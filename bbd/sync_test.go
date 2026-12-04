@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -23,30 +24,65 @@ func mustWrite(t *testing.T, p, s string) {
 	}
 }
 
-func TestDiffManifest(t *testing.T) {
-	remote := map[string]Entry{
-		".bb/same":                   {SHA: "1"},
-		".bb/changed":                {SHA: "1"},
-		".bb/gone":                   {SHA: "1"},
-		".bb/mode":                   {SHA: "1", Mode: 0o644},
-		".claude/projects/p/x.jsonl": {SHA: "1"},
-		".claude/projects/p/y.jsonl": {SHA: "1"},
-		".bb/x-thread":               {SHA: "1"},
+// What a pass removes from the manifest and what it leaves: a ~/.bb file
+// that is gone here goes, a session no thread points at goes, a referenced
+// session whose file is not on this box stays (the other box put it there),
+// and an item that could not be read keeps the bucket's copy.
+func TestUploadDeletesAndKeeps(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	home := t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-here','thread/identity'), ('e2','t1','sess-away','thread/identity')`); err != nil {
+		t.Fatal(err)
 	}
-	local := map[string]Entry{
-		".bb/same":    {SHA: "1"},
-		".bb/changed": {SHA: "2"},
-		".bb/new":     {SHA: "3"},
-		".bb/mode":    {SHA: "1", Mode: 0o755},
+	bb := func(name string) string { return filepath.Join(home, ".bb", name) }
+	mustWrite(t, bb("stay.txt"), "stay")
+	mustWrite(t, bb("gone.txt"), "gone")
+	mustWrite(t, bb("unread.txt"), "old")
+	mustWrite(t, filepath.Join(home, ".claude/projects/p/sess-here.jsonl"), "{}\n")
+
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
 	}
-	put, del := diffManifest(local, remote, sessionKeep([]string{"x"}))
-	if want := []string{".bb/changed", ".bb/mode", ".bb/new"}; !reflect.DeepEqual(put, want) {
-		t.Errorf("put = %v, want %v", put, want)
+	upload()
+	// Entries the other box left in the bucket.
+	away, unref := ".claude/projects/p/sess-away.jsonl", ".claude/projects/p/sess-unref.jsonl"
+	m.Files[away] = m.Files[".claude/projects/p/sess-here.jsonl"]
+	m.Files[unref] = m.Files[".claude/projects/p/sess-here.jsonl"]
+	old := m.Files[".bb/unread.txt"]
+
+	os.Remove(bb("gone.txt"))
+	unreadable := os.Geteuid() != 0
+	if unreadable {
+		mustWrite(t, bb("unread.txt"), "newer, but not readable")
+		os.Chmod(bb("unread.txt"), 0)
 	}
-	// x is referenced but missing here: its session copy stays. Keep never
-	// protects ~/.bb paths, which are mirrored exactly.
-	if want := []string{".bb/gone", ".bb/x-thread", ".claude/projects/p/y.jsonl"}; !reflect.DeepEqual(del, want) {
-		t.Errorf("del = %v, want %v", del, want)
+	upload()
+
+	for _, p := range []string{".bb/stay.txt", ".claude/projects/p/sess-here.jsonl", away} {
+		if _, ok := m.Files[p]; !ok {
+			t.Errorf("%s was dropped from the manifest", p)
+		}
+	}
+	for _, p := range []string{".bb/gone.txt", unref} {
+		if _, ok := m.Files[p]; ok {
+			t.Errorf("%s is still in the manifest", p)
+		}
+	}
+	if unreadable {
+		if got := m.Files[".bb/unread.txt"]; got.SHA != old.SHA || got.Blob == nil {
+			t.Errorf("unreadable item: entry %+v, want the bucket's copy %+v", got, old)
+		}
+		if len(sy.failed) != 1 || !strings.HasPrefix(sy.failed[0], ".bb/unread.txt: ") {
+			t.Errorf("failed = %v", sy.failed)
+		}
 	}
 }
 

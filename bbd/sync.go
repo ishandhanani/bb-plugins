@@ -307,26 +307,6 @@ func hashFile(path string) (string, int64, error) {
 
 // --- the upload pass -----------------------------------------------------
 
-// diffManifest says which local entries must be uploaded and which remote
-// paths must go. keep lists remote paths to leave alone even though they
-// are not local.
-func diffManifest(local, remote map[string]Entry, keep func(string) bool) (put, del []string) {
-	for p, l := range local {
-		r, ok := remote[p]
-		if !ok || r.SHA != l.SHA || r.Mode != l.Mode || r.Kind != l.Kind || r.Link != l.Link {
-			put = append(put, p)
-		}
-	}
-	for p := range remote {
-		if _, ok := local[p]; !ok && !keep(p) {
-			del = append(del, p)
-		}
-	}
-	sort.Strings(put)
-	sort.Strings(del)
-	return put, del
-}
-
 // sessionKeep keeps remote session copies whose id we could not find here.
 func sessionKeep(missing []string) func(string) bool {
 	return func(p string) bool {
