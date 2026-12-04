@@ -753,9 +753,10 @@ func (s *Syncer) Apply(ctx context.Context, m *Manifest) error {
 	return s.ApplyFiles(ctx, m)
 }
 
-// ApplyFiles restores ~/.bb files and referenced agent sessions in parallel
-// via coalesced Range GETs, applies Devin deltas in transactions, and removes
-// files in ~/.bb absent from the manifest.
+// ApplyFiles restores ~/.bb files and referenced agent sessions: it fetches
+// what differs in parallel via coalesced Range GETs, removes files in ~/.bb
+// that are absent from the manifest, then writes files and symlinks and
+// applies Devin deltas in transactions.
 func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 
 	paths := make([]string, 0, len(m.Files))
@@ -785,14 +786,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			if cur, err := os.Readlink(abs); err == nil && cur == e.Link {
 				continue
 			}
-			os.MkdirAll(filepath.Dir(abs), 0o755)
-			os.Remove(abs)
-			if err := os.Symlink(e.Link, abs); err != nil {
-				s.log.Error("restore", "path", p, "err", err)
-				failed++
-				continue
-			}
-			n++
+			plans = append(plans, restorePlan{rel: p, abs: abs, e: e})
 
 		case kindDevin:
 			c := s.cache[p]
@@ -869,16 +863,9 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		}
 	}
 
-	for _, pl := range plans {
-		if err := s.applyPlan(pl, blobs[pl.refStart:pl.refStart+pl.refCount]); err != nil {
-			s.log.Error("restore", "path", pl.rel, "err", err)
-			failed++
-			continue
-		}
-		n++
-	}
-
-	// Remove ~/.bb files the owner no longer has.
+	// Remove ~/.bb files the owner no longer has. This comes before the
+	// writes: where the owner turned a file into a directory or the reverse,
+	// the old entry here is in the way of the new one.
 	var removed int
 	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb")) {
 		if _, ok := m.Files[it.rel]; ok {
@@ -891,6 +878,15 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		}
 		delete(s.cache, it.rel)
 		removed++
+	}
+
+	for _, pl := range plans {
+		if err := s.applyPlan(pl, blobs[pl.refStart:pl.refStart+pl.refCount]); err != nil {
+			s.log.Error("restore", "path", pl.rel, "err", err)
+			failed++
+			continue
+		}
+		n++
 	}
 	s.saveCache()
 	s.log.Info("restored files", "changed", n, "removed", removed, "failed", failed)
@@ -925,9 +921,53 @@ func matchAppendPrefix(abs string, segs []BlobRef) (matched int, matchedBytes in
 	return matched, matchedBytes
 }
 
+// clearDir makes room at abs for a file or symlink when this box still has
+// a directory there. Only a directory tree with no files in it goes: restore
+// has already removed what the manifest dropped, so whatever is left inside
+// is not ours to delete.
+func clearDir(abs string) error {
+	if fi, err := os.Lstat(abs); err != nil || !fi.IsDir() {
+		return nil
+	}
+	var dirs []string
+	err := filepath.WalkDir(abs, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() {
+			return fmt.Errorf("%s is a directory here and still holds %s", abs, p)
+		}
+		dirs = append(dirs, p)
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	for i := len(dirs) - 1; i >= 0; i-- { // deepest first
+		if err := os.Remove(dirs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 	e := pl.e
+	if e.Kind != kindDevin {
+		if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
+			return err
+		}
+		if err := clearDir(pl.abs); err != nil {
+			return err
+		}
+	}
 	switch e.Kind {
+	case kindLink:
+		if err := os.Remove(pl.abs); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return os.Symlink(e.Link, pl.abs)
+
 	case kindDevin:
 		id := strings.TrimSuffix(strings.TrimPrefix(pl.rel, "@devin/"), ".jsonl")
 		wm, err := s.importDevinSegments(id, data)
@@ -942,9 +982,6 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 		return nil
 
 	case kindAppend:
-		if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
-			return err
-		}
 		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
 		if err != nil {
 			return err
@@ -995,9 +1032,6 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 		return nil
 
 	default: // kindPlain, kindSQLite
-		if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
-			return err
-		}
 		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
 		if err != nil {
 			return err

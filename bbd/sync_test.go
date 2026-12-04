@@ -359,3 +359,65 @@ func TestRestoreChecksPaths(t *testing.T) {
 		}
 	}
 }
+
+// The owner may replace a file with a directory of the same name, or the
+// reverse. The old entry on the taking box is in the way, so restore has to
+// clear it before it writes.
+func TestRestoreFileDirectorySwap(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	x := filepath.Join(homeA, ".bb", "ts", "x")
+	sync := func(step string) {
+		t.Helper()
+		if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(step, err)
+		}
+		if err := syB.ApplyFiles(ctx, m); err != nil {
+			t.Fatalf("%s: restore: %v", step, err)
+		}
+	}
+	onB := func(rel string) string {
+		got, err := os.ReadFile(filepath.Join(homeB, ".bb", "ts", rel))
+		if err != nil {
+			return "<" + err.Error() + ">"
+		}
+		return string(got)
+	}
+
+	mustWrite(t, x, "a file")
+	sync("file")
+	if onB("x") != "a file" {
+		t.Fatalf("x = %s", onB("x"))
+	}
+
+	os.Remove(x)
+	mustWrite(t, filepath.Join(x, "deep", "y.txt"), "inside")
+	sync("file became a directory")
+	if onB("x/deep/y.txt") != "inside" {
+		t.Fatalf("x/deep/y.txt = %s", onB("x/deep/y.txt"))
+	}
+
+	os.RemoveAll(x)
+	mustWrite(t, x, "a file again")
+	sync("directory became a file")
+	if onB("x") != "a file again" {
+		t.Fatalf("x = %s", onB("x"))
+	}
+
+	os.Remove(x)
+	mustWrite(t, filepath.Join(x, "y.txt"), "inside")
+	sync("file became a directory again")
+	os.RemoveAll(x)
+	if err := os.Symlink("elsewhere", x); err != nil {
+		t.Fatal(err)
+	}
+	sync("directory became a symlink")
+	if got, err := os.Readlink(filepath.Join(homeB, ".bb", "ts", "x")); err != nil || got != "elsewhere" {
+		t.Fatalf("x -> %q (%v)", got, err)
+	}
+}
