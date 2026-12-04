@@ -282,8 +282,7 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 				if !errors.Is(err, errPrecondition) {
 					t.Fatalf("pass 3 = %v, want precondition failure", err)
 				}
-				m, etag = &Manifest{}, ""
-				if _, err := b.GetJSON(ctx, manifestKey, m); err != nil {
+				if m, etag, err = loadManifest(ctx, b); err != nil {
 					t.Fatal(err)
 				}
 			} else if err != nil {
@@ -591,4 +590,110 @@ func TestIdlePassWritesNothing(t *testing.T) {
 	if now, _ := os.Stat(cache); os.SameFile(before, now) {
 		t.Error("changed pass did not save the cache")
 	}
+}
+
+// The file table is stored as chunks in the packs; manifest.json only names
+// them. A pass must write the chunks whose entries changed and no others,
+// and what is in the bucket must read back as the table in memory.
+func TestFileTableChunks(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	file := func(i int) string {
+		return filepath.Join(homeA, ".bb", "ts", fmt.Sprintf("t%03d", i%40), fmt.Sprintf("f%04d.md", i))
+	}
+	for i := range 1500 {
+		mustWrite(t, file(i), fmt.Sprintf("file %d", i))
+	}
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inBucket := func() *Manifest {
+		t.Helper()
+		got, _, err := loadManifest(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Files, m.Files) {
+			t.Fatalf("file table in the bucket has %d entries and differs from the %d in memory", len(got.Files), len(m.Files))
+		}
+		return got
+	}
+	changed := func(before, after map[int]BlobRef) (n int) {
+		for c := range fileChunkCount {
+			if before[c] != after[c] {
+				n++
+			}
+		}
+		return n
+	}
+	objSize := func(key string) int {
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		return len(ms.objs["bbd/"+key].data)
+	}
+
+	upload()
+	first := inBucket()
+	if len(first.Files) != 1500 || len(first.FileChunks) < fileChunkCount/2 {
+		t.Fatalf("%d files in %d chunks", len(first.Files), len(first.FileChunks))
+	}
+	whole := objSize(manifestKey)
+
+	mustWrite(t, file(7), "file 7, edited")
+	upload()
+	second := inBucket()
+	if n := changed(first.FileChunks, second.FileChunks); n != 1 {
+		t.Errorf("one edited file rewrote %d chunks", n)
+	}
+	if pack := objSize(packKey(1, second.PackSeq)); pack > 4096 {
+		t.Errorf("one edited file uploaded a %d-byte pack", pack)
+	}
+	if now := objSize(manifestKey); now > whole+256 {
+		t.Errorf("manifest.json grew from %d to %d bytes", whole, now)
+	}
+
+	// Only bb.db changes: the table's chunks are reused as they are.
+	if _, err := seedBBDBWriter(t, homeA).Exec(`INSERT INTO blobs(body) VALUES (randomblob(100))`); err != nil {
+		t.Fatal(err)
+	}
+	upload()
+	if n := changed(second.FileChunks, inBucket().FileChunks); n != 0 {
+		t.Errorf("a pass that changed no file rewrote %d chunks", n)
+	}
+
+	os.Remove(file(7))
+	os.Remove(file(8))
+	upload()
+	if n := changed(second.FileChunks, inBucket().FileChunks); n < 1 || n > 2 {
+		t.Errorf("two deleted files rewrote %d chunks", n)
+	}
+
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	if err := syB.Apply(ctx, inBucket()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(strings.Replace(file(9), homeA, homeB, 1))
+	if string(got) != "file 9" {
+		t.Errorf("restored file 9 = %q", got)
+	}
+	if _, err := os.Stat(strings.Replace(file(7), homeA, homeB, 1)); err == nil {
+		t.Error("deleted file 7 was restored")
+	}
+}
+
+func seedBBDBWriter(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	w, err := openSQLite(filepath.Join(home, ".bb", "bb.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	return w
 }

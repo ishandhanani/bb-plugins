@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -207,7 +208,7 @@ func (b *Bucket) Put(ctx context.Context, rel string, body io.ReadSeeker, size i
 
 func (b *Bucket) PutJSON(ctx context.Context, rel string, v any, ifMatch string, create bool) (string, error) {
 	j, _ := json.MarshalIndent(v, "", " ")
-	return b.Put(ctx, rel, strings.NewReader(string(j)), int64(len(j)), ifMatch, create)
+	return b.Put(ctx, rel, bytes.NewReader(j), int64(len(j)), ifMatch, create)
 }
 
 func (b *Bucket) Delete(ctx context.Context, rel string) error {

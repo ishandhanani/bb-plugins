@@ -605,7 +605,16 @@ func TestPackCompaction(t *testing.T) {
 	if deleted, err := prunePacks(ctx, b, m, 0); err != nil || deleted != 2 {
 		t.Fatalf("expected 2 old sparse packs pruned, got deleted=%d err=%v", deleted, err)
 	}
-	if err := syB.Apply(ctx, m); err != nil {
+	// The file table's chunks were in the packs that are gone now, so what
+	// the bucket holds must have been written again into the new one.
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatalf("manifest after compaction and prune: %v", err)
+	}
+	if len(stored.Files) != 2 {
+		t.Fatalf("file table after compaction: %v", stored.Files)
+	}
+	if err := syB.Apply(ctx, stored); err != nil {
 		t.Fatal(err)
 	}
 	b1, _ := os.ReadFile(filepath.Join(homeB, ".bb/f1.txt"))

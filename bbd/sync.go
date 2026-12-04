@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"modernc.org/sqlite"
@@ -39,19 +40,124 @@ type Entry struct {
 
 const (
 	manifestKey      = "manifest.json"
-	manifestVersion  = 2
+	manifestVersion  = 3
 	maxDeltaSegments = 32
+	// fileChunkCount is how many chunks the file table is split into.
+	fileChunkCount = 256
 )
 
+// Manifest is the root object of a snapshot. manifest.json itself stays
+// small: the file table, which has one entry per mirrored file, lives in the
+// packs as fileChunkCount content-addressed chunks, and manifest.json holds
+// only their refs. A pass therefore uploads the chunks whose entries changed
+// and not the whole table (40 MB for the 88,000 files of a real ~/.bb).
 type Manifest struct {
-	Version    int              `json:"version"`
-	Epoch      int64            `json:"epoch"`
-	PackSeq    int64            `json:"pack_seq"`
-	UploadedAt time.Time        `json:"uploaded_at"`
-	BBDB       *BBDBManifest    `json:"bb_db,omitempty"`
-	Files      map[string]Entry `json:"files"`
+	Version    int           `json:"version"`
+	Epoch      int64         `json:"epoch"`
+	PackSeq    int64         `json:"pack_seq"`
+	UploadedAt time.Time     `json:"uploaded_at"`
+	BBDB       *BBDBManifest `json:"bb_db,omitempty"`
+	// FileChunks maps a chunk number to the blob with that chunk's entries
+	// (a JSON object, path -> Entry). A chunk with no entries has no ref.
+	FileChunks map[int]BlobRef  `json:"file_chunks,omitempty"`
 	PackSizes  map[string]int64 `json:"pack_sizes,omitempty"`
 	PrevPacks  []string         `json:"prev_packs,omitempty"`
+
+	// Files is the file table in memory: loadFiles fills it from
+	// FileChunks, and Upload and compaction keep the two in step.
+	Files map[string]Entry `json:"-"`
+}
+
+// fileChunkOf says which chunk a path's entry belongs to. It depends on the
+// path alone, so adding or removing a file touches one chunk.
+func fileChunkOf(rel string) int {
+	h := uint32(2166136261) // FNV-1a
+	for i := 0; i < len(rel); i++ {
+		h = (h ^ uint32(rel[i])) * 16777619
+	}
+	return int(h % fileChunkCount)
+}
+
+// packFileChunks returns the chunk refs for files. A chunk for which dirty
+// is false keeps its ref from prev; the others are encoded again and added
+// to pw.
+func packFileChunks(pw *PackWriter, files map[string]Entry, prev map[int]BlobRef, dirty *[fileChunkCount]bool) (map[int]BlobRef, error) {
+	if *dirty == ([fileChunkCount]bool{}) && (len(prev) > 0 || len(files) == 0) {
+		return prev, nil // the table did not change
+	}
+	out := make(map[int]BlobRef, len(prev))
+	var parts [fileChunkCount]map[string]Entry
+	for rel, e := range files {
+		c := fileChunkOf(rel)
+		if _, has := prev[c]; has && !dirty[c] {
+			continue
+		}
+		if parts[c] == nil {
+			parts[c] = map[string]Entry{}
+		}
+		parts[c][rel] = e
+	}
+	for c := range fileChunkCount {
+		if ref, has := prev[c]; has && !dirty[c] {
+			out[c] = ref
+			continue
+		}
+		if len(parts[c]) == 0 {
+			continue
+		}
+		raw, err := json.Marshal(parts[c]) // map keys are sorted, so equal chunks encode equal
+		if err != nil {
+			return nil, err
+		}
+		ref, err := pw.AddBytes(raw)
+		if err != nil {
+			return nil, err
+		}
+		out[c] = ref
+	}
+	return out, nil
+}
+
+// loadFiles fills m.Files from the chunks m.FileChunks names.
+func loadFiles(ctx context.Context, b *Bucket, m *Manifest) error {
+	m.Files = map[string]Entry{}
+	refs := make([]BlobRef, 0, len(m.FileChunks))
+	for _, ref := range m.FileChunks {
+		refs = append(refs, ref)
+	}
+	var mu sync.Mutex
+	return FetchBlobs(ctx, b, refs, packWorkers, func(_ int, raw []byte) error {
+		var part map[string]Entry
+		if err := json.Unmarshal(raw, &part); err != nil {
+			return fmt.Errorf("decode file table chunk: %w", err)
+		}
+		mu.Lock()
+		maps.Copy(m.Files, part)
+		mu.Unlock()
+		return nil
+	})
+}
+
+// loadManifest reads manifest.json and its file table. A bucket with no
+// manifest yet gives an empty one.
+func loadManifest(ctx context.Context, b *Bucket) (*Manifest, string, error) {
+	var m Manifest
+	etag, err := b.GetJSON(ctx, manifestKey, &m)
+	if errors.Is(err, errNotFound) {
+		return &Manifest{Version: manifestVersion, Files: map[string]Entry{}}, "", nil
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	// A layout this bbd does not know would be half-understood on restore
+	// and then overwritten by the next upload.
+	if m.Version != manifestVersion {
+		return nil, "", fmt.Errorf("manifest.json has layout version %d, this bbd reads version %d; use the same bbd on both boxes", m.Version, manifestVersion)
+	}
+	if err := loadFiles(ctx, b, &m); err != nil {
+		return nil, "", fmt.Errorf("read file table: %w", err)
+	}
+	return &m, etag, nil
 }
 
 const (
@@ -380,10 +486,15 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	// next is the new file table. It stays nil, meaning "as remote.Files",
 	// until the first entry differs: most passes change nothing.
 	var next map[string]Entry
-	set := func(rel string, e Entry) {
+	var dirtyChunk [fileChunkCount]bool
+	touch := func(rel string) {
 		if next == nil {
 			next = maps.Clone(remote.Files)
 		}
+		dirtyChunk[fileChunkOf(rel)] = true
+	}
+	set := func(rel string, e Entry) {
+		touch(rel)
 		next[rel] = e
 	}
 	present := make(map[string]struct{}, len(items))
@@ -425,9 +536,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		if _, ok := present[p]; ok || keepSession(p) {
 			continue
 		}
-		if next == nil {
-			next = maps.Clone(remote.Files)
-		}
+		touch(p)
 		delete(next, p)
 		if _, ok := s.cache[p]; ok {
 			delete(s.cache, p)
@@ -445,6 +554,11 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		return 0, nil
 	}
 
+	fileChunks, err := packFileChunks(pw, next, remote.FileChunks, &dirtyChunk)
+	if err != nil {
+		return 0, err
+	}
+
 	if pw.off > 0 {
 		s.packSeq = seq
 	}
@@ -459,6 +573,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		PackSeq:    remote.PackSeq,
 		UploadedAt: time.Now().UTC(),
 		BBDB:       bbManifest,
+		FileChunks: fileChunks,
 		Files:      next,
 		PrevPacks:  remote.PrevPacks,
 	}

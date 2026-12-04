@@ -374,11 +374,11 @@ func TestReleaseWaitsForUnreadItems(t *testing.T) {
 
 func (d *Daemon) manifestInBucket(t *testing.T) *Manifest {
 	t.Helper()
-	var m Manifest
-	if _, err := d.b.GetJSON(context.Background(), manifestKey, &m); err != nil {
+	m, _, err := loadManifest(context.Background(), d.b)
+	if err != nil {
 		t.Fatal(err)
 	}
-	return &m
+	return m
 }
 
 // A manifest written by a bbd with another layout must be refused, not

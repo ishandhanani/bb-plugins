@@ -363,6 +363,9 @@ func directLivePacks(m *Manifest) []string {
 			add(p)
 		}
 	}
+	for _, ref := range m.FileChunks {
+		add(ref.Pack)
+	}
 	for _, e := range m.Files {
 		if e.Blob != nil {
 			add(e.Blob.Pack)
@@ -415,6 +418,9 @@ func collectKnownBlobs(m *Manifest, recipe *BlockRecipe) map[string]BlobRef {
 				known[ref.SHA] = ref
 			}
 		}
+	}
+	for _, ref := range m.FileChunks {
+		known[ref.SHA] = ref
 	}
 	for _, e := range m.Files {
 		if e.Blob != nil && e.Blob.SHA != "" && e.Blob.Pack != "" {
@@ -495,6 +501,9 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 			countRef(ref)
 		}
 	}
+	for _, ref := range m.FileChunks {
+		countRef(ref)
+	}
 	for _, e := range m.Files {
 		if e.Blob != nil {
 			countRef(*e.Blob)
@@ -555,7 +564,16 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 			want(seg)
 		}
 	}
-	if len(toMove) == 0 {
+	// File table chunks are not moved: a chunk in a sparse pack, or one
+	// with an entry that moves, is encoded again below.
+	var dirtyChunk [fileChunkCount]bool
+	chunksMove := false
+	for c, ref := range m.FileChunks {
+		if sparse[ref.Pack] {
+			dirtyChunk[c], chunksMove = true, true
+		}
+	}
+	if len(toMove) == 0 && !chunksMove {
 		return false, nil
 	}
 
@@ -590,18 +608,28 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 	next := *m
 	next.Files = make(map[string]Entry, len(m.Files))
 	for k, e := range m.Files {
+		moved := false
 		if e.Blob != nil {
 			nb := rewrite(*e.Blob)
+			moved = nb != *e.Blob
 			e.Blob = &nb
 		}
 		if len(e.Segments) > 0 {
 			segs := make([]BlobRef, len(e.Segments))
 			for i, seg := range e.Segments {
 				segs[i] = rewrite(seg)
+				moved = moved || segs[i] != seg
 			}
 			e.Segments = segs
 		}
+		if moved {
+			dirtyChunk[fileChunkOf(k)] = true
+		}
 		next.Files[k] = e
+	}
+	var err error
+	if next.FileChunks, err = packFileChunks(pw, next.Files, m.FileChunks, &dirtyChunk); err != nil {
+		return false, err
 	}
 	var nr *BlockRecipe
 	if m.BBDB != nil && recipe != nil {

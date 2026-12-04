@@ -62,6 +62,8 @@ deduplicated by SHA-256 across all live blobs. Each upload pass writes at most
 one pack object plus `manifest.json` (two R2 PUTs). Restores coalesce nearby
 blobs per pack and fetch them in parallel with HTTP `Range` requests.
 
+`manifest.json` is only the root of a snapshot: the epoch, the live packs, the ref of the `bb.db` recipe, and the refs of 256 file-table chunks. The table itself (one entry per mirrored file or session) is stored as those chunks inside the packs. A file's chunk depends on its path alone, so a pass uploads the chunks whose entries changed and leaves the rest. With the 88,000 files of a real `~/.bb` the table is 40 MB as one JSON object; as chunks, a pass that changes one file uploads a 46 KB `manifest.json` and a 29 KB pack.
+
 - **`bb.db`:** Read in a brief read-only transaction through SQLite's
   `sqlite_dbpage` virtual table (so WAL frames are merged consistently with no
   long-lived read lock, no checkpointing by bbd, and no extra tables added to

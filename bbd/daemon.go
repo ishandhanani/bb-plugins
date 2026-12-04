@@ -167,23 +167,11 @@ func (d *Daemon) keepLease(ctx context.Context, want action, fn func(context.Con
 }
 
 func (d *Daemon) loadManifest(ctx context.Context) error {
-	var m Manifest
-	etag, err := d.b.GetJSON(ctx, manifestKey, &m)
-	if errors.Is(err, errNotFound) {
-		m, etag, err = Manifest{Version: manifestVersion}, "", nil
-	}
+	m, etag, err := loadManifest(ctx, d.b)
 	if err != nil {
 		return err
 	}
-	// A layout this bbd does not know would be half-understood on restore
-	// and then overwritten by the next upload.
-	if m.Version != manifestVersion {
-		return fmt.Errorf("manifest.json has layout version %d, this bbd reads version %d; use the same bbd on both boxes", m.Version, manifestVersion)
-	}
-	if m.Files == nil {
-		m.Files = map[string]Entry{}
-	}
-	d.manifest, d.metag = &m, etag
+	d.manifest, d.metag = m, etag
 	return nil
 }
 
@@ -640,12 +628,14 @@ func (d *Daemon) Status(ctx context.Context) error {
 		fmt.Printf("last renew:   %s\n", age(l.RenewedAt))
 		fmt.Printf("bb version:   %s (this box: %s)\n", l.BBVersion, ver)
 		fmt.Printf("last upload:  %s\n", age(l.LastUploadAt))
-		if d.loadManifest(ctx) == nil && d.manifest != nil {
+		// The root object is enough here; the file table stays in the packs.
+		var m Manifest
+		if _, err := d.b.GetJSON(ctx, manifestKey, &m); err == nil {
 			var total int64
-			for _, sz := range d.manifest.PackSizes {
+			for _, sz := range m.PackSizes {
 				total += sz
 			}
-			fmt.Printf("packs:        %d (%.1f MB)\n", len(d.manifest.PackSizes), float64(total)/(1024*1024))
+			fmt.Printf("packs:        %d (%.1f MB)\n", len(m.PackSizes), float64(total)/(1024*1024))
 		}
 		if l.TakeoverBy != "" {
 			fmt.Printf("takeover:     requested by %s %s\n", l.TakeoverBy, age(l.TakeoverAt))
