@@ -503,7 +503,52 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 	if n := queryInt(b, `SELECT count(*) FROM message_nodes WHERE session_id='own'`); n != 1 {
 		t.Fatalf("B's own session touched")
 	}
-	_ = wmB
+
+	// 2b. Tool-call rows are compared by content: a delta carries the ones
+	// that changed and the keys that are gone, not the whole table.
+	exec(a, `INSERT INTO tool_call_state VALUES ('s1','tc2','{"status":"kept as it is"}'),('s1','tc3','{"status":"to be removed"}')`)
+	var d2 bytes.Buffer
+	wmA2b, mode, err := a.exportDevinDelta("s1", wmA2, &d2)
+	if err != nil || mode != "delta" {
+		t.Fatalf("delta 2b: mode=%s err=%v", mode, err)
+	}
+	if strings.Contains(d2.String(), `{\"status\":\"done\"}`) || !strings.Contains(d2.String(), "kept as it is") {
+		t.Fatalf("delta must hold the two new tool calls and not the unchanged one: %s", d2.String())
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{d2.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	exec(a, `UPDATE tool_call_state SET j='{"status":"redone"}' WHERE session_id='s1' AND tool_call_id='tc1'`)
+	exec(a, `DELETE FROM tool_call_state WHERE session_id='s1' AND tool_call_id='tc3'`)
+	var d3 bytes.Buffer
+	wmA2, mode, err = a.exportDevinDelta("s1", wmA2b, &d3)
+	if err != nil || mode != "delta" {
+		t.Fatalf("delta 2c: mode=%s err=%v", mode, err)
+	}
+	if strings.Contains(d3.String(), "kept as it is") || !strings.Contains(d3.String(), "redone") || !strings.Contains(d3.String(), `"d":{`) {
+		t.Fatalf("delta must hold the rewritten row and the deletion only: %s", d3.String())
+	}
+	wmB, err = b.importDevinSegments("s1", [][]byte{d3.Bytes()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]int{"tc1": 1, "tc2": 1, "tc3": 0} {
+		if n := queryInt(b, `SELECT count(*) FROM tool_call_state WHERE session_id='s1' AND tool_call_id='`+id+`'`); n != want {
+			t.Fatalf("tool call %s on B: %d rows, want %d", id, n, want)
+		}
+	}
+	if n := queryInt(b, `SELECT count(*) FROM tool_call_state WHERE session_id='s1' AND tool_call_id='tc1' AND j='{"status":"redone"}'`); n != 1 {
+		t.Fatalf("rewritten tool call did not reach B")
+	}
+	// B can now continue the chain itself: with nothing changed since the
+	// import, its delta is the session row alone.
+	var fromB bytes.Buffer
+	if _, mode, err := b.exportDevinDelta("s1", wmB, &fromB); err != nil || mode != "delta" {
+		t.Fatalf("delta from the importing box: mode=%s err=%v", mode, err)
+	}
+	if strings.Contains(fromB.String(), "tool_call_state") || strings.Contains(fromB.String(), "message_nodes") {
+		t.Fatalf("delta from the importing box repeats rows it imported: %s", fromB.String())
+	}
 
 	// 3. Delete a prior message_node on A -> exporter must detect deletion and fall back to "full".
 	exec(a, `DELETE FROM message_nodes WHERE session_id='s1' AND node_id=2`)

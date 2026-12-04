@@ -91,7 +91,9 @@ them in parallel with HTTP `Range` requests.
   - Devin (`~/.local/share/devin/cli/sessions.db`): moves rows for referenced
     sessions as a chain of JSON-lines segments — an initial `full` snapshot
     followed by small `delta` segments carrying only new append-only rows
-    (`rowid > watermark`) plus updated metadata/tool-call rows. Import applies
+    (`rowid > watermark`), the session row, and the tool-call and other
+    rewritten-in-place rows whose content changed since the last segment
+    (plus the keys of rows that are gone). Import applies
     only unseen segments in a single transaction, updating `sessions` in place
     and inserting only new `message_nodes` so Devin's FTS5 triggers index only
     new messages and other sessions on the box are never touched.

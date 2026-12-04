@@ -14,6 +14,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -193,8 +194,12 @@ func set(xs []string) map[string]bool {
 // Devin keeps every session in one SQLite file, so whole-file sync would
 // clobber the other box's own sessions. We move rows instead as a chain of
 // JSON-lines segments: an initial "full" snapshot followed by small "delta"
-// segments containing only new append-only rows (rowid > watermark) plus the
-// tiny mutable tables (sessions, tool_call_state, subagent_heads).
+// segments. A delta holds the new rows of the append-only tables (rowid >
+// watermark), the session row, and, for the tables Devin rewrites in place
+// (tool_call_state, subagent_heads, live_row_times, ...), only the rows
+// whose content changed since the last segment and the keys of rows that
+// are gone. Those tables hold every tool call and its result; sending them
+// whole made each delta as large as the session's tool-call history.
 //
 // The FTS index (message_search, fts5 with contentless_delete=1) is fed
 // by AFTER INSERT/DELETE/UPDATE triggers on message_nodes keyed by
@@ -206,21 +211,95 @@ func (s *Syncer) devinDB() string {
 	return filepath.Join(s.home, ".local", "share", "devin", "cli", "sessions.db")
 }
 
+// tableWM is what one segment leaves behind about a table, so that the next
+// one can be a delta. For an append-only table (rowid primary key) it is the
+// highest rowid sent and how many rows lie at or below it. For a table whose
+// rows are rewritten in place it is a hash of every row, by primary key: the
+// next delta carries the rows whose hash changed and the keys that are gone.
 type tableWM struct {
-	MaxRowid int64 `json:"max_rowid"`
-	Count    int64 `json:"count"`
+	MaxRowid int64             `json:"max_rowid"`
+	Count    int64             `json:"count"`
+	Rows     map[string]string `json:"rows"`
 }
 
 type devinTable struct {
 	name    string
 	key     string   // "id" for sessions, else "session_id"
 	cols    []string // columns we copy (rowid aliases left out)
+	pk      []string // primary key columns
 	rowidPK bool
 }
 
-func devinTables(ctx context.Context, q interface {
+// tracked says t's rows are compared by content from one segment to the
+// next: tool-call state and the other small tables Devin rewrites in place.
+func (t devinTable) tracked() bool {
+	return !t.rowidPK && t.name != "sessions" && len(t.pk) > 0
+}
+
+// devinRowKey names a row of a tracked table by its primary key values, and
+// devinRowSum is a hash of its contents. Both sides compute them from the
+// same JSON form, so a row that was exported and imported hashes the same.
+func devinRowKey(t devinTable, row map[string]any) string {
+	vals := make([]any, len(t.pk))
+	for i, c := range t.pk {
+		vals[i] = row[c]
+	}
+	b, _ := json.Marshal(vals)
+	return string(b)
+}
+
+func devinRowSum(row map[string]any) string {
+	b, _ := json.Marshal(row)
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:8])
+}
+
+type querier interface {
 	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
-}) ([]devinTable, error) {
+}
+
+// devinRows calls fn for each row of session id in t, in rowid order; with
+// after set, only for rows above that rowid.
+func devinRows(ctx context.Context, q querier, t devinTable, id string, after *int64, fn func(rowid int64, row map[string]any) error) error {
+	query := `SELECT rowid, ` + qcols(t.cols) + ` FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ?`
+	args := []any{id}
+	if after != nil {
+		query += ` AND rowid > ?`
+		args = append(args, *after)
+	}
+	rows, err := q.QueryContext(ctx, query+` ORDER BY rowid`, args...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	vals := make([]any, len(t.cols)+1)
+	ptrs := make([]any, len(vals))
+	for i := range vals {
+		ptrs[i] = &vals[i]
+	}
+	for rows.Next() {
+		if err := rows.Scan(ptrs...); err != nil {
+			return err
+		}
+		rowid, _ := vals[0].(int64)
+		row := make(map[string]any, len(t.cols))
+		for i, c := range t.cols {
+			switch v := vals[i+1].(type) {
+			case []byte:
+				// Keep blobs distinct from text so they round-trip.
+				row[c] = map[string]string{"$b64": base64.StdEncoding.EncodeToString(v)}
+			default:
+				row[c] = v
+			}
+		}
+		if err := fn(rowid, row); err != nil {
+			return err
+		}
+	}
+	return rows.Err()
+}
+
+func devinTables(ctx context.Context, q querier) ([]devinTable, error) {
 	rows, err := q.QueryContext(ctx, `SELECT name FROM sqlite_master WHERE type='table'
 		AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name`)
 	if err != nil {
@@ -273,6 +352,9 @@ func devinTables(ctx context.Context, q interface {
 			continue
 		}
 		t.rowidPK = alias != ""
+		if !t.rowidPK {
+			t.pk = pks
+		}
 		out = append(out, t)
 	}
 	// sessions first so foreign keys line up on insert.
@@ -341,6 +423,9 @@ type devinLine struct {
 	Op    string         `json:"op,omitempty"` // "full" or "delta" on header line
 	Table string         `json:"t,omitempty"`
 	Row   map[string]any `json:"r,omitempty"`
+	// Del, in a delta, is the primary key of a tracked table's row that no
+	// longer exists.
+	Del map[string]any `json:"d,omitempty"`
 }
 
 // exportDevinDelta writes either a "delta" segment (if prevWM is valid and no
@@ -367,13 +452,22 @@ func (s *Syncer) exportDevinDelta(id string, prevWM map[string]tableWM, w io.Wri
 	if len(prevWM) > 0 {
 		ok := true
 		for _, t := range tabs {
-			if !t.rowidPK {
+			if t.name == "sessions" {
 				continue
 			}
 			pw, has := prevWM[t.name]
 			if !has {
 				ok = false
 				break
+			}
+			if !t.rowidPK {
+				// Rows are compared by hash; without a primary key or the
+				// last segment's hashes there is nothing to compare.
+				if !t.tracked() || pw.Rows == nil {
+					ok = false
+					break
+				}
+				continue
 			}
 			var cnt int64
 			q := `SELECT count(*) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid <= ?`
@@ -398,57 +492,58 @@ func (s *Syncer) exportDevinDelta(id string, prevWM map[string]tableWM, w io.Wri
 
 	newWM = map[string]tableWM{}
 	for _, t := range tabs {
-		var (
-			rows *sql.Rows
-			qerr error
-		)
-		if mode == "delta" && t.rowidPK {
-			pw := prevWM[t.name]
-			q := `SELECT rowid, ` + qcols(t.cols) + ` FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid > ? ORDER BY rowid`
-			rows, qerr = tx.QueryContext(ctx, q, id, pw.MaxRowid)
-			newWM[t.name] = pw
-		} else {
-			q := `SELECT rowid, ` + qcols(t.cols) + ` FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? ORDER BY rowid`
-			rows, qerr = tx.QueryContext(ctx, q, id)
-		}
-		if qerr != nil {
-			return nil, "", qerr
-		}
-		vals := make([]any, len(t.cols)+1)
-		ptrs := make([]any, len(t.cols)+1)
-		for i := range vals {
-			ptrs[i] = &vals[i]
-		}
-		wm := newWM[t.name]
-		for rows.Next() {
-			if err := rows.Scan(ptrs...); err != nil {
-				rows.Close()
-				return nil, "", err
+		var wm tableWM
+		var after *int64
+		var before map[string]string
+		switch {
+		case mode == "delta" && t.rowidPK:
+			// Append-only: only what lies above the last segment.
+			wm = prevWM[t.name]
+			after = &wm.MaxRowid
+		case t.tracked():
+			wm.Rows = map[string]string{}
+			if mode == "delta" {
+				before = prevWM[t.name].Rows
 			}
-			if rid, ok := vals[0].(int64); ok && rid > wm.MaxRowid {
-				wm.MaxRowid = rid
-			}
+		}
+		err := devinRows(ctx, tx, t, id, after, func(rowid int64, row map[string]any) error {
+			wm.MaxRowid = max(wm.MaxRowid, rowid)
 			wm.Count++
-			row := make(map[string]any, len(t.cols))
-			for i, c := range t.cols {
-				switch v := vals[i+1].(type) {
-				case []byte:
-					// Keep blobs distinct from text so they round-trip.
-					row[c] = map[string]string{"$b64": base64.StdEncoding.EncodeToString(v)}
-				default:
-					row[c] = v
+			if wm.Rows != nil {
+				key, sum := devinRowKey(t, row), devinRowSum(row)
+				wm.Rows[key] = sum
+				if before != nil && before[key] == sum {
+					return nil // as the last segment left it
 				}
 			}
-			if err := enc.Encode(devinLine{Table: t.name, Row: row}); err != nil {
-				rows.Close()
+			return enc.Encode(devinLine{Table: t.name, Row: row})
+		})
+		if err != nil {
+			return nil, "", err
+		}
+		var gone []string
+		for key := range before {
+			if _, ok := wm.Rows[key]; !ok {
+				gone = append(gone, key)
+			}
+		}
+		sort.Strings(gone)
+		for _, key := range gone {
+			var vals []any
+			dec := json.NewDecoder(strings.NewReader(key))
+			dec.UseNumber()
+			if err := dec.Decode(&vals); err != nil || len(vals) != len(t.pk) {
+				return nil, "", fmt.Errorf("bad row key %q for %s", key, t.name)
+			}
+			del := make(map[string]any, len(t.pk))
+			for i, c := range t.pk {
+				del[c] = vals[i]
+			}
+			if err := enc.Encode(devinLine{Table: t.name, Del: del}); err != nil {
 				return nil, "", err
 			}
 		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, "", err
-		}
-		if t.rowidPK {
+		if t.rowidPK || t.tracked() {
 			newWM[t.name] = wm
 		}
 	}
@@ -514,18 +609,8 @@ func (s *Syncer) importDevinSegments(id string, segs [][]byte) (map[string]table
 			prepared = true
 			mode = m
 			if mode == "delta" {
-				// Refresh non-rowidPK child tables (small, no FTS triggers) so
-				// updates and deletions to tool_call_state / subagent_heads apply
-				// cleanly while leaving sessions + append-only tables untouched.
-				for i := len(tabs) - 1; i >= 0; i-- {
-					t := tabs[i]
-					if t.name == "sessions" || t.rowidPK {
-						continue
-					}
-					if _, err := conn.ExecContext(ctx, `DELETE FROM `+qident(t.name)+` WHERE `+qident(t.key)+` = ?`, id); err != nil {
-						return fmt.Errorf("clear %s: %w", t.name, err)
-					}
-				}
+				// A delta names what changed: rows to insert or update and
+				// keys to delete. Nothing is cleared.
 				return nil
 			}
 			for i := len(tabs) - 1; i >= 0; i-- { // children before sessions
@@ -559,6 +644,24 @@ func (s *Syncer) importDevinSegments(id string, segs [][]byte) (map[string]table
 			if !ok {
 				return nil, fmt.Errorf("bundle has table %q that this Devin does not; versions differ", ln.Table)
 			}
+			if ln.Del != nil {
+				if mode != "delta" || !t.tracked() || len(ln.Del) != len(t.pk) || fmt.Sprint(ln.Del[t.key]) != id {
+					return nil, fmt.Errorf("bundle deletes a row of %s it may not: %v", ln.Table, ln.Del)
+				}
+				where := make([]string, len(t.pk))
+				args := make([]any, len(t.pk))
+				for i, c := range t.pk {
+					v, has := ln.Del[c]
+					if !has {
+						return nil, fmt.Errorf("bundle delete in %s lacks key column %s", ln.Table, c)
+					}
+					where[i], args[i] = qident(c)+` IS ?`, fromJSON(v)
+				}
+				if _, err := conn.ExecContext(ctx, `DELETE FROM `+qident(t.name)+` WHERE `+strings.Join(where, ` AND `), args...); err != nil {
+					return nil, fmt.Errorf("delete from %s: %w", t.name, err)
+				}
+				continue
+			}
 			if fmt.Sprint(ln.Row[t.key]) != id {
 				return nil, fmt.Errorf("bundle row in %s belongs to %v, not %s", ln.Table, ln.Row[t.key], id)
 			}
@@ -591,6 +694,19 @@ func (s *Syncer) importDevinSegments(id string, segs [][]byte) (map[string]table
 
 	wm := map[string]tableWM{}
 	for _, t := range tabs {
+		if t.tracked() {
+			// The hashes the exporter would have for these rows, so this
+			// box's next segment can be a delta too.
+			rows := map[string]string{}
+			if err := devinRows(ctx, conn, t, id, nil, func(_ int64, row map[string]any) error {
+				rows[devinRowKey(t, row)] = devinRowSum(row)
+				return nil
+			}); err != nil {
+				return nil, err
+			}
+			wm[t.name] = tableWM{Rows: rows}
+			continue
+		}
 		if !t.rowidPK {
 			continue
 		}
@@ -629,6 +745,20 @@ func buildDevinInsert(t devinTable, cols []string, mode string) string {
 		}
 		if t.rowidPK {
 			return `INSERT OR IGNORE INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `)`
+		}
+		if t.tracked() {
+			// A changed row of a tracked table replaces the one with its key.
+			var sets []string
+			for _, c := range cols {
+				if !slices.Contains(t.pk, c) {
+					sets = append(sets, qident(c)+`=excluded.`+qident(c))
+				}
+			}
+			do := `NOTHING`
+			if len(sets) > 0 {
+				do = `UPDATE SET ` + strings.Join(sets, ",")
+			}
+			return `INSERT INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `) ON CONFLICT(` + qcols(t.pk) + `) DO ` + do
 		}
 	}
 	return `INSERT INTO ` + qident(t.name) + ` (` + qcols(cols) + `) VALUES (` + phs + `)`
