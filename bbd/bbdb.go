@@ -21,13 +21,65 @@ const (
 	cacheMagic  = "BBH1"
 )
 
-// BBDBManifest is the tiny pointer stored inside manifest.json for bb.db.
-// Packs lists every unique pack referenced by the block recipe so GC does not
-// have to download the recipe to know which packs are live.
+// BBDBManifest is the pointer stored inside manifest.json for bb.db. Recipe
+// names the block recipe's chunks in order. Packs lists every unique pack
+// referenced by the block recipe so GC does not have to download the recipe
+// to know which packs are live.
 type BBDBManifest struct {
-	FileSize int64    `json:"file_size"`
-	Recipe   BlobRef  `json:"recipe"`
-	Packs    []string `json:"packs"`
+	FileSize int64     `json:"file_size"`
+	Recipe   []BlobRef `json:"recipe"`
+	Packs    []string  `json:"packs"`
+}
+
+// recipeChunkBlocks is how many block refs one recipe chunk holds. The
+// recipe lists every block of bb.db (1.2 MB for a 1.5 GB db). Stored as one
+// blob, all of it was uploaded again by every pass that changed one block;
+// in chunks, only the chunks with a changed ref are.
+var recipeChunkBlocks = 256
+
+// packRecipe adds r to pw in chunks and returns their refs in order. A chunk
+// whose refs did not change encodes to the bytes it had last time, so pw
+// finds it in the bucket and writes nothing. The file size is left out of
+// the chunks (it is in BBDBManifest), or a growing bb.db would change them
+// all.
+func packRecipe(pw *PackWriter, r *BlockRecipe) ([]BlobRef, error) {
+	var refs []BlobRef
+	for i := 0; i == 0 || i < len(r.Blocks); i += recipeChunkBlocks {
+		part := &BlockRecipe{
+			BlockSize: r.BlockSize,
+			PageSize:  r.PageSize,
+			Blocks:    r.Blocks[i:min(i+recipeChunkBlocks, len(r.Blocks))],
+		}
+		raw, err := encodeRecipe(part)
+		if err != nil {
+			return nil, err
+		}
+		ref, err := pw.AddBytes(raw)
+		if err != nil {
+			return nil, err
+		}
+		refs = append(refs, ref)
+	}
+	return refs, nil
+}
+
+// fetchRecipe reads the block recipe bm names.
+func fetchRecipe(ctx context.Context, b *Bucket, bm *BBDBManifest) (*BlockRecipe, error) {
+	parts := make([]*BlockRecipe, len(bm.Recipe))
+	err := FetchBlobs(ctx, b, bm.Recipe, packWorkers, func(i int, raw []byte) error {
+		part, err := decodeRecipe(raw)
+		parts[i] = part
+		return err
+	})
+	if err != nil {
+		return nil, fmt.Errorf("read bb.db recipe: %w", err)
+	}
+	rec := &BlockRecipe{FileSize: bm.FileSize}
+	for _, part := range parts {
+		rec.BlockSize, rec.PageSize = part.BlockSize, part.PageSize
+		rec.Blocks = append(rec.Blocks, part.Blocks...)
+	}
+	return rec, nil
 }
 
 // BlockRecipe is the ordered list of content-addressed 64 KB blocks that make
@@ -373,14 +425,10 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 		return prev, nil, 0, nil
 	}
 	// Ensure previous recipe is loaded so unchanged blocks reuse their BlobRefs.
-	if prev != nil && s.bbRecipe == nil && prev.Recipe.Pack != "" {
-		raw, err := FetchBlob(ctx, s.b, prev.Recipe)
+	if prev != nil && s.bbRecipe == nil && len(prev.Recipe) > 0 {
+		cur, err := fetchRecipe(ctx, s.b, prev)
 		if err != nil {
-			return prev, nil, 0, fmt.Errorf("fetch bb.db recipe: %w", err)
-		}
-		cur, err := decodeRecipe(raw)
-		if err != nil {
-			return prev, nil, 0, fmt.Errorf("decode bb.db recipe: %w", err)
+			return prev, nil, 0, err
 		}
 		s.bbRecipe, s.bbFast = cur, nil
 	}
@@ -430,31 +478,23 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 		PageSize:  pageSize,
 		Blocks:    blocks,
 	}
-	rb, err := encodeRecipe(newRec)
+	chunks, err := packRecipe(pw, newRec)
 	if err != nil {
 		return prev, nil, 0, err
 	}
-	rref, err := pw.AddBytes(rb)
-	if err != nil {
-		return prev, nil, 0, err
-	}
-	bm = &BBDBManifest{FileSize: fileSize, Recipe: rref, Packs: recipePacks(newRec)}
+	bm = &BBDBManifest{FileSize: fileSize, Recipe: chunks, Packs: recipePacks(newRec)}
 	return bm, &bbScan{recipe: newRec, fp: fp, fast: fast}, dirty, nil
 }
 
 // restoreBBDB patches the local bb.db incrementally so only blocks that differ
 // from bm's recipe are downloaded from R2. bb-app must be stopped.
 func (s *Syncer) restoreBBDB(ctx context.Context, bm *BBDBManifest) (downloaded, total int, err error) {
-	if bm == nil || bm.Recipe.Pack == "" {
+	if bm == nil || len(bm.Recipe) == 0 {
 		return 0, 0, fmt.Errorf("manifest has no bb.db snapshot")
 	}
-	raw, err := FetchBlob(ctx, s.b, bm.Recipe)
+	rec, err := fetchRecipe(ctx, s.b, bm)
 	if err != nil {
-		return 0, 0, fmt.Errorf("fetch bb.db recipe: %w", err)
-	}
-	rec, err := decodeRecipe(raw)
-	if err != nil {
-		return 0, 0, fmt.Errorf("decode bb.db recipe: %w", err)
+		return 0, 0, err
 	}
 
 	dst := filepath.Join(s.home, ".bb", "bb.db")

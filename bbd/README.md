@@ -68,7 +68,8 @@ blobs per pack and fetch them in parallel with HTTP `Range` requests.
   `sqlite_dbpage` virtual table (so WAL frames are merged consistently with no
   long-lived read lock, no checkpointing by bbd, and no extra tables added to
   `bb.db`), split into 64 KB blocks, and stored as a compact binary block
-  recipe in the pack. On `take`, bbd hashes the box's existing `bb.db`, clones
+  recipe in the pack, itself in chunks of 256 block refs so that a pass
+  uploads only the recipe chunks with a changed block. On `take`, bbd hashes the box's existing `bb.db`, clones
   it (`FICLONE` where supported), downloads only the blocks that differ, runs
   `PRAGMA quick_check`, and swaps it into place. The new tenure reuses all
   unchanged blocks already in R2 without re-uploading a full snapshot.

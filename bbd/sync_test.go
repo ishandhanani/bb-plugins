@@ -697,3 +697,67 @@ func seedBBDBWriter(t *testing.T, home string) *sql.DB {
 	t.Cleanup(func() { w.Close() })
 	return w
 }
+
+// The bb.db recipe is stored in chunks. A pass must write only the chunks
+// with a changed block ref, and restore must put the chunks back in order.
+func TestRecipeChunks(t *testing.T) {
+	defer func(n int) { recipeChunkBlocks = n }(recipeChunkBlocks)
+	recipeChunkBlocks = 2
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA)
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() []BlobRef {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return m.BBDB.Recipe
+	}
+	first := upload()
+	if len(first) < 4 {
+		t.Fatalf("recipe has %d chunks, want several", len(first))
+	}
+
+	if _, err := w.Exec(`UPDATE blobs SET body = randomblob(12000) WHERE id = 20`); err != nil {
+		t.Fatal(err)
+	}
+	second := upload()
+	same := 0
+	for i := range first {
+		if i < len(second) && first[i] == second[i] {
+			same++
+		}
+	}
+	if same == 0 || same == len(first) {
+		t.Fatalf("%d of %d recipe chunks reused after one row changed", same, len(first))
+	}
+
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := syB.restoreBBDB(ctx, stored.BBDB); err != nil {
+		t.Fatal(err)
+	}
+	// The first bytes of every row, in order, on both sides.
+	const sig = `SELECT count(*) || ':' || group_concat(hex(substr(body, 1, 4)), '') FROM (SELECT body FROM blobs ORDER BY id)`
+	var a, bsum string
+	if err := w.QueryRow(sig).Scan(&a); err != nil {
+		t.Fatal(err)
+	}
+	chk, err := openSQLite(filepath.Join(homeB, ".bb", "bb.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chk.Close()
+	if err := chk.QueryRow(sig).Scan(&bsum); err != nil {
+		t.Fatal(err)
+	}
+	if a != bsum {
+		t.Fatalf("restored bb.db differs: %s vs %s", a, bsum)
+	}
+}

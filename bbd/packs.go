@@ -336,15 +336,6 @@ func FetchBlobs(ctx context.Context, b *Bucket, refs []BlobRef, workers int, onB
 	return firstErr
 }
 
-func FetchBlob(ctx context.Context, b *Bucket, ref BlobRef) ([]byte, error) {
-	var out []byte
-	err := FetchBlobs(ctx, b, []BlobRef{ref}, 1, func(_ int, raw []byte) error {
-		out = raw
-		return nil
-	})
-	return out, err
-}
-
 // directLivePacks returns the sorted pack keys directly referenced by m's
 // current bb.db and files/sessions (excluding PrevPacks).
 func directLivePacks(m *Manifest) []string {
@@ -358,7 +349,9 @@ func directLivePacks(m *Manifest) []string {
 		}
 	}
 	if m.BBDB != nil {
-		add(m.BBDB.Recipe.Pack)
+		for _, ref := range m.BBDB.Recipe {
+			add(ref.Pack)
+		}
 		for _, p := range m.BBDB.Packs {
 			add(p)
 		}
@@ -417,6 +410,11 @@ func collectKnownBlobs(m *Manifest, recipe *BlockRecipe) map[string]BlobRef {
 			if ref.SHA != "" && ref.Pack != "" {
 				known[ref.SHA] = ref
 			}
+		}
+	}
+	if m.BBDB != nil {
+		for _, ref := range m.BBDB.Recipe {
+			known[ref.SHA] = ref
 		}
 	}
 	for _, ref := range m.FileChunks {
@@ -485,14 +483,12 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		}
 	}
 	if m.BBDB != nil {
-		countRef(m.BBDB.Recipe)
+		for _, ref := range m.BBDB.Recipe {
+			countRef(ref)
+		}
 		if recipe == nil {
-			raw, err := FetchBlob(ctx, s.b, m.BBDB.Recipe)
-			if err != nil {
-				return false, err
-			}
-			recipe, err = decodeRecipe(raw)
-			if err != nil {
+			var err error
+			if recipe, err = fetchRecipe(ctx, s.b, m.BBDB); err != nil {
 				return false, err
 			}
 			s.bbRecipe = recipe
@@ -564,13 +560,18 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 			want(seg)
 		}
 	}
-	// File table chunks are not moved: a chunk in a sparse pack, or one
-	// with an entry that moves, is encoded again below.
+	// File table and recipe chunks are not moved: a chunk in a sparse pack,
+	// or one with a ref that moves, is encoded again below.
 	var dirtyChunk [fileChunkCount]bool
 	chunksMove := false
 	for c, ref := range m.FileChunks {
 		if sparse[ref.Pack] {
 			dirtyChunk[c], chunksMove = true, true
+		}
+	}
+	if m.BBDB != nil {
+		for _, ref := range m.BBDB.Recipe {
+			chunksMove = chunksMove || sparse[ref.Pack]
 		}
 	}
 	if len(toMove) == 0 && !chunksMove {
@@ -587,7 +588,19 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 
 	seq := max(m.PackSeq, s.packSeq) + 1
 	pk := packKey(epoch, seq)
-	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), nil)
+	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
+		// A recipe chunk that encodes as before stays where it is, unless
+		// its pack is one of those being emptied.
+		stay := map[string]BlobRef{}
+		if m.BBDB != nil {
+			for _, ref := range m.BBDB.Recipe {
+				if !sparse[ref.Pack] {
+					stay[ref.SHA] = ref
+				}
+			}
+		}
+		return stay
+	})
 	defer pw.Abort()
 
 	remapped := make(map[string]BlobRef, len(toMove))
@@ -642,15 +655,11 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		for i, ref := range recipe.Blocks {
 			nr.Blocks[i] = rewrite(ref)
 		}
-		rb, err := encodeRecipe(nr)
+		chunks, err := packRecipe(pw, nr)
 		if err != nil {
 			return false, err
 		}
-		rref, err := pw.AddBytes(rb)
-		if err != nil {
-			return false, err
-		}
-		next.BBDB = &BBDBManifest{FileSize: nr.FileSize, Recipe: rref, Packs: recipePacks(nr)}
+		next.BBDB = &BBDBManifest{FileSize: nr.FileSize, Recipe: chunks, Packs: recipePacks(nr)}
 	}
 
 	if pw.off > 0 {
