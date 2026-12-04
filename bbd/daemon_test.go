@@ -190,3 +190,71 @@ func TestTakeWithdrawsRequestWhenInterrupted(t *testing.T) {
 		t.Fatalf("lease changed: %+v", l)
 	}
 }
+
+func setBBVersion(t *testing.T, d *Daemon, v string) {
+	t.Helper()
+	mustWrite(t, filepath.Join(d.cfg.Home, "bbapp", "package.json"), `{"name":"bb-app","version":"`+v+`"}`)
+	time.Sleep(2 * d.cfg.UploadEvery) // let the cached reading expire
+}
+
+// runTicks drives d the way Run does until ctx ends.
+func runTicks(ctx context.Context, d *Daemon) {
+	for ctx.Err() == nil {
+		wait := d.tick(ctx)
+		select {
+		case <-ctx.Done():
+		case <-time.After(min(wait, d.cfg.Renew)):
+		}
+	}
+}
+
+func bbState(d *Daemon) string {
+	b, _ := os.ReadFile(filepath.Join(d.cfg.Home, "bb.state"))
+	return strings.TrimSpace(string(b))
+}
+
+// The lease must name the bb-app version the owner runs now. When it kept
+// the version from the start of the tenure, an upgrade of both boxes made
+// every take fail for good, and an upgrade of the owner alone let an old
+// bb-app start on a bb.db the new one had migrated.
+func TestLeaseFollowsOwnerBBVersion(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	bx := newTestBox(t, b, "b")
+
+	// The owner upgrades; the other box has not yet.
+	setBBVersion(t, a, "0.47.0")
+	if err := a.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l, _, _ := a.getLease(ctx); l.BBVersion != "0.47.0" {
+		t.Fatalf("lease says bb %s after the owner upgraded to 0.47.0", l.BBVersion)
+	}
+	if err := bx.Take(ctx, false); err == nil || !strings.Contains(err.Error(), "version differs") {
+		t.Fatalf("take with an older bb-app = %v, want a version refusal", err)
+	}
+
+	// Both upgraded: the handoff goes through.
+	setBBVersion(t, bx, "0.47.0")
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "note.txt"), "from a")
+	done := make(chan struct{})
+	go func() { defer close(done); runTicks(ctx, a) }()
+	if err := bx.Take(ctx, false); err != nil {
+		t.Fatalf("take after both boxes upgraded: %v", err)
+	}
+	stop()
+	<-done
+	l, _, err := bx.getLease(context.Background())
+	if err != nil || l.Owner != "b" || l.Epoch != 2 || l.BBVersion != "0.47.0" {
+		t.Fatalf("lease after take: %+v (%v)", l, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(bx.cfg.Home, ".bb", "note.txt")); string(got) != "from a" {
+		t.Errorf("file from a on b = %q", got)
+	}
+	if bbState(bx) != "active" || bbState(a) != "inactive" {
+		t.Errorf("bb-app: a %s, b %s; want a inactive, b active", bbState(a), bbState(bx))
+	}
+}

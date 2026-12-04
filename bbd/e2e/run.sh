@@ -182,11 +182,17 @@ LU_AFTER=$(lu)
 pass "change on B, take back on A"
 
 # --- 5. version mismatch is refused ----------------------------------------
-echo '{"name":"bb-app","version":"0.47.0"}' >"$WORK/bbapp/package.json"
+echo '{"name":"bb-app","version":"0.47.0"}' >"$B/bbapp/package.json"
 if box B take 2>"$WORK/ver.err"; then die "take with a different bb version succeeded"; fi
 grep -q "version differs" "$WORK/ver.err" || die "wrong refusal: $(cat "$WORK/ver.err")"
-echo '{"name":"bb-app","version":"0.46.1"}' >"$WORK/bbapp/package.json"
 pass "version mismatch refused"
+
+# The owner upgrades too. Its renewals carry the version it runs now, so the
+# lease follows and the forced take below is not refused.
+echo '{"name":"bb-app","version":"0.47.0"}' >"$A/bbapp/package.json"
+sleep 4
+mc cat t/bbd/e2e/lease.json | grep -q '"bb_version": "0.47.0"' || die "lease did not follow the owner's bb-app upgrade"
+pass "lease follows the owner's bb-app version"
 
 # --- 6. owner dies, forced take, the old owner notices it lost -------------
 kill "$DPID_A"; wait "$DPID_A" 2>/dev/null || true

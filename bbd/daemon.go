@@ -37,6 +37,10 @@ type Daemon struct {
 	lastPass time.Time
 	lastGC   time.Time
 	uploadAt time.Time
+
+	// The bb-app version this box runs, as last read from its unit.
+	ver   string
+	verAt time.Time
 }
 
 func newDaemon(cfg *Config, b *Bucket, log *slog.Logger) *Daemon {
@@ -70,9 +74,28 @@ func (d *Daemon) putLease(ctx context.Context, l *Lease, etag string, create boo
 
 // --- owner duties --------------------------------------------------------
 
+// ownVersion is the bb-app version this box runs. The owner writes it into
+// the lease so `take` compares against what migrated bb.db last, not against
+// what ran when the tenure began. It is re-read once per UploadEvery (always
+// when fresh is set); on a failed read the last known value stands.
+func (d *Daemon) ownVersion(fresh bool) string {
+	if fresh || d.ver == "" || time.Since(d.verAt) >= d.cfg.UploadEvery {
+		if v, err := d.cfg.bbVersion(); err != nil {
+			d.log.Warn("read bb-app version", "err", err)
+		} else {
+			d.ver = v
+		}
+		d.verAt = time.Now()
+	}
+	return d.ver
+}
+
 func (d *Daemon) renew(ctx context.Context) error {
 	nl := *d.lease
 	nl.RenewedAt = time.Now().UTC()
+	if v := d.ownVersion(false); v != "" {
+		nl.BBVersion = v
+	}
 	// uploadAt may be from an earlier tenure on this box; never move it back.
 	if d.uploadAt.After(nl.LastUploadAt) {
 		nl.LastUploadAt = d.uploadAt
@@ -221,6 +244,10 @@ func (d *Daemon) release(ctx context.Context) error {
 	nl := *d.lease
 	nl.State, nl.ReleasedTo, nl.TakeoverBy, nl.TakeoverAt = stateReleased, to, "", time.Time{}
 	nl.RenewedAt = time.Now().UTC()
+	// bb-app is stopped now, so this is the version that last opened bb.db.
+	if v := d.ownVersion(true); v != "" {
+		nl.BBVersion = v
+	}
 	if d.uploadAt.After(nl.LastUploadAt) {
 		nl.LastUploadAt = d.uploadAt
 	}
@@ -377,8 +404,16 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		fmt.Println("this box already holds the lease (epoch", l.Epoch, ")")
 		return d.cfg.startBB()
 	}
-	if l.BBVersion != "" && l.BBVersion != ver {
-		return fmt.Errorf("bb-app version differs: owner %s runs %s, this box has %s; install the same version first", l.Owner, l.BBVersion, ver)
+	// The owner keeps its running version in the lease; an older bb-app
+	// here could not read the bb.db it has migrated.
+	sameVersion := func(l *Lease) error {
+		if l.BBVersion != "" && l.BBVersion != ver {
+			return fmt.Errorf("bb-app version differs: owner %s runs %s, this box has %s; install the same version first", l.Owner, l.BBVersion, ver)
+		}
+		return nil
+	}
+	if err := sameVersion(l); err != nil {
+		return err
 	}
 	epoch := l.Epoch
 
@@ -443,6 +478,11 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 			}
 		}
 
+		// Again, on the lease we are about to take: the owner may have
+		// upgraded since we asked, and a release carries a fresh reading.
+		if err := sameVersion(l); err != nil {
+			return err
+		}
 		if err := d.cfg.stopBB(); err != nil {
 			return err
 		}

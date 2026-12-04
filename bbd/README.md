@@ -44,9 +44,12 @@ stops bb at once and uploads nothing until a `take`.
 `take` writes a takeover request, waits up to 2 min for the release (or goes
 ahead if the owner has not renewed in 2 min, or with `--force`), patches
 bb.db, files, and sessions incrementally, takes the lease with the next
-epoch, and starts bb-app. It refuses when the two boxes have different bb-app
-versions (read from the `package.json` of the `bb-app.js` in the unit's
-`ExecStart`).
+epoch, and starts bb-app. It refuses when this box's bb-app version differs
+from the one in the lease. A box reads its version from the `package.json` of
+the `bb-app.js` in the unit's `ExecStart`; the owner writes its own into the
+lease as it renews (re-read every `BBD_UPLOAD_EVERY`) and once more when it
+releases, so the lease follows an upgrade made during a tenure. `take` checks
+before it asks and again before it restores.
 
 ### Content-addressed packs, bb.db, and sessions
 
