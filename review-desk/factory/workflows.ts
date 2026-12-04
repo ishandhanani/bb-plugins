@@ -54,9 +54,14 @@ export interface FixWorkOutput {
 }
 
 export interface CheckNodeOutput {
-  rejected: { commit: string; reason: string }[];
+  rejected: { commit: string; reason: string; repeat?: boolean }[];
   worktree: string;
+  /** The last commit the check read; the recheck diffs against it. */
+  head?: string;
 }
+
+/** Checks per fix run. Each recheck reads only what changed, so the cap is a backstop; a repeated objection stops sooner. */
+export const MAX_CHECKS = 4;
 
 export interface FixPublishOutput {
   run: number;
@@ -544,10 +549,13 @@ function fixSubgraphNodes(opts: { prefix: string; background: boolean; column: B
           return { to: id("publish"), background: opts.background, params: { ...ctx.params, checked: "passed" } };
         }
         const attempt = Number(ctx.params.checkAttempt ?? 1);
-        if (attempt === 1) {
-          return { to: id("revise"), background: opts.background, params: { ...ctx.params, rejections: out.rejected, checkAttempt: 2 } };
+        const repeats = out.rejected.filter((v) => v.repeat === true);
+        if (repeats.length === 0 && attempt < MAX_CHECKS) {
+          return { to: id("revise"), background: opts.background, params: { ...ctx.params, rejections: out.rejected, checkedHead: out.head ?? null, checkAttempt: attempt + 1 } };
         }
-        const msg = `the check rejected ${out.rejected.length} commit${out.rejected.length === 1 ? "" : "s"} twice, so nothing was pushed (the commits are local in ${out.worktree}): ${out.rejected.map((v) => `${v.commit.slice(0, 10)} ${v.reason}`).join("; ").slice(0, 600)}`;
+        const stuck = repeats.length > 0 ? repeats : out.rejected;
+        const why = repeats.length > 0 ? "the check and the author's agent still disagree on" : `the check still rejected after ${attempt} checks`;
+        const msg = `${why} ${stuck.length} commit${stuck.length === 1 ? "" : "s"}, so nothing was pushed (the commits are local in ${out.worktree}): ${stuck.map((v) => `${v.commit.slice(0, 10)} ${v.reason}`).join("; ").slice(0, 600)}`;
         return failFix(msg, ctx);
       },
       onFail: (err, ctx) => {
@@ -576,7 +584,9 @@ function fixSubgraphNodes(opts: { prefix: string; background: boolean; column: B
         if (out.pushed || !ctx.config.checkCommits) {
           return { to: id("publish"), background: opts.background, params: { ...out, checked: "unchecked" } };
         }
-        return { to: id("check"), background: opts.background, params: { ...out, checkAttempt: Number(ctx.params.checkAttempt ?? 2) } };
+        // The recheck answers these: what it rejected, and what it read then.
+        const recheck = { rejections: ctx.params.rejections ?? [], checkedHead: ctx.params.checkedHead ?? null };
+        return { to: id("check"), background: opts.background, params: { ...out, checkAttempt: Number(ctx.params.checkAttempt ?? 2), recheck } };
       },
       onFail: failFix,
     },

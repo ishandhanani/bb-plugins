@@ -27,7 +27,12 @@ The check read your commits and rejected {{count}}:
 
 {{rejections}}
 
-For each rejected commit: change it so the problem is gone, or drop it and change the item's verdict to SKIP or ASK with the reason. The commits are not pushed, so you may amend, reorder, or drop them (git rebase, git commit --amend, git reset). Keep the commits that passed as they are. Do not push and do not reply on threads yet; the check runs once more.
+For each rejected commit, do one of:
+- change it so the problem is gone;
+- drop it and change the item's verdict to SKIP or ASK with the reason;
+- keep it when the rejection is wrong, and say why in your summary with the evidence: the command you ran and what it printed, or the file and line that shows it.
+
+The check reads your summary and rechecks what you changed, so answer every rejection there by commit. The commits are not pushed, so you may amend, reorder, or drop them (git rebase, git commit --amend, git reset). Keep the commits that passed as they are. Do not push and do not reply on threads yet.
 
 {{output}}
 

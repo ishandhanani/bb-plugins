@@ -326,6 +326,16 @@ export function checkPrompt(files: FactoryFiles, c: { owner: string; repo: strin
   });
 }
 
+export function recheckPrompt(files: FactoryFiles, c: { headBefore: string; checkedHead: string; head: string; rejections: { commit: string; reason: string }[]; response: string }): string {
+  return render(files, "check@recheck", {
+    headBefore: c.headBefore,
+    checkedHead: c.checkedHead,
+    head: c.head,
+    rejections: c.rejections.map((r) => `- ${r.commit.slice(0, 12)}: ${r.reason.replace(/\s+/g, " ")}`).join("\n"),
+    response: c.response.trim() === "" ? "(the agent said nothing beyond its commits)" : c.response.trim(),
+  });
+}
+
 export function revisePrompt(files: FactoryFiles, c: { rejections: { commit: string; reason: string }[] }): string {
   return render(files, "fix@revise", {
     count: c.rejections.length,
