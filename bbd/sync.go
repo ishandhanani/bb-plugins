@@ -233,8 +233,10 @@ type Syncer struct {
 	failed     []string
 	unreadDirs []string
 
-	// bbItems is how many items the last walk of ~/.bb found.
+	// bbItems is how many items the last walk of ~/.bb found. present is
+	// the set of local paths, kept between the passes that need one.
 	bbItems int
+	present map[string]struct{}
 
 	// devinSeen is what devinItems last answered, and devinKey the state
 	// of sessions.db it answered for.
@@ -546,8 +548,8 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		touch(rel)
 		next[rel] = e
 	}
-	present := make(map[string]struct{}, len(items))
 	changedFiles := 0
+	met := 0 // remote entries that have an item behind them
 
 	for _, it := range items {
 		// A stopped pass publishes nothing: the lease may already be
@@ -555,8 +557,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		if err := check(); err != nil {
 			return 0, err
 		}
-		present[it.rel] = struct{}{}
 		old, hasOld := remote.Files[it.rel]
+		if hasOld {
+			met++
+		}
 		ce, hasCache := s.cache[it.rel]
 
 		// Fast path: fingerprint unchanged and remote already has this entry
@@ -583,20 +587,32 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		}
 	}
 
+	// What the manifest has and this box no longer does. Items are unique by
+	// path, so when every remote entry was met above there is nothing to
+	// look for, and the set of local paths is not built.
 	var deleted int
-	keepSession := sessionKeep(missing)
-	for p := range remote.Files {
-		if _, ok := present[p]; ok || keepSession(p) || s.underUnread(p) {
-			continue
+	if met < len(remote.Files) {
+		if s.present == nil {
+			s.present = make(map[string]struct{}, len(items))
 		}
-		touch(p)
-		delete(next, p)
-		if _, ok := s.cache[p]; ok {
-			delete(s.cache, p)
-			s.cacheDirty = true
-			s.devinDirty = s.devinDirty || isDevinRel(p)
+		clear(s.present)
+		for _, it := range items {
+			s.present[it.rel] = struct{}{}
 		}
-		deleted++
+		keepSession := sessionKeep(missing)
+		for p := range remote.Files {
+			if _, ok := s.present[p]; ok || keepSession(p) || s.underUnread(p) {
+				continue
+			}
+			touch(p)
+			delete(next, p)
+			if _, ok := s.cache[p]; ok {
+				delete(s.cache, p)
+				s.cacheDirty = true
+				s.devinDirty = s.devinDirty || isDevinRel(p)
+			}
+			deleted++
+		}
 	}
 	if next == nil {
 		next = remote.Files

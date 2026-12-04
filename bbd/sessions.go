@@ -162,6 +162,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 					if want[id] && strings.HasSuffix(base, "-"+id) {
 						found[id] = true
 						items = append(items, markAppendable(s.walkPlain(p, 0, s.unread))...)
+						break // one item per file, whatever else its name ends in
 					}
 				}
 				return nil
