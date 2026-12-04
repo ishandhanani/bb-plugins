@@ -313,7 +313,7 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 			// what we uploaded before releasing is still the latest state
 			// and this box still has it: pick the tenure up again.
 			d.log.Info("lease given back; resuming", "by", l.ReturnedBy, "epoch", l.Epoch)
-			if err := saveLocal(d.cfg.State, Local{Epoch: loc.Epoch, Held: true}); err != nil {
+			if err := saveLocal(d.cfg.State, heldLocal(loc.Epoch)); err != nil {
 				d.log.Error("save local state", "err", err)
 				return d.cfg.Poll
 			}
@@ -359,6 +359,12 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	}
 	// actOwn
 	d.lease, d.etag = l, etag
+	if loc.Boot != bootID() {
+		// The first time since a reboot that the lease is seen to be ours.
+		if err := saveLocal(d.cfg.State, heldLocal(loc.Epoch)); err != nil {
+			d.log.Warn("save local state", "err", err)
+		}
+	}
 	if !d.owned {
 		// A new tenure: `take` just rewrote the hash cache on disk, so
 		// drop ours and read the manifest fresh.
@@ -638,7 +644,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	} else if cur.Owner != me || cur.Epoch != nl.Epoch {
 		return fmt.Errorf("the lease was taken again during this take (now %s epoch %d); bb-app is not started", cur.Owner, cur.Epoch)
 	}
-	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch, Held: true}); err != nil {
+	if err := saveLocal(d.cfg.State, heldLocal(nl.Epoch)); err != nil {
 		return err
 	}
 	fmt.Println("took lease, epoch", nl.Epoch)
@@ -708,7 +714,7 @@ func (d *Daemon) Init(ctx context.Context) error {
 	if _, err := d.putLease(ctx, l, "", true); err != nil {
 		return fmt.Errorf("create lease: %w", err)
 	}
-	if err := saveLocal(d.cfg.State, Local{Epoch: l.Epoch, Held: true}); err != nil {
+	if err := saveLocal(d.cfg.State, heldLocal(l.Epoch)); err != nil {
 		return err
 	}
 	fmt.Printf("initialized; this box holds epoch %d\n", l.Epoch)

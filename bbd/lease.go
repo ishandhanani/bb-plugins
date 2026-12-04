@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
@@ -44,6 +45,22 @@ type Local struct {
 	// Lost is set when we found someone else holding our lease. It only
 	// exists so `status` can say why bb is stopped.
 	Lost bool `json:"lost,omitempty"`
+	// Boot is the boot of this machine in which the lease was last seen to
+	// be ours. After a reboot Held is only a memory: the other box may have
+	// taken the lease while this one was off.
+	Boot string `json:"boot,omitempty"`
+}
+
+// bootID names the running boot of this machine, or is "" where the kernel
+// does not say.
+var bootID = func() string {
+	b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	return strings.TrimSpace(string(b))
+}
+
+// heldLocal is the record of a lease this box holds, confirmed in this boot.
+func heldLocal(epoch int64) Local {
+	return Local{Epoch: epoch, Held: true, Boot: bootID()}
 }
 
 type action int

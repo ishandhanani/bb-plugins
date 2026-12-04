@@ -103,7 +103,7 @@ enable --now bbd` on both boxes.
 
 The lease names a box by `BBD_HOST`, which defaults to the short hostname, so the two boxes must differ in it. If their hostnames are the same, set a different `BBD_HOST` on each box, both in the unit and in the shell that runs `bbd init` and `bbd take`: a box that uses one name in the service and another on the command line does not recognise its own lease.
 
-Also run `systemctl --user disable bb-app.service` on both boxes, so that only bbd starts bb-app. An enabled `bb-app.service` comes up at boot on the standby box as well and runs on that box's stale state until bbd stops it. bbd does stop it as its first step on a box that does not hold the lease, before it reads credentials, but a bbd that is not running at all cannot.
+Also run `systemctl --user disable bb-app.service` on both boxes, so that only bbd starts bb-app. An enabled `bb-app.service` comes up at boot on the standby box as well and runs on that box's stale state until bbd stops it. bbd does stop it as its first step, before it reads credentials, on a box that does not hold the lease and, after a reboot, on any box until it has read the lease again; but a bbd that is not running at all cannot.
 
 Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 `BBD_HOST` [short hostname], `BBD_BUCKET` [bbd], `BBD_PREFIX` [bbd],

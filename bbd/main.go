@@ -161,14 +161,19 @@ func main() {
 	}
 }
 
-// fenceStandby stops bb-app at daemon start on a box that does not hold the
-// lease. bb-app's own unit may be enabled and up since boot, and the daemon
+// fenceStandby stops bb-app at daemon start on a box that is not known to
+// hold the lease. bb-app's own unit may be enabled and up since boot, and the daemon
 // loop only gets to stop it after the credentials are read and the lease is
 // fetched. When either fails (no network yet, op missing, an expired token)
 // bbd exits and is restarted, and without this bb-app would run on the
 // standby's stale state, automations included, for as long as that lasts.
 func fenceStandby(cfg *Config, log *slog.Logger) {
-	if loadLocal(cfg.State).Held {
+	// A box that held the lease when it was last seen in this boot is left
+	// alone, so that restarting bbd does not take bb-app down. After a
+	// reboot that memory proves nothing: the other box may have taken over
+	// while this one was off, so bb-app stays stopped until a tick has read
+	// the lease and starts it again.
+	if loc := loadLocal(cfg.State); loc.Held && loc.Boot == bootID() {
 		return
 	}
 	if err := cfg.stopBB(); err != nil {

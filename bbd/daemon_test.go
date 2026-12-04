@@ -463,6 +463,23 @@ func TestStandbyStopsBBApp(t *testing.T) {
 	if got := bbState(a); got != "active" {
 		t.Errorf("daemon start made bb-app %s on the owner", got)
 	}
+
+	// The owner reboots. What its disk says about the lease dates from
+	// before, so bb-app is stopped until a tick has read the lease.
+	defer func(f func() string) { bootID = f }(bootID)
+	bootID = func() string { return "the next boot" }
+	fenceStandby(a.cfg, a.log)
+	if got := bbState(a); got != "inactive" {
+		t.Errorf("daemon start after a reboot left bb-app %s before the lease was read", got)
+	}
+	a.tick(context.Background())
+	if got := bbState(a); got != "active" {
+		t.Errorf("bb-app %s after the tick found the lease still ours", got)
+	}
+	fenceStandby(a.cfg, a.log) // bbd restarts in the same boot
+	if got := bbState(a); got != "active" {
+		t.Errorf("restarting bbd made bb-app %s on the owner", got)
+	}
 }
 
 // Whether the owner is dead is decided without comparing the two boxes'
