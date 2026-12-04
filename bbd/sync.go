@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -96,6 +97,12 @@ type Syncer struct {
 	// this box wrote or restored. Never ahead of the bucket.
 	bbRecipe *BlockRecipe
 	bbFP     string
+	// bbFast[i] is an in-process hash of block i as bbRecipe has it. A scan
+	// compares it first and pays for SHA-256 only on the blocks that
+	// differ. It is a filter for clean blocks and nothing else: recipes and
+	// packs stay keyed by SHA-256.
+	bbFast []uint64
+	bbSeed maphash.Seed
 
 	// failed lists what the last Upload could not read. The bucket keeps
 	// its older copy of each, which is right under a live bb and wrong for
@@ -110,7 +117,7 @@ type Syncer struct {
 }
 
 func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
-	s := &Syncer{home: home, state: state, b: b, log: log, cache: map[string]cacheEnt{}}
+	s := &Syncer{home: home, state: state, b: b, log: log, cache: map[string]cacheEnt{}, bbSeed: maphash.MakeSeed()}
 	if f, err := os.ReadFile(filepath.Join(state, "cache.json")); err == nil {
 		_ = json.Unmarshal(f, &s.cache)
 	}
@@ -339,11 +346,11 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	s.failed = nil
 
 	// 1. bb.db 64 KB block diff.
-	bbManifest, bbRecipe, bbFP, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
+	bbManifest, bbNext, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
 	if err != nil {
 		return 0, fmt.Errorf("sync bb.db: %w", err)
 	}
-	bbChanged := bbRecipe != nil
+	bbChanged := bbNext != nil
 
 	// 2. ~/.bb files + referenced agent sessions (single-pass read + pack).
 	items, missing, err := s.collect()
@@ -449,7 +456,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	}
 	*remote, *etag = *m, ne
 	if bbChanged {
-		s.bbRecipe, s.bbFP = bbRecipe, bbFP
+		s.bbRecipe, s.bbFP, s.bbFast = bbNext.recipe, bbNext.fp, bbNext.fast
 	}
 	s.commitStaged()
 	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "pack", uploadedKey, "pack_bytes", uploadedSize)
