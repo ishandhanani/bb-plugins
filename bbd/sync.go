@@ -969,7 +969,14 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		if _, ok := m.Files[it.rel]; ok {
 			continue
 		}
-		os.Remove(it.abs)
+		// A file that cannot be removed is a restore failure like one that
+		// cannot be written: bb-app would start with it there, and the
+		// next upload would publish it again.
+		if err := os.Remove(it.abs); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			s.log.Error("restore", "path", it.rel, "err", err)
+			failed++
+			continue
+		}
 		if it.kind == kindSQLite {
 			os.Remove(it.abs + "-wal")
 			os.Remove(it.abs + "-shm")

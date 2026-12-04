@@ -1054,3 +1054,36 @@ func TestRestoreDoesNotGoThroughSymlinks(t *testing.T) {
 		}
 	}
 }
+
+// A file the owner deleted has to go from the taking box too. When it cannot
+// be removed the restore has failed, the same as when a file cannot be
+// written.
+func TestRestoreReportsFileItCannotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root removes files from read-only directories")
+	}
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	mustWrite(t, filepath.Join(homeA, ".bb", "kept.txt"), "kept")
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	// On the taking box: a file the owner no longer has, in a directory
+	// this box cannot change.
+	stale := filepath.Join(homeB, ".bb", "ro", "stale.txt")
+	mustWrite(t, stale, "deleted on the owner")
+	os.Chmod(filepath.Dir(stale), 0o555)
+	t.Cleanup(func() { os.Chmod(filepath.Dir(stale), 0o755) })
+
+	err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, m)
+	if !errors.Is(err, errPartialRestore) {
+		t.Fatalf("restore = %v with a stale file left in place", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(homeB, ".bb", "kept.txt")); string(got) != "kept" {
+		t.Errorf("the rest of the restore did not happen: kept.txt = %q", got)
+	}
+}
