@@ -86,11 +86,22 @@ type Syncer struct {
 	// cache maps rel -> fingerprint and hash from the last time we read the
 	// item, so an unchanged file or session is never read again.
 	cache map[string]cacheEnt
-	refs  refScan
+	// staged holds the cache entries for what the current pass packed. Those
+	// bytes are in the bucket only once the pass's manifest is written, so
+	// Upload merges staged into cache after that PUT and drops it otherwise.
+	staged map[string]cacheEnt
+	refs   refScan
 
-	// Cached bb.db block recipe and dirty-check fingerprint.
+	// bb.db block recipe and dirty-check fingerprint of the last manifest
+	// this box wrote or restored. Never ahead of the bucket.
 	bbRecipe *BlockRecipe
 	bbFP     string
+
+	// packSeq is the highest pack sequence this process has tried to upload.
+	// A pass that failed after its pack PUT (or whose manifest PUT landed
+	// with the response lost) leaves an object under that key, so the next
+	// attempt takes a new one instead of overwriting it.
+	packSeq int64
 }
 
 func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
@@ -332,17 +343,19 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	if remote.Files == nil {
 		remote.Files = map[string]Entry{}
 	}
-	seq := remote.PackSeq + 1
+	seq := max(remote.PackSeq, s.packSeq) + 1
 	pk := packKey(epoch, seq)
 	known := collectKnownBlobs(remote, s.bbRecipe)
 	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), known)
 	defer pw.Abort()
+	s.staged = map[string]cacheEnt{}
 
 	// 1. bb.db 64 KB block diff.
-	bbManifest, bbChanged, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
+	bbManifest, bbRecipe, bbFP, bbDirty, err := s.syncBBDB(ctx, remote.BBDB, pw, check)
 	if err != nil {
 		return 0, fmt.Errorf("sync bb.db: %w", err)
 	}
+	bbChanged := bbRecipe != nil
 
 	// 2. ~/.bb files + referenced agent sessions (single-pass read + pack).
 	items, missing, err := s.collect()
@@ -400,10 +413,14 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	}
 
 	if !bbChanged && changedFiles == 0 && deleted == 0 {
-		s.saveCache()
+		// Everything read this pass matches what the bucket already has.
+		s.commitStaged()
 		return 0, cerr
 	}
 
+	if pw.off > 0 {
+		s.packSeq = seq
+	}
 	uploadedKey, uploadedSize, err := pw.Finish(ctx, s.b)
 	if err != nil {
 		return 0, err
@@ -443,9 +460,22 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		return 0, fmt.Errorf("write manifest: %w", err)
 	}
 	*remote, *etag = *m, ne
-	s.saveCache()
+	if bbChanged {
+		s.bbRecipe, s.bbFP = bbRecipe, bbFP
+	}
+	s.commitStaged()
 	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "pack", uploadedKey, "pack_bytes", uploadedSize)
 	return bbDirty + changedFiles + deleted, cerr
+}
+
+// commitStaged makes the pass's cache entries real. Call it only when the
+// bucket holds the bytes they describe.
+func (s *Syncer) commitStaged() {
+	for rel, ce := range s.staged {
+		s.cache[rel] = ce
+	}
+	s.staged = nil
+	s.saveCache()
 }
 
 func entryHasContent(e Entry) bool {
@@ -465,7 +495,7 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 		sum := sha256.Sum256([]byte(it.link))
 		sha := hex.EncodeToString(sum[:])
 		e := Entry{MTime: it.mtime, SHA: sha, Mode: it.mode, Kind: kindLink, Link: it.link}
-		s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: sha}
+		s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: sha}
 		changed := !hasOld || old.Kind != kindLink || old.Link != e.Link
 		return e, changed, nil
 
@@ -486,7 +516,7 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 			return Entry{}, false, err
 		}
 		e := Entry{Size: ref.Size, MTime: it.mtime, SHA: ref.SHA, Mode: it.mode, Kind: it.kind, Blob: &ref}
-		s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: ref.SHA, Size: ref.Size}
+		s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: ref.SHA, Size: ref.Size}
 		changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || old.Blob == nil
 		return e, changed, nil
 	}
@@ -510,7 +540,7 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 				// Content is identical (only mtime/mode changed).
 				e := old
 				e.MTime, e.Mode = it.mtime, it.mode
-				s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+				s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
 				return e, e.Mode != old.Mode, nil
 			}
 			// Stream only the appended suffix into pw while updating full SHA.
@@ -528,7 +558,7 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 				Kind:     kindAppend,
 				Segments: segs,
 			}
-			s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+			s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
 			return e, true, nil
 		}
 		if _, err := f.Seek(0, io.SeekStart); err != nil {
@@ -548,7 +578,7 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 		Kind:     kindAppend,
 		Segments: []BlobRef{ref},
 	}
-	s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
+	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA, Size: e.Size}
 	changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || len(old.Segments) == 0
 	return e, changed, nil
 }
@@ -593,7 +623,7 @@ func (s *Syncer) packDevin(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pac
 		Kind:     kindDevin,
 		Segments: segs,
 	}
-	s.cache[it.rel] = cacheEnt{FP: it.fp, SHA: sha, Size: totalSize, Applied: applied, DevinWM: newWM}
+	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: sha, Size: totalSize, Applied: applied, DevinWM: newWM}
 	changed := !hasOld || old.SHA != e.SHA || old.Kind != kindDevin || len(old.Segments) != len(segs)
 	return e, changed, nil
 }

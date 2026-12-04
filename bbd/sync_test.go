@@ -2,7 +2,11 @@ package main
 
 import (
 	"bytes"
+	"context"
+	"database/sql"
+	"errors"
 	"log/slog"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -149,5 +153,117 @@ func TestDevinRoundTrip(t *testing.T) {
 	}
 	if !bytes.Equal(buf.Bytes(), again.Bytes()) {
 		t.Errorf("bundle not stable:\n%s\n%s", buf.String(), again.String())
+	}
+}
+
+// seedBBDB makes a multi-block WAL bb.db under home and returns a handle that
+// keeps writing to it.
+func seedBBDB(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	p := filepath.Join(home, ".bb", "bb.db")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	w, err := openSQLite(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	for _, q := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER)`,
+		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT)`,
+		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BLOB)`,
+	} {
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	for range 40 {
+		if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (randomblob(12000))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w
+}
+
+// A pass whose manifest PUT fails must leave the syncer where the bucket is:
+// the next pass may not reuse block refs or skip files on the strength of a
+// recipe and cache entries that were never published.
+func TestUploadFailedPutPublishesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lost: the manifest PUT lands but the client sees an error.
+		lost bool
+	}{{"put fails", false}, {"put lands, response lost", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, ms := newTestBucket(t)
+			ctx := context.Background()
+			nop := func() error { return nil }
+			homeA, homeB := t.TempDir(), t.TempDir()
+			w := seedBBDB(t, homeA)
+			file := filepath.Join(homeA, ".bb", "f.txt")
+			mustWrite(t, file, "v1")
+
+			syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+			m, etag := &Manifest{Files: map[string]Entry{}}, ""
+			if _, err := syA.Upload(ctx, m, &etag, 1, nop); err != nil {
+				t.Fatal(err)
+			}
+
+			// Pass 2 dirties a block in the middle and the file, then loses its manifest PUT.
+			if _, err := w.Exec(`UPDATE blobs SET body = randomblob(12000) WHERE id = 20`); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, file, "v2 is longer")
+			ms.onPut = func(key string) (int, bool) {
+				if key == "bbd/"+manifestKey {
+					return http.StatusForbidden, tc.lost
+				}
+				return 0, true
+			}
+			if _, err := syA.Upload(ctx, m, &etag, 1, nop); err == nil {
+				t.Fatal("pass 2 must fail")
+			}
+			ms.onPut = nil
+
+			// Pass 3 dirties other blocks; the pass-2 block is now clean.
+			if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (randomblob(30000))`); err != nil {
+				t.Fatal(err)
+			}
+			_, err := syA.Upload(ctx, m, &etag, 1, nop)
+			if tc.lost {
+				// The bucket moved on without us: the write must be refused
+				// and the manifest that did land must still restore.
+				if !errors.Is(err, errPrecondition) {
+					t.Fatalf("pass 3 = %v, want precondition failure", err)
+				}
+				m, etag = &Manifest{}, ""
+				if _, err := b.GetJSON(ctx, manifestKey, m); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+
+			syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+			if err := syB.Apply(ctx, m); err != nil {
+				t.Fatalf("restore what the bucket holds: %v", err)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeB, ".bb", "f.txt")); string(got) != "v2 is longer" {
+				t.Errorf("file = %q, want the pass-2 content", got)
+			}
+			chk, err := openSQLite(filepath.Join(homeB, ".bb", "bb.db"), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chk.Close()
+			want := 40
+			if !tc.lost {
+				want = 41
+			}
+			var n int
+			if err := chk.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n); err != nil || n != want {
+				t.Errorf("restored rows = %d (%v), want %d", n, err, want)
+			}
+		})
 	}
 }

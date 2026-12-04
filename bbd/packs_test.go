@@ -31,6 +31,11 @@ type memS3 struct {
 	seq     int
 	getReqs int
 	putReqs int
+	// onPut, when set, runs before each PUT outside the lock (so it may
+	// block). A non-zero status is sent back as the response; store says
+	// whether the object is written anyway, which is what a client sees when
+	// the request lands and the response is lost.
+	onPut func(key string) (status int, store bool)
 }
 
 type memObj struct {
@@ -51,11 +56,21 @@ func newTestBucket(t *testing.T) (*Bucket, *memS3) {
 
 func (m *memS3) serve(w http.ResponseWriter, r *http.Request) {
 	key := strings.TrimPrefix(r.URL.Path, "/test/")
+	failStatus, store := 0, true
+	if r.Method == http.MethodPut && m.onPut != nil {
+		if failStatus, store = m.onPut(key); failStatus == 0 {
+			store = true
+		}
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	switch r.Method {
 	case http.MethodPut:
 		m.putReqs++
+		if !store {
+			w.WriteHeader(failStatus)
+			return
+		}
 		cur, exists := m.objs[key]
 		if r.Header.Get("If-None-Match") == "*" && exists {
 			w.WriteHeader(http.StatusPreconditionFailed)
@@ -69,6 +84,10 @@ func (m *memS3) serve(w http.ResponseWriter, r *http.Request) {
 		m.seq++
 		etag := fmt.Sprintf(`"e%d"`, m.seq)
 		m.objs[key] = memObj{data: data, etag: etag, mod: time.Now().UTC()}
+		if failStatus != 0 {
+			w.WriteHeader(failStatus)
+			return
+		}
 		w.Header().Set("ETag", etag)
 		w.WriteHeader(http.StatusOK)
 

@@ -550,7 +550,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		return false, fmt.Errorf("compact fetch: %w", err)
 	}
 
-	seq := m.PackSeq + 1
+	seq := max(m.PackSeq, s.packSeq) + 1
 	pk := packKey(epoch, seq)
 	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), nil)
 	defer pw.Abort()
@@ -586,8 +586,9 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		}
 		next.Files[k] = e
 	}
+	var nr *BlockRecipe
 	if m.BBDB != nil && recipe != nil {
-		nr := &BlockRecipe{
+		nr = &BlockRecipe{
 			FileSize:  recipe.FileSize,
 			BlockSize: recipe.BlockSize,
 			PageSize:  recipe.PageSize,
@@ -611,9 +612,11 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 			Recipe:    rref,
 			Packs:     recipePacks(nr),
 		}
-		s.bbRecipe = nr
 	}
 
+	if pw.off > 0 {
+		s.packSeq = seq
+	}
 	uploadedKey, uploadedSize, err := pw.Finish(ctx, s.b)
 	if err != nil {
 		return false, err
@@ -637,6 +640,10 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		return false, fmt.Errorf("compact write manifest: %w", err)
 	}
 	*m, *etag = next, ne
+	if nr != nil {
+		// Only now does the bucket hold the pack the remapped recipe names.
+		s.bbRecipe = nr
+	}
 	s.log.Info("compacted packs", "repacked", len(sparse), "new_pack", uploadedKey, "bytes", uploadedSize)
 	return true, nil
 }

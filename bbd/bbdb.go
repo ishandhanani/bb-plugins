@@ -349,29 +349,32 @@ func hashRawFileBlocks(path string, blockSize int64, cachePath string) (hashes [
 	return hashes, fileSize, true, nil
 }
 
-// syncBBDB scans bb.db via sqlite_dbpage, packs only changed 64 KB blocks into
-// pw, and emits an updated BBDBManifest + BlockRecipe if anything changed.
-func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWriter, check func() error) (*BBDBManifest, bool, int, error) {
+// syncBBDB scans bb.db via sqlite_dbpage and packs only changed 64 KB blocks
+// into pw. When bb.db changed it returns the new BBDBManifest together with
+// its recipe and fingerprint; the caller installs those two as s.bbRecipe and
+// s.bbFP only after the manifest is written, because until then the blocks
+// they name are not in the bucket. An unchanged bb.db returns a nil recipe.
+func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWriter, check func() error) (bm *BBDBManifest, rec *BlockRecipe, fp string, dirty int, err error) {
 	dbPath := filepath.Join(s.home, ".bb", "bb.db")
 	if _, err := os.Stat(dbPath); err != nil {
-		return prev, false, 0, fmt.Errorf("stat bb.db: %w", err)
+		return prev, nil, "", 0, fmt.Errorf("stat bb.db: %w", err)
 	}
-	fp := statFP(dbPath) + "|" + statFP(dbPath+"-wal")
+	fp = statFP(dbPath) + "|" + statFP(dbPath+"-wal")
 	if prev != nil && s.bbRecipe != nil && s.bbFP == fp {
-		return prev, false, 0, nil
+		return prev, nil, "", 0, nil
 	}
 	// Ensure previous recipe is loaded so unchanged blocks reuse their BlobRefs.
 	if prev != nil && s.bbRecipe == nil && prev.Recipe.Pack != "" {
 		raw, err := FetchBlob(ctx, s.b, prev.Recipe)
 		if err != nil {
-			return prev, false, 0, fmt.Errorf("fetch bb.db recipe: %w", err)
+			return prev, nil, "", 0, fmt.Errorf("fetch bb.db recipe: %w", err)
 		}
-		rec, err := decodeRecipe(raw)
+		cur, err := decodeRecipe(raw)
 		if err != nil {
-			return prev, false, 0, fmt.Errorf("decode bb.db recipe: %w", err)
+			return prev, nil, "", 0, fmt.Errorf("decode bb.db recipe: %w", err)
 		}
-		s.bbRecipe = rec
-		for _, ref := range rec.Blocks {
+		s.bbRecipe = cur
+		for _, ref := range cur.Blocks {
 			if ref.SHA != "" && ref.Pack != "" {
 				pw.known[ref.SHA] = ref
 			}
@@ -379,7 +382,6 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 	}
 
 	var blocks []BlobRef
-	dirty := 0
 	prevRec := s.bbRecipe
 	fileSize, pageSize, usedBlockSize, err := readDBBlocks(dbPath, bbBlockSize, func(idx int, blk []byte) error {
 		if idx&255 == 0 {
@@ -402,11 +404,11 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 		return nil
 	})
 	if err != nil {
-		return prev, false, 0, err
+		return prev, nil, "", 0, err
 	}
 	if dirty == 0 && prev != nil && prevRec != nil && prev.FileSize == fileSize && len(blocks) == len(prevRec.Blocks) {
 		s.bbFP = fp
-		return prev, false, 0, nil
+		return prev, nil, "", 0, nil
 	}
 
 	newRec := &BlockRecipe{
@@ -417,22 +419,20 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 	}
 	rb, err := encodeRecipe(newRec)
 	if err != nil {
-		return prev, false, 0, err
+		return prev, nil, "", 0, err
 	}
 	rref, err := pw.AddBytes(rb)
 	if err != nil {
-		return prev, false, 0, err
+		return prev, nil, "", 0, err
 	}
-	bm := &BBDBManifest{
+	bm = &BBDBManifest{
 		FileSize:  fileSize,
 		BlockSize: usedBlockSize,
 		PageSize:  pageSize,
 		Recipe:    rref,
 		Packs:     recipePacks(newRec),
 	}
-	s.bbRecipe = newRec
-	s.bbFP = fp
-	return bm, true, dirty, nil
+	return bm, newRec, fp, dirty, nil
 }
 
 // restoreBBDB patches the local bb.db incrementally so only blocks that differ
