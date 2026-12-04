@@ -321,7 +321,6 @@ func TestManifestPathCheck(t *testing.T) {
 		".claude/projects/-home-x/11111111.jsonl",
 		".codex/sessions/2026/12/01/rollout-x.jsonl",
 		".codex/archived_sessions/rollout-x.jsonl",
-		"@devin/sess.jsonl",
 	}
 	bad := []string{
 		"../x", ".bb/../.ssh/authorized_keys", ".bb/a/../../.bashrc", "/etc/passwd", ".bb//x", "",
@@ -340,11 +339,18 @@ func TestManifestPathCheck(t *testing.T) {
 			t.Errorf("%q accepted", p)
 		}
 	}
-	// An entry is a file or a symlink, so nothing may lie below one.
-	table := map[string]Entry{".bb/x": {Kind: kindLink}, ".bb/x-ray/f": {}, ".claude/projects/p/s.jsonl": {}}
+	// An entry is a file or a symlink, so nothing may lie below one. Under
+	// @devin/ is a Devin session and nothing else, and a Devin session lives
+	// nowhere else.
+	table := map[string]Entry{
+		".bb/x": {Kind: kindLink}, ".bb/x-ray/f": {}, ".claude/projects/p/s.jsonl": {},
+		"@devin/sess": {Kind: kindDevin}, "@devin/planted.sh": {Mode: 0o755}, "@devin/link": {Kind: kindLink},
+		".bb/devin": {Kind: kindDevin},
+	}
 	for p, want := range map[string]bool{
 		".bb/x": true, ".bb/x-ray/f": true, ".bb/xy": true,
 		".bb/x/authorized_keys": false, ".bb/x/a/b": false, ".claude/projects/p/s.jsonl/sub": false,
+		"@devin/sess": true, "@devin/planted.sh": false, "@devin/link": false, ".bb/devin": false,
 	} {
 		if err := checkManifestPath(p, table); (err == nil) != want {
 			t.Errorf("%q with the table: err = %v, want accepted = %v", p, err, want)

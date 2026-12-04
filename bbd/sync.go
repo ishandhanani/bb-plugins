@@ -864,6 +864,7 @@ var syncRoots = []string{".bb/", ".claude/projects/", ".codex/sessions/", ".code
 //
 //   - it is in clean relative form, with no parent component;
 //   - it lies under one of syncRoots;
+//   - it is a Devin session if and only if it lies under @devin/;
 //   - under ~/.bb, neither it nor a directory above it is something bbSkip
 //     keeps for one box alone (bin, logs, runtime, bb.db, ...);
 //   - no directory above it is itself an entry. An entry is a file or a
@@ -888,6 +889,11 @@ func checkManifestPath(p string, files map[string]Entry) error {
 	}
 	if root == "" {
 		return fmt.Errorf("manifest path %q is outside what bbd syncs", p)
+	}
+	// "@devin/<id>" names a session imported into sessions.db, never a file
+	// under $HOME, and a Devin entry is never anything else.
+	if (root == "@devin/") != (files[p].Kind == kindDevin) {
+		return fmt.Errorf("manifest path %q has kind %q, which does not belong there", p, files[p].Kind)
 	}
 	// Every directory above p within the root, and then p itself.
 	rel := p[len(root):]
