@@ -937,3 +937,34 @@ func TestNoUploadInsideBBDBReadTransaction(t *testing.T) {
 		t.Fatalf("%d of %d pack uploads ran while bb.db's read transaction was open", blocked, packs)
 	}
 }
+
+// A session log on the taking box can be longer than the manifest's copy:
+// this box appended to it before it lost the lease to a forced take. The
+// restore must cut it back to what the owner has, not call it up to date.
+func TestRestoreCutsBackLongerLocalLog(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-1','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	rel := ".claude/projects/p/sess-1.jsonl"
+	owners := "{\"n\":1}\n{\"n\":2}\n"
+	mustWrite(t, filepath.Join(homeA, rel), owners)
+	mustWrite(t, filepath.Join(homeB, rel), owners+"{\"n\":3,\"only\":\"here\"}\n")
+
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	if err := syB.ApplyFiles(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(homeB, rel)); string(got) != owners {
+		t.Fatalf("log after restore = %q, want the owner's %q", got, owners)
+	}
+}

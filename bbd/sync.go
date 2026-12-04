@@ -966,8 +966,11 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			if c, ok := s.cache[p]; ok && c.FP == fp && c.SHA == e.SHA {
 				continue
 			}
-			matched, matchedBytes := matchAppendPrefix(abs, e.Segments)
-			if matched == len(e.Segments) && matchedBytes == e.Size {
+			matched, matchedBytes, localSize := matchAppendPrefix(abs, e.Segments)
+			// The file must end where the manifest's copy ends. A longer
+			// one has bytes the owner never had (this box appended them
+			// before it lost the lease); it is cut back below.
+			if matched == len(e.Segments) && matchedBytes == e.Size && localSize == e.Size {
 				if e.Mode != 0 {
 					os.Chmod(abs, fs.FileMode(e.Mode))
 				}
@@ -1096,15 +1099,17 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	return nil
 }
 
-func matchAppendPrefix(abs string, segs []BlobRef) (matched int, matchedBytes int64) {
+// matchAppendPrefix says how many of segs the file at abs already starts
+// with, how many bytes that is, and how long the file is.
+func matchAppendPrefix(abs string, segs []BlobRef) (matched int, matchedBytes, size int64) {
 	f, err := os.Open(abs)
 	if err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	defer f.Close()
 	fi, err := f.Stat()
 	if err != nil {
-		return 0, 0
+		return 0, 0, 0
 	}
 	for _, seg := range segs {
 		if matchedBytes+seg.Size > fi.Size() {
@@ -1118,7 +1123,7 @@ func matchAppendPrefix(abs string, segs []BlobRef) (matched int, matchedBytes in
 		matched++
 		matchedBytes += seg.Size
 	}
-	return matched, matchedBytes
+	return matched, matchedBytes, fi.Size()
 }
 
 // clearDir makes room at abs for a file or symlink when this box still has
