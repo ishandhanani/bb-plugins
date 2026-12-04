@@ -1,2 +1,5 @@
 node_modules/
 dist/
+# bbd: `go build .` and `nix-build` outputs
+bbd/bbd
+bbd/result

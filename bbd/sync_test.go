@@ -1,0 +1,1056 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+	"time"
+)
+
+// Apply makes this box match the manifest: bb.db first, then files and
+// sessions, in the order take does it.
+func (s *Syncer) Apply(ctx context.Context, m *Manifest) error {
+	if _, _, err := s.restoreBBDB(ctx, m.BBDB); err != nil {
+		return err
+	}
+	return s.ApplyFiles(ctx, m)
+}
+
+func mustWrite(t *testing.T, p, s string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(s), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// What a pass removes from the manifest and what it leaves: a ~/.bb file
+// that is gone here goes, a session no thread points at goes, a referenced
+// session whose file is not on this box stays (the other box put it there),
+// and an item that could not be read keeps the bucket's copy.
+func TestUploadDeletesAndKeeps(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	home := t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-here','thread/identity'), ('e2','t1','sess-away','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	bb := func(name string) string { return filepath.Join(home, ".bb", name) }
+	mustWrite(t, bb("stay.txt"), "stay")
+	mustWrite(t, bb("gone.txt"), "gone")
+	mustWrite(t, bb("unread.txt"), "old")
+	mustWrite(t, filepath.Join(home, ".claude/projects/p/sess-here.jsonl"), "{}\n")
+
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upload()
+	// Entries the other box left in the bucket.
+	away, unref := ".claude/projects/p/sess-away.jsonl", ".claude/projects/p/sess-unref.jsonl"
+	m.Files[away] = m.Files[".claude/projects/p/sess-here.jsonl"]
+	m.Files[unref] = m.Files[".claude/projects/p/sess-here.jsonl"]
+	old := m.Files[".bb/unread.txt"]
+
+	os.Remove(bb("gone.txt"))
+	unreadable := os.Geteuid() != 0
+	if unreadable {
+		mustWrite(t, bb("unread.txt"), "newer, but not readable")
+		os.Chmod(bb("unread.txt"), 0)
+	}
+	upload()
+
+	for _, p := range []string{".bb/stay.txt", ".claude/projects/p/sess-here.jsonl", away} {
+		if _, ok := m.Files[p]; !ok {
+			t.Errorf("%s was dropped from the manifest", p)
+		}
+	}
+	for _, p := range []string{".bb/gone.txt", unref} {
+		if _, ok := m.Files[p]; ok {
+			t.Errorf("%s is still in the manifest", p)
+		}
+	}
+	if unreadable {
+		if got := m.Files[".bb/unread.txt"]; got.SHA != old.SHA || got.Blob == nil {
+			t.Errorf("unreadable item: entry %+v, want the bucket's copy %+v", got, old)
+		}
+		if len(sy.failed) != 1 || !strings.HasPrefix(sy.failed[0], ".bb/unread.txt: ") {
+			t.Errorf("failed = %v", sy.failed)
+		}
+	}
+}
+
+func TestBBSkip(t *testing.T) {
+	skip := []string{"bb.db", "bb.db-wal", "bb.db-shm", "logs", "runtime", "worktrees", "bin",
+		"daemon.lock", "daemon.lock.lock", ".config.json.lock", "config.json", "bb-app-runtime.json",
+		"bb-app-update-shim.json", "desktop-browser-broker.json", "plugins/review-desk/data.db-wal",
+		"plugins/review-desk/data.db-shm", ".bb.db-litestream"}
+	keep := []string{"auth.json", "host-id", "thread-storage/x/a.md", "plugins/review-desk/data.db",
+		"plugins/x/logs", "plugins/review-desk/data.db.bak-pre-evals", "attachments/config.json"}
+	for _, p := range skip {
+		if !bbSkip(p) {
+			t.Errorf("%s should be skipped", p)
+		}
+	}
+	for _, p := range keep {
+		if bbSkip(p) {
+			t.Errorf("%s should sync", p)
+		}
+	}
+}
+
+// TestDevinRoundTrip runs export/import on a small db with Devin's shape:
+// AUTOINCREMENT row ids and a contentless_delete FTS fed by triggers.
+func TestDevinRoundTrip(t *testing.T) {
+	mk := func(home string) *Syncer {
+		p := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		db, err := openSQLite(p, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range []string{
+			`PRAGMA journal_mode=WAL`,
+			`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`,
+			`CREATE TABLE message_nodes (row_id INTEGER PRIMARY KEY AUTOINCREMENT, session_id TEXT NOT NULL, node_id INTEGER NOT NULL, chat_message TEXT NOT NULL, blob BLOB, score REAL, UNIQUE(session_id,node_id))`,
+			`CREATE TABLE tool_call_state (session_id TEXT NOT NULL, tool_call_id TEXT NOT NULL, j TEXT, PRIMARY KEY(session_id, tool_call_id))`,
+			`CREATE VIRTUAL TABLE message_search USING fts5(content, content='', contentless_delete=1)`,
+			`CREATE TRIGGER ai AFTER INSERT ON message_nodes BEGIN INSERT INTO message_search(rowid, content) VALUES (new.row_id, json_extract(new.chat_message,'$.content')); END`,
+			`CREATE TRIGGER ad AFTER DELETE ON message_nodes BEGIN DELETE FROM message_search WHERE rowid = old.row_id; END`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+		return &Syncer{home: home, log: slog.Default()}
+	}
+	a, b := mk(t.TempDir()), mk(t.TempDir())
+	exec := func(s *Syncer, q string, args ...any) {
+		db, _ := openSQLite(s.devinDB(), false)
+		defer db.Close()
+		if _, err := db.Exec(q, args...); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	count := func(s *Syncer, q string, args ...any) int {
+		db, _ := openSQLite(s.devinDB(), true)
+		defer db.Close()
+		var n int
+		if err := db.QueryRow(q, args...).Scan(&n); err != nil {
+			t.Fatal(q, err)
+		}
+		return n
+	}
+	exec(a, `INSERT INTO sessions VALUES ('red-fox','t',1)`)
+	exec(a, `INSERT INTO message_nodes (session_id,node_id,chat_message,blob,score) VALUES ('red-fox',1,'{"content":"alpha zebra"}',x'00ff',1.5),('red-fox',2,'{"content":"beta"}',NULL,NULL)`)
+	exec(a, `INSERT INTO tool_call_state VALUES ('red-fox','t1','{}')`)
+	// b has its own session that must survive, and an older copy of red-fox
+	// whose row ids collide with a's.
+	exec(b, `INSERT INTO sessions VALUES ('own','mine',1),('red-fox','old',0)`)
+	exec(b, `INSERT INTO message_nodes (session_id,node_id,chat_message) VALUES ('own',1,'{"content":"keep me"}'),('red-fox',1,'{"content":"stale words"}')`)
+
+	var buf bytes.Buffer
+	if _, _, err := a.exportDevinDelta("red-fox", nil, &buf); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.importDevinSegments("red-fox", [][]byte{buf.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='red-fox'`); n != 2 {
+		t.Errorf("red-fox nodes = %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='own'`); n != 1 {
+		t.Errorf("own session touched: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'zebra'`); n != 1 {
+		t.Errorf("fts did not index imported rows: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'stale'`); n != 0 {
+		t.Errorf("fts kept deleted rows: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_search WHERE message_search MATCH 'keep'`); n != 1 {
+		t.Errorf("fts lost the other session: %d", n)
+	}
+	if n := count(b, `SELECT count(*) FROM message_nodes WHERE session_id='red-fox' AND blob = x'00ff' AND score = 1.5`); n != 1 {
+		t.Errorf("blob/real did not round-trip")
+	}
+	// Exporting the imported copy yields the same bundle, so the next
+	// upload from b sees no change.
+	var again bytes.Buffer
+	if _, _, err := b.exportDevinDelta("red-fox", nil, &again); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(buf.Bytes(), again.Bytes()) {
+		t.Errorf("bundle not stable:\n%s\n%s", buf.String(), again.String())
+	}
+}
+
+// seedBBDB makes a multi-block WAL bb.db under home and returns a handle that
+// keeps writing to it.
+func seedBBDB(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	p := filepath.Join(home, ".bb", "bb.db")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	w, err := openSQLite(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	for _, q := range []string{
+		`PRAGMA journal_mode=WAL`,
+		`CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER)`,
+		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL)`,
+		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BLOB)`,
+	} {
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	for range 40 {
+		if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (randomblob(12000))`); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return w
+}
+
+// A pass whose manifest PUT fails must leave the syncer where the bucket is:
+// the next pass may not reuse block refs or skip files on the strength of a
+// recipe and cache entries that were never published.
+func TestUploadFailedPutPublishesNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// lost: the manifest PUT lands but the client sees an error.
+		lost bool
+	}{{"put fails", false}, {"put lands, response lost", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			b, ms := newTestBucket(t)
+			ctx := context.Background()
+			nop := func() error { return nil }
+			homeA, homeB := t.TempDir(), t.TempDir()
+			w := seedBBDB(t, homeA)
+			file := filepath.Join(homeA, ".bb", "f.txt")
+			mustWrite(t, file, "v1")
+
+			syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+			m, etag := &Manifest{Files: map[string]Entry{}}, ""
+			if _, err := syA.Upload(ctx, m, &etag, 1, nop); err != nil {
+				t.Fatal(err)
+			}
+
+			// Pass 2 dirties a block in the middle and the file, then loses its manifest PUT.
+			if _, err := w.Exec(`UPDATE blobs SET body = randomblob(12000) WHERE id = 20`); err != nil {
+				t.Fatal(err)
+			}
+			mustWrite(t, file, "v2 is longer")
+			ms.onPut = func(key string) (int, bool) {
+				if key == "bbd/"+manifestKey {
+					return http.StatusForbidden, tc.lost
+				}
+				return 0, true
+			}
+			if _, err := syA.Upload(ctx, m, &etag, 1, nop); err == nil {
+				t.Fatal("pass 2 must fail")
+			}
+			ms.onPut = nil
+
+			// Pass 3 dirties other blocks; the pass-2 block is now clean.
+			if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (randomblob(30000))`); err != nil {
+				t.Fatal(err)
+			}
+			_, err := syA.Upload(ctx, m, &etag, 1, nop)
+			if tc.lost {
+				// The bucket moved on without us: the write must be refused
+				// and the manifest that did land must still restore.
+				if !errors.Is(err, errPrecondition) {
+					t.Fatalf("pass 3 = %v, want precondition failure", err)
+				}
+				if m, etag, err = loadManifest(ctx, b); err != nil {
+					t.Fatal(err)
+				}
+			} else if err != nil {
+				t.Fatal(err)
+			}
+
+			syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+			if err := syB.Apply(ctx, m); err != nil {
+				t.Fatalf("restore what the bucket holds: %v", err)
+			}
+			if got, _ := os.ReadFile(filepath.Join(homeB, ".bb", "f.txt")); string(got) != "v2 is longer" {
+				t.Errorf("file = %q, want the pass-2 content", got)
+			}
+			chk, err := openSQLite(filepath.Join(homeB, ".bb", "bb.db"), true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer chk.Close()
+			want := 40
+			if !tc.lost {
+				want = 41
+			}
+			var n int
+			if err := chk.QueryRow(`SELECT count(*) FROM blobs`).Scan(&n); err != nil || n != want {
+				t.Errorf("restored rows = %d (%v), want %d", n, err, want)
+			}
+		})
+	}
+}
+
+func TestManifestPathCheck(t *testing.T) {
+	ok := []string{
+		".bb/thread-storage/t1/main..feature.diff", // ".." inside a name is not a parent
+		".bb/auth.json",
+		".claude/projects/-home-x/11111111.jsonl",
+		".codex/sessions/2026/12/01/rollout-x.jsonl",
+		".codex/archived_sessions/rollout-x.jsonl",
+	}
+	bad := []string{
+		"../x", ".bb/../.ssh/authorized_keys", ".bb/a/../../.bashrc", "/etc/passwd", ".bb//x", "",
+		".ssh/authorized_keys", ".bashrc", ".config/systemd/user/evil.service", ".claude/settings.json",
+		// What ~/.bb keeps for one box alone, which Upload never reads.
+		".bb/bin/bb", ".bb/logs/x/y.log", ".bb/runtime/sock", ".bb/bb.db", ".bb/config.json",
+		".bb/plugins/p/data.db-wal",
+	}
+	for _, p := range ok {
+		if err := checkManifestPath(p, nil); err != nil {
+			t.Errorf("%q refused: %v", p, err)
+		}
+	}
+	for _, p := range bad {
+		if err := checkManifestPath(p, nil); err == nil {
+			t.Errorf("%q accepted", p)
+		}
+	}
+	// An entry is a file or a symlink, so nothing may lie below one. Under
+	// @devin/ is a Devin session and nothing else, and a Devin session lives
+	// nowhere else.
+	table := map[string]Entry{
+		".bb/x": {Kind: kindLink}, ".bb/x-ray/f": {}, ".claude/projects/p/s.jsonl": {},
+		"@devin/sess": {Kind: kindDevin}, "@devin/planted.sh": {Mode: 0o755}, "@devin/link": {Kind: kindLink},
+		".bb/devin": {Kind: kindDevin},
+	}
+	for p, want := range map[string]bool{
+		".bb/x": true, ".bb/x-ray/f": true, ".bb/xy": true,
+		".bb/x/authorized_keys": false, ".bb/x/a/b": false, ".claude/projects/p/s.jsonl/sub": false,
+		"@devin/sess": true, "@devin/planted.sh": false, "@devin/link": false, ".bb/devin": false,
+	} {
+		if err := checkManifestPath(p, table); (err == nil) != want {
+			t.Errorf("%q with the table: err = %v, want accepted = %v", p, err, want)
+		}
+	}
+}
+
+// A file whose name contains ".." must go through a take, and a manifest
+// that names a path outside the synced roots must not be written at all.
+func TestRestoreChecksPaths(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	rel := ".bb/thread-storage/t1/main..feature.diff"
+	mustWrite(t, filepath.Join(homeA, rel), "diff")
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	if err := syB.ApplyFiles(ctx, m); err != nil {
+		t.Fatalf("restore of %s: %v", rel, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(homeB, rel)); string(got) != "diff" {
+		t.Fatalf("%s = %q", rel, got)
+	}
+
+	// A symlink entry with another entry below it: the lower one would be
+	// written through the link, here into ~/.ssh.
+	through := &Manifest{Files: map[string]Entry{
+		rel:                     m.Files[rel],
+		".bb/x":                 {Kind: kindLink, Link: "../.ssh", SHA: "00"},
+		".bb/x/authorized_keys": m.Files[rel],
+	}}
+	if err := os.MkdirAll(filepath.Join(homeB, ".ssh"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := syB.ApplyFiles(ctx, through); err == nil {
+		t.Fatal("manifest with an entry below a symlink entry was applied")
+	}
+	for _, p := range []string{".bb/x", ".ssh/authorized_keys"} {
+		if _, err := os.Lstat(filepath.Join(homeB, p)); err == nil {
+			t.Errorf("%s was written from a refused manifest", p)
+		}
+	}
+
+	m.Files[".ssh/authorized_keys"] = m.Files[rel]
+	mustWrite(t, filepath.Join(homeA, ".bb", "more.txt"), "more")
+	m.Files[".bb/more.txt"] = m.Files[rel]
+	if err := syB.ApplyFiles(ctx, m); err == nil {
+		t.Fatal("manifest naming ~/.ssh was applied")
+	}
+	for _, p := range []string{".ssh/authorized_keys", ".bb/more.txt"} {
+		if _, err := os.Lstat(filepath.Join(homeB, p)); err == nil {
+			t.Errorf("%s was written from a refused manifest", p)
+		}
+	}
+}
+
+// The owner may replace a file with a directory of the same name, or the
+// reverse. The old entry on the taking box is in the way, so restore has to
+// clear it before it writes.
+func TestRestoreFileDirectorySwap(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	x := filepath.Join(homeA, ".bb", "ts", "x")
+	sync := func(step string) {
+		t.Helper()
+		if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(step, err)
+		}
+		if err := syB.ApplyFiles(ctx, m); err != nil {
+			t.Fatalf("%s: restore: %v", step, err)
+		}
+	}
+	onB := func(rel string) string {
+		got, err := os.ReadFile(filepath.Join(homeB, ".bb", "ts", rel))
+		if err != nil {
+			return "<" + err.Error() + ">"
+		}
+		return string(got)
+	}
+
+	mustWrite(t, x, "a file")
+	sync("file")
+	if onB("x") != "a file" {
+		t.Fatalf("x = %s", onB("x"))
+	}
+
+	os.Remove(x)
+	mustWrite(t, filepath.Join(x, "deep", "y.txt"), "inside")
+	sync("file became a directory")
+	if onB("x/deep/y.txt") != "inside" {
+		t.Fatalf("x/deep/y.txt = %s", onB("x/deep/y.txt"))
+	}
+
+	os.RemoveAll(x)
+	mustWrite(t, x, "a file again")
+	sync("directory became a file")
+	if onB("x") != "a file again" {
+		t.Fatalf("x = %s", onB("x"))
+	}
+
+	os.Remove(x)
+	mustWrite(t, filepath.Join(x, "y.txt"), "inside")
+	sync("file became a directory again")
+	os.RemoveAll(x)
+	if err := os.Symlink("elsewhere", x); err != nil {
+		t.Fatal(err)
+	}
+	sync("directory became a symlink")
+	if got, err := os.Readlink(filepath.Join(homeB, ".bb", "ts", "x")); err != nil || got != "elsewhere" {
+		t.Fatalf("x -> %q (%v)", got, err)
+	}
+}
+
+// Which sessions a thread uses is read in full on every pass. The scan used
+// to resume from the highest events rowid it had seen. events has a text
+// primary key, and SQLite lets VACUUM renumber the rowids of such a table;
+// a session first referenced after that could land at or below the
+// watermark and stay unsynced until the hourly full scan. SQLite 3.45 and
+// 3.53 happen to keep the rowids, so the test renumbers them by hand.
+func TestSessionReferencedAfterRowidsRenumber(t *testing.T) {
+	home := t.TempDir()
+	w := seedBBDB(t, home)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL), ('gone', 'claude-code', 1)`)
+	exec(`INSERT INTO events VALUES ('e1','t1','sess-old','thread/identity'), ('e2','t1','sess-old','item/completed'),
+		('e3','t1','sess-old','item/completed'), ('e4','t1','sess-old','item/completed'), ('e5','gone','sess-gone','thread/identity')`)
+	for _, id := range []string{"sess-old", "sess-new", "sess-gone", "sess-stray"} {
+		mustWrite(t, filepath.Join(home, ".claude", "projects", "p", id+".jsonl"), "{}\n")
+	}
+	s := newSyncer(home, t.TempDir(), nil, slog.Default())
+	rels := func() []string {
+		t.Helper()
+		items, _, err := s.sessionItems()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, it := range items {
+			out = append(out, filepath.Base(it.rel))
+		}
+		return out
+	}
+	if got := rels(); !reflect.DeepEqual(got, []string{"sess-old.jsonl"}) {
+		t.Fatalf("referenced sessions = %v", got)
+	}
+
+	// bb prunes three events and a VACUUM packs the surviving rowids down;
+	// the thread then moves to a new provider session, and the three new
+	// events take the freed rowids. A non-identity event that carries a
+	// session id introduces nothing.
+	exec(`DELETE FROM events WHERE id IN ('e2','e3','e4')`)
+	exec(`UPDATE events SET rowid = 2 WHERE id = 'e5'`)
+	exec(`INSERT INTO events VALUES ('e6','t1','sess-new','thread/identity'), ('e7','t1','sess-new','item/completed'),
+		('e8','t1','sess-stray','item/completed')`)
+	if got := rels(); !reflect.DeepEqual(got, []string{"sess-new.jsonl", "sess-old.jsonl"}) {
+		t.Fatalf("referenced sessions after the renumbering = %v", got)
+	}
+}
+
+// The fingerprint a walk gives a file must be the one statFP gives its path:
+// restore compares the two.
+func TestWalkFingerprintMatchesStatFP(t *testing.T) {
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "plain")
+	mustWrite(t, filepath.Join(home, ".bb", "run.sh"), "#!/bin/sh\n")
+	os.Chmod(filepath.Join(home, ".bb", "run.sh"), 0o755)
+	s := &Syncer{home: home}
+	items := s.walkPlain(filepath.Join(home, ".bb"))
+	if len(items) != 2 {
+		t.Fatalf("items = %+v", items)
+	}
+	for _, it := range items {
+		fi, err := os.Lstat(it.abs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("%d:%d:%o", fi.Size(), fi.ModTime().UnixNano(), fi.Mode())
+		if it.fp != want || statFP(it.abs) != want {
+			t.Errorf("%s: walk fp %q, statFP %q, want %q", it.rel, it.fp, statFP(it.abs), want)
+		}
+	}
+}
+
+// A pass that finds nothing changed must not rewrite cache.json (about 230
+// bytes a file, so 20 MB a minute for a real ~/.bb) or write to the bucket.
+func TestIdlePassWritesNothing(t *testing.T) {
+	defer func(d time.Duration) { cacheSaveEvery = d }(cacheSaveEvery)
+	cacheSaveEvery = 0
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	home, state := t.TempDir(), t.TempDir()
+	seedBBDB(t, home)
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a")
+	sy := newSyncer(home, state, b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() int {
+		t.Helper()
+		n, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	upload()
+	cache := filepath.Join(state, "cache.json")
+	before, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	puts := ms.putReqs
+
+	if n := upload(); n != 0 {
+		t.Fatalf("idle pass reported %d changes", n)
+	}
+	after, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("idle pass rewrote cache.json")
+	}
+	if ms.putReqs != puts {
+		t.Errorf("idle pass sent %d PUTs", ms.putReqs-puts)
+	}
+
+	// A change is still seen, cached, and published.
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a, changed")
+	if n := upload(); n != 1 {
+		t.Fatalf("changed pass reported %d changes", n)
+	}
+	saved, _ := os.Stat(cache)
+	if os.SameFile(before, saved) {
+		t.Error("changed pass did not save the cache")
+	}
+
+	// Within cacheSaveEvery of the last save, a changed pass keeps its new
+	// entries in memory; a flush (release, shutdown) writes them.
+	cacheSaveEvery = time.Hour
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a, changed again")
+	if n := upload(); n != 1 {
+		t.Fatalf("changed pass reported %d changes", n)
+	}
+	if now, _ := os.Stat(cache); !os.SameFile(saved, now) {
+		t.Error("cache.json rewritten again inside cacheSaveEvery")
+	}
+	if n := upload(); n != 0 {
+		t.Errorf("the unsaved entry was not used: next pass reported %d changes", n)
+	}
+	sy.flushCache()
+	if now, _ := os.Stat(cache); os.SameFile(saved, now) {
+		t.Error("flushCache did not write the cache")
+	}
+	if reread := newSyncer(home, state, b, slog.Default()); !reflect.DeepEqual(reread.cache[".bb/a.txt"], sy.cache[".bb/a.txt"]) {
+		t.Error("flushed cache.json lacks the latest entry")
+	}
+}
+
+// A Devin cache entry is more than a fingerprint: it records which segments
+// of the session's chain this box holds, and restore applies the rest. It
+// has to reach the disk with every delta and not at the next cacheSaveEvery.
+// An owner that published a delta and then died would otherwise, on taking
+// the session back, apply that delta again to rows it wrote itself, and a
+// table without a unique key (Devin's prompt_history) gets them twice.
+func TestDevinChainSavedWithEveryDelta(t *testing.T) {
+	defer func(d time.Duration) { cacheSaveEvery = d }(cacheSaveEvery)
+	cacheSaveEvery = time.Hour
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	home, state := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'acp-devin', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-d','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	dv, err := openSQLite(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dv.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := dv.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec(`PRAGMA journal_mode=WAL`)
+	exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`)
+	// As in Devin's schema: a rowid key and nothing else that is unique.
+	exec(`CREATE TABLE prompt_history (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, session_id TEXT NOT NULL)`)
+	exec(`INSERT INTO sessions VALUES ('sess-d', 't', 1)`)
+	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('first', 'sess-d')`)
+
+	sy := newSyncer(home, state, b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upload()
+	// A second prompt goes out as a delta, well inside cacheSaveEvery.
+	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('second', 'sess-d')`)
+	exec(`UPDATE sessions SET last_activity_at = 2 WHERE id = 'sess-d'`)
+	upload()
+	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
+		t.Fatalf("session chain has %d segments, want a full one and a delta", n)
+	}
+
+	// The owner dies here. A later take on this box knows what is on disk.
+	back := newSyncer(home, state, b, slog.Default())
+	if err := back.ApplyFiles(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := dv.QueryRow(`SELECT count(*) FROM prompt_history WHERE session_id = 'sess-d'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("prompt_history has %d rows after the take-back (%v), want 2: a delta was applied twice", n, err)
+	}
+}
+
+// The file table is stored as chunks in the packs; manifest.json only names
+// them. A pass must write the chunks whose entries changed and no others,
+// and what is in the bucket must read back as the table in memory.
+func TestFileTableChunks(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	file := func(i int) string {
+		return filepath.Join(homeA, ".bb", "ts", fmt.Sprintf("t%03d", i%40), fmt.Sprintf("f%04d.md", i))
+	}
+	for i := range 1500 {
+		mustWrite(t, file(i), fmt.Sprintf("file %d", i))
+	}
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	inBucket := func() *Manifest {
+		t.Helper()
+		got, _, err := loadManifest(ctx, b)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !reflect.DeepEqual(got.Files, m.Files) {
+			t.Fatalf("file table in the bucket has %d entries and differs from the %d in memory", len(got.Files), len(m.Files))
+		}
+		return got
+	}
+	changed := func(before, after map[int]BlobRef) (n int) {
+		for c := range fileChunkCount {
+			if before[c] != after[c] {
+				n++
+			}
+		}
+		return n
+	}
+	objSize := func(key string) int {
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		return len(ms.objs["bbd/"+key].data)
+	}
+
+	upload()
+	first := inBucket()
+	if len(first.Files) != 1500 || len(first.FileChunks) < fileChunkCount/2 {
+		t.Fatalf("%d files in %d chunks", len(first.Files), len(first.FileChunks))
+	}
+	whole := objSize(manifestKey)
+
+	mustWrite(t, file(7), "file 7, edited")
+	upload()
+	second := inBucket()
+	if n := changed(first.FileChunks, second.FileChunks); n != 1 {
+		t.Errorf("one edited file rewrote %d chunks", n)
+	}
+	if pack := objSize(packKey(1, second.PackSeq)); pack > 4096 {
+		t.Errorf("one edited file uploaded a %d-byte pack", pack)
+	}
+	if now := objSize(manifestKey); now > whole+256 {
+		t.Errorf("manifest.json grew from %d to %d bytes", whole, now)
+	}
+
+	// Only bb.db changes: the table's chunks are reused as they are.
+	if _, err := seedBBDBWriter(t, homeA).Exec(`INSERT INTO blobs(body) VALUES (randomblob(100))`); err != nil {
+		t.Fatal(err)
+	}
+	upload()
+	if n := changed(second.FileChunks, inBucket().FileChunks); n != 0 {
+		t.Errorf("a pass that changed no file rewrote %d chunks", n)
+	}
+
+	os.Remove(file(7))
+	os.Remove(file(8))
+	upload()
+	if n := changed(second.FileChunks, inBucket().FileChunks); n < 1 || n > 2 {
+		t.Errorf("two deleted files rewrote %d chunks", n)
+	}
+
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	if err := syB.Apply(ctx, inBucket()); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := os.ReadFile(strings.Replace(file(9), homeA, homeB, 1))
+	if string(got) != "file 9" {
+		t.Errorf("restored file 9 = %q", got)
+	}
+	if _, err := os.Stat(strings.Replace(file(7), homeA, homeB, 1)); err == nil {
+		t.Error("deleted file 7 was restored")
+	}
+}
+
+func seedBBDBWriter(t *testing.T, home string) *sql.DB {
+	t.Helper()
+	w, err := openSQLite(filepath.Join(home, ".bb", "bb.db"), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { w.Close() })
+	return w
+}
+
+// The bb.db recipe is stored in chunks. A pass must write only the chunks
+// with a changed block ref, and restore must put the chunks back in order.
+func TestRecipeChunks(t *testing.T) {
+	defer func(n int) { recipeChunkBlocks = n }(recipeChunkBlocks)
+	recipeChunkBlocks = 2
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA)
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() []BlobRef {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return m.BBDB.Recipe
+	}
+	first := upload()
+	if len(first) < 4 {
+		t.Fatalf("recipe has %d chunks, want several", len(first))
+	}
+
+	if _, err := w.Exec(`UPDATE blobs SET body = randomblob(12000) WHERE id = 20`); err != nil {
+		t.Fatal(err)
+	}
+	second := upload()
+	same := 0
+	for i := range first {
+		if i < len(second) && first[i] == second[i] {
+			same++
+		}
+	}
+	if same == 0 || same == len(first) {
+		t.Fatalf("%d of %d recipe chunks reused after one row changed", same, len(first))
+	}
+
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := syB.restoreBBDB(ctx, stored.BBDB); err != nil {
+		t.Fatal(err)
+	}
+	// The first bytes of every row, in order, on both sides.
+	const sig = `SELECT count(*) || ':' || group_concat(hex(substr(body, 1, 4)), '') FROM (SELECT body FROM blobs ORDER BY id)`
+	var a, bsum string
+	if err := w.QueryRow(sig).Scan(&a); err != nil {
+		t.Fatal(err)
+	}
+	chk, err := openSQLite(filepath.Join(homeB, ".bb", "bb.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chk.Close()
+	if err := chk.QueryRow(sig).Scan(&bsum); err != nil {
+		t.Fatal(err)
+	}
+	if a != bsum {
+		t.Fatalf("restored bb.db differs: %s vs %s", a, bsum)
+	}
+}
+
+// A pass with more to send than one pack may hold writes several packs, each
+// its own PUT. All of them must be in the manifest and restore from it.
+func TestPassSplitsIntoSeveralPacks(t *testing.T) {
+	defer func(n int64) { packMaxBytes = n }(packMaxBytes)
+	packMaxBytes = 64 << 10
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA) // 480 KB that does not compress
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.PackSizes) < 4 || m.PackSeq != int64(len(m.PackSizes)) {
+		t.Fatalf("%d packs, pack_seq %d; want several, numbered in order", len(m.PackSizes), m.PackSeq)
+	}
+	ms.mu.Lock()
+	for key, size := range m.PackSizes {
+		o, ok := ms.objs["bbd/"+key]
+		if !ok || int64(len(o.data)) != size {
+			t.Errorf("%s: manifest says %d bytes, bucket has %d (present %v)", key, size, len(o.data), ok)
+		}
+		// One block past the limit at most: a pack closes after the blob that fills it.
+		if size > packMaxBytes+bbBlockSize+1024 {
+			t.Errorf("%s is %d bytes, over the %d limit", key, size, packMaxBytes)
+		}
+	}
+	ms.mu.Unlock()
+
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syB.Apply(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	var want, got int
+	w.QueryRow(`SELECT count(*) FROM blobs`).Scan(&want)
+	chk, err := openSQLite(filepath.Join(homeB, ".bb", "bb.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chk.Close()
+	if err := chk.QueryRow(`SELECT count(*) FROM blobs`).Scan(&got); err != nil || got != want {
+		t.Fatalf("restored %d rows (%v), want %d", got, err, want)
+	}
+}
+
+// When bb.db alone fills several packs (a first pass, or the one after a
+// VACUUM), none of them may be uploaded while the scan's read transaction is
+// open: an open snapshot keeps bb from resetting its WAL, and an upload can
+// take minutes.
+func TestNoUploadInsideBBDBReadTransaction(t *testing.T) {
+	defer func(n int64) { packMaxBytes = n }(packMaxBytes)
+	packMaxBytes = 64 << 10
+	b, ms := newTestBucket(t)
+	home := t.TempDir()
+	w := seedBBDB(t, home) // 480 KB that does not compress, in WAL mode
+	var packs, blocked int
+	ms.onPut = func(key string) (int, bool) {
+		if !strings.HasPrefix(key, "bbd/packs/") {
+			return 0, true
+		}
+		packs++
+		// A TRUNCATE checkpoint reports busy while any reader holds a snapshot.
+		var busy, logFrames, done int
+		if err := w.QueryRow(`PRAGMA wal_checkpoint(TRUNCATE)`).Scan(&busy, &logFrames, &done); err != nil || busy != 0 {
+			blocked++
+		}
+		return 0, true
+	}
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := sy.Upload(context.Background(), m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if packs < 4 {
+		t.Fatalf("%d packs uploaded, want several", packs)
+	}
+	if blocked > 0 {
+		t.Fatalf("%d of %d pack uploads ran while bb.db's read transaction was open", blocked, packs)
+	}
+}
+
+// A session log on the taking box can be longer than the manifest's copy:
+// this box appended to it before it lost the lease to a forced take. The
+// restore must cut it back to what the owner has, not call it up to date.
+func TestRestoreCutsBackLongerLocalLog(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-1','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	rel := ".claude/projects/p/sess-1.jsonl"
+	owners := "{\"n\":1}\n{\"n\":2}\n"
+	mustWrite(t, filepath.Join(homeA, rel), owners)
+	mustWrite(t, filepath.Join(homeB, rel), owners+"{\"n\":3,\"only\":\"here\"}\n")
+
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	if err := syB.ApplyFiles(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(homeB, rel)); string(got) != owners {
+		t.Fatalf("log after restore = %q, want the owner's %q", got, owners)
+	}
+}
+
+// Restore must not reach outside the synced roots through a symlink that is
+// already on the taking box. A directory can be one because an earlier
+// manifest put a symlink there (under a session root nothing is ever
+// removed), and a file can be one where the manifest has a regular file.
+func TestRestoreDoesNotGoThroughSymlinks(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-1','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	inA := func(rel string) string { return filepath.Join(homeA, filepath.FromSlash(rel)) }
+	inB := func(rel string) string { return filepath.Join(homeB, filepath.FromSlash(rel)) }
+	link := func(target, rel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(inB(rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, inB(rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The owner's tree: all real files and directories.
+	mustWrite(t, inA(".claude/projects/p/sess-1.jsonl"), "{\"n\":1}\n")
+	mustWrite(t, inA(".claude/projects/p/sess-1/evil/authorized_keys"), "a key")
+	mustWrite(t, inA(".bb/ts/f.txt"), "in a real directory")
+	mustWrite(t, inA(".bb/k.txt"), "same bytes")
+
+	// The taking box: a symlinked directory under a session root, one under
+	// ~/.bb, and two leaf symlinks to files that hold the manifest's bytes.
+	mustWrite(t, inB(".ssh/known_hosts"), "")
+	link("../../../../.ssh", ".claude/projects/p/sess-1/evil")
+	mustWrite(t, inB("outside/keep"), "")
+	link("../outside", ".bb/ts")
+	mustWrite(t, inB("victim"), "same bytes")
+	mustWrite(t, inB("victim.jsonl"), "{\"n\":1}\n")
+	for _, v := range []string{"victim", "victim.jsonl"} {
+		if err := os.Chmod(inB(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("../victim", ".bb/k.txt")
+	link("../../../victim.jsonl", ".claude/projects/p/sess-1.jsonl")
+
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, m)
+	if !errors.Is(err, errPartialRestore) {
+		t.Fatalf("restore = %v, want the item behind the symlinked session directory refused", err)
+	}
+
+	for _, outside := range []string{".ssh/authorized_keys", "outside/f.txt"} {
+		if _, err := os.Lstat(inB(outside)); err == nil {
+			t.Errorf("%s was written through a symlinked directory", outside)
+		}
+	}
+	// Under ~/.bb the stale link is removed and a real directory takes its place.
+	if fi, err := os.Lstat(inB(".bb/ts")); err != nil || !fi.IsDir() {
+		t.Errorf(".bb/ts is not a real directory after restore (%v)", err)
+	}
+	if got, _ := os.ReadFile(inB(".bb/ts/f.txt")); string(got) != "in a real directory" {
+		t.Errorf(".bb/ts/f.txt = %q", got)
+	}
+	// A leaf symlink is replaced by the file; its target is left alone.
+	for rel, victim := range map[string]string{".bb/k.txt": "victim", ".claude/projects/p/sess-1.jsonl": "victim.jsonl"} {
+		if fi, err := os.Lstat(inB(rel)); err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("%s is not a regular file after restore (%v)", rel, err)
+		}
+		if fi, err := os.Stat(inB(victim)); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s, outside the synced roots, had its mode changed to %v", victim, fi.Mode().Perm())
+		}
+	}
+}

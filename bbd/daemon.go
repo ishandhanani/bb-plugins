@@ -1,0 +1,703 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const leaseKey = "lease.json"
+
+// leaseTimeout bounds one lease read or write. The lease is a few hundred
+// bytes, so anything slower is a stalled connection, and a tick stuck on one
+// neither renews nor notices a takeover.
+var leaseTimeout = 20 * time.Second
+
+// takePoll is how often a waiting `take` re-reads the lease.
+var takePoll = 2 * time.Second
+
+var errStop = errors.New("lease no longer ours")
+
+type Daemon struct {
+	cfg *Config
+	b   *Bucket
+	sy  *Syncer
+	log *slog.Logger
+
+	owned bool
+	lease *Lease
+	etag  string
+
+	manifest *Manifest
+	metag    string
+	lastPass time.Time
+	lastGC   time.Time
+	uploadAt time.Time
+
+	// The bb-app version this box runs, as last read from its unit.
+	ver   string
+	verAt time.Time
+}
+
+func newDaemon(cfg *Config, b *Bucket, log *slog.Logger) *Daemon {
+	return &Daemon{cfg: cfg, b: b, log: log, sy: newSyncer(cfg.Home, cfg.State, b, log)}
+}
+
+func (d *Daemon) bbDB() string { return filepath.Join(d.cfg.Home, ".bb", "bb.db") }
+
+func (d *Daemon) getLease(ctx context.Context) (*Lease, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
+	defer cancel()
+	var l Lease
+	etag, age, err := d.b.GetJSONAge(ctx, leaseKey, &l)
+	if err != nil {
+		return nil, "", err
+	}
+	l.age = age
+	return &l, etag, nil
+}
+
+// putLease is the only lease write. It is a compare-and-swap on etag, or a
+// create when there is no lease yet; a write with neither condition would
+// overwrite another box's lease, so it is refused here.
+func (d *Daemon) putLease(ctx context.Context, l *Lease, etag string, create bool) (string, error) {
+	if etag == "" && !create {
+		return "", errors.New("lease write without an ETag to match")
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
+	defer cancel()
+	return d.b.PutJSON(ctx, leaseKey, l, etag, create)
+}
+
+// --- owner duties --------------------------------------------------------
+
+// ownVersion is the bb-app version this box runs. The owner writes it into
+// the lease so `take` compares against what migrated bb.db last, not against
+// what ran when the tenure began. It is re-read once per UploadEvery (always
+// when fresh is set); on a failed read the last known value stands.
+func (d *Daemon) ownVersion(fresh bool) string {
+	if fresh || d.ver == "" || time.Since(d.verAt) >= d.cfg.UploadEvery {
+		if v, err := d.cfg.bbVersion(); err != nil {
+			d.log.Warn("read bb-app version", "err", err)
+		} else {
+			d.ver = v
+		}
+		d.verAt = time.Now()
+	}
+	return d.ver
+}
+
+func (d *Daemon) renew(ctx context.Context) error {
+	nl := *d.lease
+	nl.RenewedAt = time.Now().UTC()
+	if v := d.ownVersion(false); v != "" {
+		nl.BBVersion = v
+	}
+	// uploadAt may be from an earlier tenure on this box; never move it back.
+	if d.uploadAt.After(nl.LastUploadAt) {
+		nl.LastUploadAt = d.uploadAt
+	}
+	etag, err := d.putLease(ctx, &nl, d.etag, false)
+	if err != nil {
+		return err
+	}
+	d.lease, d.etag = &nl, etag
+	return nil
+}
+
+// heartbeat is one renewal while a long step runs. It re-reads the lease and
+// returns errStop when the lease is not plainly ours any more.
+func (d *Daemon) heartbeat(ctx context.Context, want action) error {
+	l, etag, err := d.getLease(ctx)
+	if err != nil {
+		return nil // a blip; keep going
+	}
+	if a := decide(l, d.cfg.Host, loadLocal(d.cfg.State)); a != want {
+		return fmt.Errorf("%w (%s)", errStop, a)
+	}
+	d.lease, d.etag = l, etag
+	if err := d.renew(ctx); err != nil && !errors.Is(err, errPrecondition) && ctx.Err() == nil {
+		d.log.Warn("renew", "err", err)
+	}
+	return nil
+}
+
+// keepLease runs fn and renews the lease every cfg.Renew until it returns,
+// so that one long step (a pack PUT, a plugin db backup, compaction, a slow
+// bb-app stop) cannot make a live owner look silent to `take`. The moment the
+// lease is not plainly ours, fn's context is cancelled and keepLease returns
+// errStop, so nothing more is written to the bucket.
+//
+// The renewing goroutine owns d.lease and d.etag while fn runs: fn must not
+// touch them, nor anything renew reads.
+func (d *Daemon) keepLease(ctx context.Context, want action, fn func(context.Context) error) error {
+	fctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	stop, done := make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		t := time.NewTicker(d.cfg.Renew)
+		defer t.Stop()
+		for {
+			select {
+			case <-stop:
+				return
+			case <-t.C:
+			}
+			// On the caller's context: a renewal that is in flight when fn
+			// returns finishes, so d.etag is never left behind the bucket.
+			if err := d.heartbeat(ctx, want); err != nil {
+				cancel(err)
+				return
+			}
+		}
+	}()
+	err := fn(fctx)
+	close(stop)
+	<-done
+	if cause := context.Cause(fctx); errors.Is(cause, errStop) {
+		return cause
+	}
+	return err
+}
+
+func (d *Daemon) loadManifest(ctx context.Context) error {
+	m, etag, err := loadManifest(ctx, d.b)
+	if err != nil {
+		return err
+	}
+	d.manifest, d.metag = m, etag
+	return nil
+}
+
+// uploadPass runs one upload pass under keepLease. want is what decide must
+// keep saying for the pass to go on.
+func (d *Daemon) uploadPass(ctx context.Context, want action) error {
+	epoch := d.lease.Epoch
+	var n int
+	err := d.keepLease(ctx, want, func(ctx context.Context) error {
+		if d.manifest == nil {
+			if err := d.loadManifest(ctx); err != nil {
+				return err
+			}
+		}
+		var err error
+		n, err = d.sy.Upload(ctx, d.manifest, &d.metag, epoch, func() error { return context.Cause(ctx) })
+		return err
+	})
+	d.lastPass = time.Now()
+	if n > 0 {
+		d.uploadAt = time.Now().UTC()
+	}
+	if errors.Is(err, errPrecondition) {
+		// Someone else wrote the manifest; re-read before the next pass.
+		d.manifest = nil
+	}
+	return err
+}
+
+func (d *Daemon) maintainPacks(ctx context.Context) {
+	if d.manifest == nil {
+		return
+	}
+	epoch := d.lease.Epoch
+	d.keepLease(ctx, actOwn, func(ctx context.Context) error {
+		// Pruning deletes every pack d.manifest does not name. If anything
+		// has written manifest.json since we read or wrote it (an owner
+		// that was replaced can still land one write), ours is out of date
+		// and the packs it lacks are live.
+		var cur Manifest
+		if etag, err := d.b.GetJSON(ctx, manifestKey, &cur); err != nil || etag != d.metag {
+			d.manifest = nil
+			return nil
+		}
+		if _, err := d.sy.compactPacks(ctx, d.manifest, &d.metag, epoch, d.sy.bbRecipe); err != nil {
+			d.log.Warn("compact packs", "err", err)
+			if errors.Is(err, errPrecondition) {
+				d.manifest = nil
+				return nil
+			}
+		}
+		if n, err := prunePacks(ctx, d.b, d.manifest, epoch, 5*time.Minute); err != nil {
+			d.log.Warn("prune packs", "err", err)
+		} else if n > 0 {
+			d.log.Info("pruned packs", "deleted", n)
+		}
+		return nil
+	})
+	d.lastGC = time.Now()
+}
+
+// release hands the lease to the box that asked. Each step is safe to
+// repeat, so a failure just means the next tick tries again.
+func (d *Daemon) release(ctx context.Context) error {
+	to := d.lease.TakeoverBy
+	d.log.Info("takeover requested", "by", to)
+	// Stopping bb-app can take as long as the unit's stop timeout.
+	if err := d.keepLease(ctx, actRelease, func(context.Context) error { return d.cfg.stopBB() }); err != nil {
+		return err
+	}
+	if err := d.uploadPass(ctx, actRelease); err != nil {
+		return fmt.Errorf("final upload: %w", err)
+	}
+	// bb-app is stopped, so nothing is in flux: an item the pass could not
+	// read is a newer copy the taker would not get. Keep the lease and let
+	// the next tick try again.
+	if f := d.sy.failed; len(f) > 0 {
+		return fmt.Errorf("final upload could not read %d items (%s)", len(f), strings.Join(f[:min(len(f), 3)], "; "))
+	}
+	d.sy.flushCache()
+	nl := *d.lease
+	nl.State, nl.ReleasedTo, nl.TakeoverBy, nl.TakeoverAt = stateReleased, to, "", time.Time{}
+	nl.RenewedAt = time.Now().UTC()
+	// bb-app is stopped now, so this is the version that last opened bb.db.
+	if v := d.ownVersion(true); v != "" {
+		nl.BBVersion = v
+	}
+	if d.uploadAt.After(nl.LastUploadAt) {
+		nl.LastUploadAt = d.uploadAt
+	}
+	if _, err := d.putLease(ctx, &nl, d.etag, false); err != nil {
+		return fmt.Errorf("write released lease: %w", err)
+	}
+	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch}); err != nil {
+		return err
+	}
+	d.owned = false
+	d.manifest = nil
+	d.log.Info("released", "to", to, "epoch", nl.Epoch)
+	return nil
+}
+
+// tick does one round and says how long to sleep.
+func (d *Daemon) tick(ctx context.Context) time.Duration {
+	// Read local state before the lease: `take` writes the lease first, so
+	// seeing its new local state implies we will also see its lease.
+	loc := loadLocal(d.cfg.State)
+	l, etag, err := d.getLease(ctx)
+	if err != nil && !errors.Is(err, errNotFound) {
+		d.log.Warn("read lease", "err", err)
+		if d.owned {
+			return d.cfg.Renew
+		}
+		return d.cfg.Poll
+	}
+	if errors.Is(err, errNotFound) {
+		l = nil
+	}
+	switch a := decide(l, d.cfg.Host, loc); a {
+	case actIdle:
+		d.owned = false
+		if loadLocal(d.cfg.State) != loc {
+			return 0 // a take just finished; look again
+		}
+		// Stop it whether or not it is active: a unit that is failing and
+		// restarting is not "active" at the moment we ask, yet comes up.
+		if d.cfg.bbActive() {
+			d.log.Info("not the owner; stopping bb-app")
+		}
+		if err := d.cfg.stopBB(); err != nil {
+			d.log.Error("stop bb", "err", err)
+		}
+		return d.cfg.Poll
+	case actLost, actFinish:
+		if a == actLost {
+			d.log.Error("lease lost; stopping bb and uploads", "lease_owner", ownerOf(l), "lease_epoch", epochOf(l), "our_epoch", loc.Epoch)
+		}
+		if err := d.cfg.stopBB(); err != nil {
+			d.log.Error("stop bb", "err", err)
+		}
+		d.owned = false
+		saveLocal(d.cfg.State, Local{Epoch: loc.Epoch, Lost: a == actLost})
+		d.manifest = nil
+		return d.cfg.Poll
+	case actRelease:
+		d.lease, d.etag = l, etag
+		if err := d.release(ctx); err != nil {
+			d.log.Error("release", "err", err)
+			// Keep the lease fresh so the taker knows we are alive and working.
+			d.renew(ctx)
+		}
+		return d.cfg.Renew
+	}
+	// actOwn
+	d.lease, d.etag = l, etag
+	if !d.owned {
+		// A new tenure: `take` just rewrote the hash cache on disk, so
+		// drop ours and read the manifest fresh.
+		d.sy, d.manifest = newSyncer(d.cfg.Home, d.cfg.State, d.b, d.log), nil
+		d.owned = true
+		d.lastGC = time.Now()
+	}
+	if !d.cfg.bbActive() {
+		d.log.Info("owner; starting bb-app", "epoch", l.Epoch)
+		if err := d.cfg.startBB(); err != nil {
+			d.log.Error("start bb", "err", err)
+		}
+	}
+	if err := d.renew(ctx); err != nil {
+		if errors.Is(err, errPrecondition) {
+			return 0 // someone wrote the lease (a takeover?); re-read now
+		}
+		d.log.Warn("renew", "err", err)
+		return d.cfg.Renew
+	}
+	if time.Since(d.lastPass) >= d.cfg.UploadEvery {
+		if err := d.uploadPass(ctx, actOwn); err != nil {
+			d.log.Warn("upload pass", "err", err)
+			if errors.Is(err, errStop) {
+				return 0
+			}
+		}
+	}
+	if time.Since(d.lastGC) >= time.Hour {
+		d.maintainPacks(ctx)
+	}
+	return d.cfg.Renew
+}
+
+func ownerOf(l *Lease) string {
+	if l == nil {
+		return "<none>"
+	}
+	return l.Owner
+}
+
+func epochOf(l *Lease) int64 {
+	if l == nil {
+		return 0
+	}
+	return l.Epoch
+}
+
+func (d *Daemon) Run(ctx context.Context) error {
+	d.log.Info("bbd running", "host", d.cfg.Host, "home", d.cfg.Home)
+	// A bbd that was killed mid-pass leaves its pack and backup temp files
+	// behind, and a pack temp can be gigabytes. Nothing else of ours is
+	// kept there, and a writer that still has one open keeps its file.
+	os.RemoveAll(filepath.Join(d.cfg.State, "tmp"))
+	statePath := filepath.Join(d.cfg.State, "state.json")
+	for {
+		wait := d.tick(ctx)
+		// While idle, also wake when `take` rewrites local state, so the
+		// new owner starts syncing within a couple of seconds.
+		before := statFP(statePath)
+		for end := time.Now().Add(wait); time.Now().Before(end); {
+			step := min(2*time.Second, time.Until(end))
+			select {
+			case <-ctx.Done():
+				d.log.Info("shutting down")
+				d.sy.flushCache()
+				// Leave bb alone: restarting bbd must not take bb down.
+				return nil
+			case <-time.After(step):
+			}
+			if statFP(statePath) != before {
+				break
+			}
+		}
+	}
+}
+
+// --- take / init ----------------------------------------------------------
+
+func (d *Daemon) Take(ctx context.Context, force bool) error {
+	me := d.cfg.Host
+	ver, err := d.cfg.bbVersion()
+	if err != nil {
+		return err
+	}
+	l, etag, err := d.getLease(ctx)
+	if errors.Is(err, errNotFound) {
+		return fmt.Errorf("no lease in the bucket; run `bbd init` on the box with the real state")
+	} else if err != nil {
+		return err
+	}
+	if decide(l, me, loadLocal(d.cfg.State)) == actOwn {
+		fmt.Println("this box already holds the lease (epoch", l.Epoch, ")")
+		return d.cfg.startBB()
+	}
+	// The owner keeps its running version in the lease; an older bb-app
+	// here could not read the bb.db it has migrated.
+	sameVersion := func(l *Lease) error {
+		if l.BBVersion != "" && l.BBVersion != ver {
+			return fmt.Errorf("bb-app version differs: owner %s runs %s, this box has %s; install the same version first", l.Owner, l.BBVersion, ver)
+		}
+		return nil
+	}
+	if err := sameVersion(l); err != nil {
+		return err
+	}
+	epoch := l.Epoch
+	// Start counting the owner's silence before we write anything: our own
+	// takeover request makes the lease object new again.
+	watch := watchOwner(l)
+
+	// Once we ask, the lease may carry our takeover request. However take
+	// ends without the lease (timeout, Ctrl-C, a failed read or restore),
+	// the request has to go: the owner would otherwise stop bb-app and
+	// release to a box that is no longer waiting, leaving bb down on both.
+	asked := false
+	defer func() {
+		if asked {
+			d.withdraw(epoch)
+		}
+	}()
+
+	// Ask the owner to let go. A lease that names this box but is not held
+	// locally has nobody to answer, so there is nothing to ask.
+	if l.State == stateHeld && l.Owner != me {
+		asked = true
+		for {
+			nl := *l
+			nl.TakeoverBy, nl.TakeoverAt = me, time.Now().UTC()
+			etag2, err := d.putLease(ctx, &nl, etag, false)
+			if err == nil {
+				l, etag = &nl, etag2
+				break
+			}
+			if !errors.Is(err, errPrecondition) {
+				return err
+			}
+			if l, etag, err = d.getLease(ctx); err != nil {
+				return err
+			}
+			if l.Epoch != epoch {
+				return fmt.Errorf("lease moved to %s epoch %d while asking", l.Owner, l.Epoch)
+			}
+		}
+		fmt.Printf("asked %s to release (epoch %d)\n", l.Owner, epoch)
+	}
+
+	// restore makes this box match the manifest the bucket holds.
+	restore := func() error {
+		if err := d.loadManifest(ctx); err != nil {
+			return err
+		}
+		dl, tot, err := d.sy.restoreBBDB(ctx, d.manifest.BBDB)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("restored bb.db (%d/%d blocks downloaded)\n", dl, tot)
+		fmt.Printf("restoring %d files and sessions\n", len(d.manifest.Files))
+		if err := d.sy.ApplyFiles(ctx, d.manifest); err != nil {
+			// --force may accept items that could not be put in place. It
+			// never accepts a tree that was not restored: the first upload
+			// from here would publish this box's old tree as the truth.
+			if !errors.Is(err, errPartialRestore) {
+				return fmt.Errorf("%w; nothing taken, bb-app left stopped", err)
+			}
+			if !force {
+				return fmt.Errorf("%w; nothing taken, bb-app left stopped (use --force to take anyway)", err)
+			}
+			fmt.Fprintf(os.Stderr, "bbd: warning: %v (logged above); taking anyway because of --force. Those items keep this box's copy, which the next upload publishes\n", err)
+		}
+		return nil
+	}
+
+	deadline := time.Now().Add(d.cfg.TakeWait)
+	var nl *Lease
+	for attempt := 0; ; attempt++ {
+		for {
+			ok, why := takeReady(l, watch.quiet(l), d.cfg.Stale, force || l.Owner == me)
+			if ok {
+				fmt.Println("taking:", why)
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("%s did not release within %s; it may be busy uploading, or its final upload is failing (see its bbd log). Retry, or use --force if it is gone", l.Owner, d.cfg.TakeWait)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(takePoll):
+			}
+			if l, etag, err = d.getLease(ctx); err != nil {
+				return err
+			}
+			if l.Epoch != epoch {
+				return fmt.Errorf("lease moved to %s epoch %d while waiting", l.Owner, l.Epoch)
+			}
+		}
+
+		// Again, on the lease we are about to take: the owner may have
+		// upgraded since we asked, and a release carries a fresh reading.
+		if err := sameVersion(l); err != nil {
+			return err
+		}
+		if err := d.cfg.stopBB(); err != nil {
+			return err
+		}
+		if err := restore(); err != nil {
+			return err
+		}
+
+		// The compare-and-swap against the lease we decided on is what
+		// makes the restore count: if the owner wrote anything since (say
+		// it finished releasing after we gave up on it), what we restored
+		// may be older than what it uploaded, so restore again.
+		nl = nextLease(l, me, ver, time.Now().UTC())
+		_, err = d.putLease(ctx, nl, etag, false)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, errPrecondition) {
+			return err
+		}
+		if l, etag, err = d.getLease(ctx); err != nil {
+			return err
+		}
+		if l.Epoch != epoch || attempt >= 2 {
+			return fmt.Errorf("lease changed during take (now %s epoch %d %s); run take again", l.Owner, l.Epoch, l.State)
+		}
+		fmt.Println("lease changed while restoring; restoring again")
+	}
+	asked = false // the lease is ours; its takeover request went with the old one
+
+	// Fence the manifest. An owner that was taken over rather than released
+	// may still be inside a pass, holding the ETag of the manifest we just
+	// restored, and manifest.json is guarded by that ETag alone. Writing it
+	// once from here makes that ETag stale, so the old owner's PUT fails.
+	// If ours fails instead, the old owner got in first: what it published
+	// is newer than what we restored, so restore again and retry.
+	for attempt := 0; ; attempt++ {
+		fenced := *d.manifest
+		if fenced.Epoch != nl.Epoch {
+			// As on the first upload of a tenure: keep the last tenure's packs.
+			fenced.PrevPacks = directLivePacks(d.manifest)
+			fenced.Epoch = nl.Epoch
+		}
+		metag, err := d.b.PutJSON(ctx, manifestKey, &fenced, d.metag, false)
+		if err == nil {
+			d.manifest, d.metag = &fenced, metag
+			break
+		}
+		if !errors.Is(err, errPrecondition) || attempt >= 2 {
+			return fmt.Errorf("fence manifest: %w; the lease is taken but bb-app is not started, run take again", err)
+		}
+		fmt.Println("the previous owner published after the restore; restoring again")
+		if err := restore(); err != nil {
+			return err
+		}
+	}
+	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch, Held: true}); err != nil {
+		return err
+	}
+	fmt.Println("took lease, epoch", nl.Epoch)
+	// No pruning here: the manifest in hand was read before the restore,
+	// and an owner that was taken over rather than released may have
+	// published since. The daemon prunes with the manifest it holds.
+	return d.cfg.startBB()
+}
+
+// withdraw clears our takeover request after giving up, so the owner goes
+// back to normal instead of waiting on us. It runs on its own context: the
+// usual way here is Ctrl-C, which cancelled the one take ran on.
+func (d *Daemon) withdraw(epoch int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), leaseTimeout)
+	defer cancel()
+	// The owner renews every few seconds, so the swap can lose a race or two.
+	for range 3 {
+		l, etag, err := d.getLease(ctx)
+		if err != nil || l.Epoch != epoch || l.TakeoverBy != d.cfg.Host {
+			return
+		}
+		l.TakeoverBy, l.TakeoverAt = "", time.Time{}
+		if _, err := d.putLease(ctx, l, etag, false); !errors.Is(err, errPrecondition) {
+			return
+		}
+	}
+}
+
+func (d *Daemon) Init(ctx context.Context) error {
+	ver, err := d.cfg.bbVersion()
+	if err != nil {
+		return err
+	}
+	if _, _, err := d.getLease(ctx); err == nil {
+		return fmt.Errorf("a lease already exists; use `bbd take` instead")
+	} else if !errors.Is(err, errNotFound) {
+		return err
+	}
+	if _, err := os.Stat(d.bbDB()); err != nil {
+		return fmt.Errorf("no bb.db here: %w", err)
+	}
+	l := &Lease{Owner: d.cfg.Host, Epoch: 1, State: stateHeld, BBVersion: ver}
+	fmt.Println("uploading bb.db, files, and sessions")
+	// No lease exists yet, so there is nothing to renew mid-pass.
+	if err := d.loadManifest(ctx); err != nil {
+		return err
+	}
+	if _, err := d.sy.Upload(ctx, d.manifest, &d.metag, l.Epoch, func() error { return nil }); err != nil {
+		return err
+	}
+	l.RenewedAt, l.LastUploadAt = time.Now().UTC(), time.Now().UTC()
+	if _, err := d.putLease(ctx, l, "", true); err != nil {
+		return fmt.Errorf("create lease: %w", err)
+	}
+	if err := saveLocal(d.cfg.State, Local{Epoch: 1, Held: true}); err != nil {
+		return err
+	}
+	fmt.Println("initialized; this box holds epoch 1")
+	return nil
+}
+
+func (d *Daemon) Status(ctx context.Context) error {
+	loc := loadLocal(d.cfg.State)
+	l, _, err := d.getLease(ctx)
+	if err != nil && !errors.Is(err, errNotFound) {
+		return err
+	}
+	ver, verr := d.cfg.bbVersion()
+	if verr != nil {
+		ver = "unknown (" + verr.Error() + ")"
+	}
+	age := func(t time.Time) string {
+		if t.IsZero() {
+			return "never"
+		}
+		return fmt.Sprintf("%s (%s ago)", t.Local().Format(time.DateTime), time.Since(t).Round(time.Second))
+	}
+	if l == nil {
+		fmt.Println("lease:        none (run `bbd init`)")
+	} else {
+		fmt.Printf("owner:        %s (%s)\n", l.Owner, l.State)
+		fmt.Printf("epoch:        %d\n", l.Epoch)
+		fmt.Printf("last renew:   %s\n", age(l.RenewedAt))
+		fmt.Printf("bb version:   %s (this box: %s)\n", l.BBVersion, ver)
+		fmt.Printf("last upload:  %s\n", age(l.LastUploadAt))
+		// The root object is enough here; the file table stays in the packs.
+		var m Manifest
+		if _, err := d.b.GetJSON(ctx, manifestKey, &m); err == nil {
+			var total int64
+			for _, sz := range m.PackSizes {
+				total += sz
+			}
+			fmt.Printf("packs:        %d (%.1f MB)\n", len(m.PackSizes), float64(total)/(1024*1024))
+		}
+		if l.TakeoverBy != "" {
+			fmt.Printf("takeover:     requested by %s %s\n", l.TakeoverBy, age(l.TakeoverAt))
+		}
+		if l.ReleasedTo != "" && l.State == stateReleased {
+			fmt.Printf("released to:  %s\n", l.ReleasedTo)
+		}
+	}
+	state := "standby"
+	switch a := decide(l, d.cfg.Host, loc); {
+	case a == actOwn || a == actRelease:
+		state = "owner"
+	case loc.Lost || a == actLost:
+		state = "LOST lease (bb stopped until `bbd take`)"
+	}
+	bb := "stopped"
+	if d.cfg.bbActive() {
+		bb = "running"
+	}
+	fmt.Printf("this box:     %s, %s, local epoch %d, bb-app %s\n", d.cfg.Host, state, loc.Epoch, bb)
+	return nil
+}

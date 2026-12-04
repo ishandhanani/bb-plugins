@@ -1,0 +1,637 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+// newTestBox is one fake box on the shared bucket: its own HOME and state
+// dir, a seeded bb.db, and a stub systemctl that remembers in bb.state
+// whether "bb-app" runs and reports the bb-app version in bbapp/package.json.
+func newTestBox(t *testing.T, b *Bucket, host string) *Daemon {
+	t.Helper()
+	home := t.TempDir()
+	seedBBDB(t, home)
+	mustWrite(t, filepath.Join(home, "bbapp", "package.json"), `{"name":"bb-app","version":"0.46.1"}`)
+	stub := filepath.Join(home, "systemctl")
+	mustWrite(t, stub, fmt.Sprintf(`#!/bin/sh
+shift # --user
+case "$1" in
+  cat) printf '[Service]\nExecStart=/usr/bin/node %[1]s/bbapp/dist/bb-app.js\n' ;;
+  start) echo active >%[1]s/bb.state ;;
+  stop) echo inactive >%[1]s/bb.state ;;
+  is-active) [ "$(cat %[1]s/bb.state 2>/dev/null)" = active ] ;;
+esac
+`, home))
+	if err := os.Chmod(stub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &Config{
+		Home: home, Host: host, State: filepath.Join(home, "state"),
+		Systemctl: stub, Unit: "bb-app.service",
+		Renew: 20 * time.Millisecond, Poll: 20 * time.Millisecond, UploadEvery: time.Millisecond,
+		TakeWait: 5 * time.Second, Stale: time.Minute,
+	}
+	takePoll = 10 * time.Millisecond
+	return newDaemon(cfg, b, slog.Default())
+}
+
+// initOwner runs `init` on d and loads the lease it wrote, as the first owner
+// tick would.
+func initOwner(t *testing.T, d *Daemon) {
+	t.Helper()
+	ctx := context.Background()
+	if err := d.Init(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if d.lease, d.etag, err = d.getLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	d.owned = true
+}
+
+func manifestETag(t *testing.T, ms *memS3) string {
+	t.Helper()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.objs["bbd/"+manifestKey].etag
+}
+
+// The pack PUT is one request that can outlast BBD_STALE. The lease must be
+// renewed while it is in flight, or a waiting `take` reads the owner as dead.
+func TestLeaseRenewedDuringSlowPackPut(t *testing.T) {
+	b, ms := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "something to upload")
+
+	var inPack atomic.Bool
+	var renewals atomic.Int32
+	ms.onPut = func(key string) (int, bool) {
+		switch {
+		case strings.HasPrefix(key, "bbd/packs/"):
+			inPack.Store(true)
+			time.Sleep(10 * a.cfg.Renew)
+			inPack.Store(false)
+		case key == "bbd/"+leaseKey && inPack.Load():
+			renewals.Add(1)
+		}
+		return 0, true
+	}
+	if err := a.uploadPass(context.Background(), actOwn); err != nil {
+		t.Fatal(err)
+	}
+	if n := renewals.Load(); n < 3 {
+		t.Fatalf("lease renewed %d times during the pack PUT, want several", n)
+	}
+}
+
+// When the lease moves during a pass, the old owner must stop and must not
+// write the manifest: the new owner restored the one that is there.
+func TestUploadPassStopsWhenLeaseMoves(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "something to upload")
+	before := manifestETag(t, ms)
+
+	ms.onPut = func(key string) (int, bool) {
+		if strings.HasPrefix(key, "bbd/packs/") {
+			// A forced take from box b lands while the pack is uploading.
+			taken := &Lease{Owner: "b", Epoch: 2, State: stateHeld, RenewedAt: time.Now().UTC()}
+			if _, err := b.PutJSON(ctx, leaseKey, taken, "", false); err != nil {
+				t.Error(err)
+			}
+			time.Sleep(10 * a.cfg.Renew)
+		}
+		return 0, true
+	}
+	if err := a.uploadPass(ctx, actOwn); !errors.Is(err, errStop) {
+		t.Fatalf("uploadPass = %v, want errStop", err)
+	}
+	if after := manifestETag(t, ms); after != before {
+		t.Fatalf("the old owner wrote the manifest after losing the lease (%s -> %s)", before, after)
+	}
+}
+
+// A lease request that stalls must not hold the tick: the owner could neither
+// renew nor see a takeover for as long as TCP takes to give up.
+func TestLeaseCallsHaveADeadline(t *testing.T) {
+	b, ms := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	defer func(d time.Duration) { leaseTimeout = d }(leaseTimeout)
+	leaseTimeout = 50 * time.Millisecond
+
+	ms.onPut = func(key string) (int, bool) {
+		if key == "bbd/"+leaseKey {
+			time.Sleep(500 * time.Millisecond)
+		}
+		return 0, true
+	}
+	start := time.Now()
+	if err := a.renew(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("renew against a stalled bucket = %v, want a deadline error", err)
+	}
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Fatalf("renew blocked for %s", d)
+	}
+}
+
+// Every lease write is a compare-and-swap. With no ETag to match it would be
+// a plain overwrite of whatever another box wrote.
+func TestLeaseWriteNeedsETag(t *testing.T) {
+	b, ms := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	before := ms.putReqs
+	stolen := *a.lease
+	stolen.Owner = "b"
+	if _, err := a.putLease(context.Background(), &stolen, "", false); err == nil {
+		t.Fatal("unconditional lease write was accepted")
+	}
+	if ms.putReqs != before {
+		t.Fatal("unconditional lease write reached the bucket")
+	}
+}
+
+// A take that stops waiting for any reason must take its request back. If it
+// stays in the lease, the owner stops bb-app and releases to a box that has
+// already left, and bb is down on both.
+func TestTakeWithdrawsRequestWhenInterrupted(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a) // a holds the lease and never answers
+	bx := newTestBox(t, b, "b")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := bx.Take(ctx, false); err == nil {
+		t.Fatal("take succeeded against an owner that never released")
+	}
+	l, _, err := a.getLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.TakeoverBy != "" {
+		t.Fatalf("takeover request by %q left in the lease", l.TakeoverBy)
+	}
+	if l.Owner != "a" || l.Epoch != 1 || l.State != stateHeld {
+		t.Fatalf("lease changed: %+v", l)
+	}
+}
+
+func setBBVersion(t *testing.T, d *Daemon, v string) {
+	t.Helper()
+	mustWrite(t, filepath.Join(d.cfg.Home, "bbapp", "package.json"), `{"name":"bb-app","version":"`+v+`"}`)
+	time.Sleep(2 * d.cfg.UploadEvery) // let the cached reading expire
+}
+
+// runTicks drives d the way Run does until ctx ends.
+func runTicks(ctx context.Context, d *Daemon) {
+	for ctx.Err() == nil {
+		wait := d.tick(ctx)
+		select {
+		case <-ctx.Done():
+		case <-time.After(min(wait, d.cfg.Renew)):
+		}
+	}
+}
+
+func bbState(d *Daemon) string {
+	b, _ := os.ReadFile(filepath.Join(d.cfg.Home, "bb.state"))
+	return strings.TrimSpace(string(b))
+}
+
+// The lease must name the bb-app version the owner runs now. When it kept
+// the version from the start of the tenure, an upgrade of both boxes made
+// every take fail for good, and an upgrade of the owner alone let an old
+// bb-app start on a bb.db the new one had migrated.
+func TestLeaseFollowsOwnerBBVersion(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	bx := newTestBox(t, b, "b")
+
+	// The owner upgrades; the other box has not yet.
+	setBBVersion(t, a, "0.47.0")
+	if err := a.renew(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if l, _, _ := a.getLease(ctx); l.BBVersion != "0.47.0" {
+		t.Fatalf("lease says bb %s after the owner upgraded to 0.47.0", l.BBVersion)
+	}
+	if err := bx.Take(ctx, false); err == nil || !strings.Contains(err.Error(), "version differs") {
+		t.Fatalf("take with an older bb-app = %v, want a version refusal", err)
+	}
+
+	// Both upgraded: the handoff goes through.
+	setBBVersion(t, bx, "0.47.0")
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "note.txt"), "from a")
+	done := make(chan struct{})
+	go func() { defer close(done); runTicks(ctx, a) }()
+	if err := bx.Take(ctx, false); err != nil {
+		t.Fatalf("take after both boxes upgraded: %v", err)
+	}
+	stop()
+	<-done
+	l, _, err := bx.getLease(context.Background())
+	if err != nil || l.Owner != "b" || l.Epoch != 2 || l.BBVersion != "0.47.0" {
+		t.Fatalf("lease after take: %+v (%v)", l, err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(bx.cfg.Home, ".bb", "note.txt")); string(got) != "from a" {
+		t.Errorf("file from a on b = %q", got)
+	}
+	if bbState(bx) != "active" || bbState(a) != "inactive" {
+		t.Errorf("bb-app: a %s, b %s; want a inactive, b active", bbState(a), bbState(bx))
+	}
+}
+
+// --force is for an owner that will not release. It may go ahead with items
+// that could not be put in place, but not when the files were never fetched:
+// the new owner's first upload would then publish its old tree over the
+// bucket's.
+func TestForcedTakeAndRestoreErrors(t *testing.T) {
+	ctx := context.Background()
+	setup := func(t *testing.T) (a, bx *Daemon, ms *memS3) {
+		b, ms := newTestBucket(t)
+		a = newTestBox(t, b, "a")
+		initOwner(t, a)
+		// A second pass, so this file's blob is in a pack of its own. The
+		// pass also writes file-table chunks; a 1-byte cap closes a pack
+		// after every blob so deleting this one does not take them along.
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "later.txt"), "second pack")
+		defer func(n int64) { packMaxBytes = n }(packMaxBytes)
+		packMaxBytes = 1
+		if err := a.uploadPass(ctx, actOwn); err != nil {
+			t.Fatal(err)
+		}
+		return a, newTestBox(t, b, "b"), ms
+	}
+	owner := func(t *testing.T, d *Daemon) string {
+		l, _, err := d.getLease(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fmt.Sprintf("%s/%d/%s", l.Owner, l.Epoch, l.TakeoverBy)
+	}
+
+	t.Run("fetch failure stops a forced take", func(t *testing.T) {
+		a, bx, ms := setup(t)
+		ms.mu.Lock()
+		delete(ms.objs, "bbd/"+a.manifest.Files[".bb/later.txt"].Blob.Pack)
+		ms.mu.Unlock()
+		if err := bx.Take(ctx, true); err == nil {
+			t.Fatal("forced take went ahead with no files restored")
+		}
+		if got := owner(t, a); got != "a/1/" {
+			t.Fatalf("lease = %s, want it untouched", got)
+		}
+		if bbState(bx) == "active" {
+			t.Fatal("bb-app started on a box that restored nothing")
+		}
+	})
+
+	t.Run("one bad item needs --force", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root writes into read-only directories")
+		}
+		a, bx, _ := setup(t)
+		// This box cannot write where one file belongs.
+		ro := filepath.Join(bx.cfg.Home, ".bb", "ro")
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "ro", "f.txt"), "x")
+		if err := os.MkdirAll(ro, 0o555); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { os.Chmod(ro, 0o755) })
+
+		tctx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() { defer close(done); runTicks(tctx, a) }()
+		err := bx.Take(ctx, false)
+		stop()
+		<-done
+		if !errors.Is(err, errPartialRestore) || !strings.Contains(err.Error(), "--force") {
+			t.Fatalf("plain take = %v, want a refusal that names --force", err)
+		}
+		if got := owner(t, a); got != "a/1/" {
+			t.Fatalf("lease = %s, want a still at epoch 1", got)
+		}
+		if err := bx.Take(ctx, true); err != nil {
+			t.Fatalf("forced take: %v", err)
+		}
+		if got := owner(t, a); got != "b/2/" {
+			t.Fatalf("lease = %s, want b at epoch 2", got)
+		}
+	})
+}
+
+// The final pass before a release runs with bb-app stopped. If it cannot
+// read an item, releasing would hand the taker the bucket's older copy, and
+// on take-back that copy would replace the newer file here.
+func TestReleaseWaitsForUnreadItems(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads unreadable files")
+	}
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	locked := filepath.Join(a.cfg.Home, ".bb", "locked.txt")
+	mustWrite(t, locked, "newer than the bucket")
+	if err := os.Chmod(locked, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	asked := *a.lease
+	asked.TakeoverBy, asked.TakeoverAt = "b", time.Now().UTC()
+	if _, err := a.putLease(ctx, &asked, a.etag, false); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(ctx)
+	l, _, _ := a.getLease(ctx)
+	if l.State != stateHeld || l.Owner != "a" {
+		t.Fatalf("released with an item unread: %+v", l)
+	}
+
+	os.Chmod(locked, 0o644)
+	a.tick(ctx)
+	if l, _, _ = a.getLease(ctx); l.State != stateReleased || l.ReleasedTo != "b" {
+		t.Fatalf("not released once the item could be read: %+v", l)
+	}
+	if e, ok := a.manifestInBucket(t).Files[".bb/locked.txt"]; !ok || e.Blob == nil {
+		t.Fatal("the released manifest lacks the item")
+	}
+}
+
+func (d *Daemon) manifestInBucket(t *testing.T) *Manifest {
+	t.Helper()
+	m, _, err := loadManifest(context.Background(), d.b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return m
+}
+
+// A manifest written by a bbd with another layout must be refused, not
+// restored in part and then overwritten.
+func TestManifestVersionIsChecked(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	if err := a.loadManifest(ctx); err != nil {
+		t.Fatalf("own manifest: %v", err)
+	}
+
+	newer := *a.manifest
+	newer.Version = manifestVersion + 1
+	if _, err := b.PutJSON(ctx, manifestKey, &newer, a.metag, false); err != nil {
+		t.Fatal(err)
+	}
+	before := manifestETag(t, ms)
+	if err := a.loadManifest(ctx); err == nil || !strings.Contains(err.Error(), "layout version") {
+		t.Fatalf("loadManifest of a newer layout = %v", err)
+	}
+	a.manifest = nil
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "x")
+	if err := a.uploadPass(ctx, actOwn); err == nil {
+		t.Fatal("upload pass went ahead on a manifest it cannot read")
+	}
+	if manifestETag(t, ms) != before {
+		t.Fatal("a manifest of another layout was overwritten")
+	}
+	if err := newTestBox(t, b, "b").Take(ctx, true); err == nil {
+		t.Fatal("take restored from a manifest it cannot read")
+	}
+}
+
+// A daemon killed in the middle of a pass leaves its temp files in the state
+// dir; the next start has to clear them.
+func TestRunClearsLeftoverTempFiles(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	left := filepath.Join(a.cfg.State, "tmp", "pack-123.bbd-tmp")
+	mustWrite(t, left, "left by a killed pass")
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := a.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(left); !os.IsNotExist(err) {
+		t.Fatalf("%s survived a restart (%v)", left, err)
+	}
+}
+
+// On a box that does not hold the lease, bb-app must be stopped even when
+// systemd does not call it active right now (a unit between restarts), and
+// before credentials are read (they may be unreadable for a long time).
+func TestStandbyStopsBBApp(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	state := func(d *Daemon, v string) { mustWrite(t, filepath.Join(d.cfg.Home, "bb.state"), v+"\n") }
+
+	bx := newTestBox(t, b, "b")
+	state(bx, "activating") // is-active says no
+	bx.tick(context.Background())
+	if got := bbState(bx); got != "inactive" {
+		t.Errorf("idle tick left bb-app %s on the standby", got)
+	}
+
+	state(bx, "active")
+	fenceStandby(bx.cfg, bx.log)
+	if got := bbState(bx); got != "inactive" {
+		t.Errorf("daemon start left bb-app %s on the standby", got)
+	}
+	state(a, "active")
+	fenceStandby(a.cfg, a.log)
+	if got := bbState(a); got != "active" {
+		t.Errorf("daemon start made bb-app %s on the owner", got)
+	}
+}
+
+// Whether the owner is dead is decided without comparing the two boxes'
+// clocks: renewed_at is the owner's wall clock, and when the taker's ran
+// ahead of it every lease looked silent, while one that ran behind never saw
+// a dead owner go stale.
+func TestTakeIgnoresClockSkew(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("live owner whose clock is an hour behind", func(t *testing.T) {
+		b, _ := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		bx := newTestBox(t, b, "b")
+		bx.cfg.TakeWait = 300 * time.Millisecond
+
+		// The owner renews but never releases.
+		octx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for octx.Err() == nil {
+				if l, etag, err := a.getLease(octx); err == nil {
+					l.RenewedAt = time.Now().Add(-time.Hour).UTC()
+					a.putLease(octx, l, etag, false)
+				}
+				time.Sleep(a.cfg.Renew)
+			}
+		}()
+		err := bx.Take(ctx, false)
+		stop()
+		<-done
+		if err == nil || !strings.Contains(err.Error(), "did not release") {
+			t.Fatalf("take = %v, want it to wait for the live owner and give up", err)
+		}
+		if l, _, _ := a.getLease(ctx); l.Owner != "a" || l.Epoch != 1 {
+			t.Fatalf("lease taken from a live owner: %+v", l)
+		}
+	})
+
+	t.Run("dead owner whose clock was an hour ahead", func(t *testing.T) {
+		b, ms := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		l := *a.lease
+		l.RenewedAt = time.Now().Add(time.Hour).UTC()
+		if _, err := a.putLease(ctx, &l, a.etag, false); err != nil {
+			t.Fatal(err)
+		}
+		// Nothing has written the lease for five minutes, by the bucket's clock.
+		ms.mu.Lock()
+		o := ms.objs["bbd/"+leaseKey]
+		o.mod = time.Now().Add(-5 * time.Minute)
+		ms.objs["bbd/"+leaseKey] = o
+		ms.mu.Unlock()
+
+		bx := newTestBox(t, b, "b")
+		bx.cfg.TakeWait = 300 * time.Millisecond
+		if err := bx.Take(ctx, false); err != nil {
+			t.Fatalf("take from a dead owner: %v", err)
+		}
+		if l, _, _ := bx.getLease(ctx); l.Owner != "b" || l.Epoch != 2 {
+			t.Fatalf("lease after take: %+v", l)
+		}
+	})
+}
+
+// Pruning deletes what the manifest in hand does not name, so it must not
+// run on a manifest that is behind the bucket's: an owner that was replaced
+// can still land one manifest write, and its packs are then live.
+func TestPruneNeedsTheCurrentManifest(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	if err := a.loadManifest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Someone else publishes a manifest that names one more pack, long ago
+	// enough that the pack's age no longer protects it.
+	extra := "packs/e1-000099.pack"
+	if _, err := b.Put(ctx, extra, strings.NewReader("blob"), 4, "", false); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	o := ms.objs["bbd/"+extra]
+	o.mod = time.Now().Add(-time.Hour).UTC()
+	ms.objs["bbd/"+extra] = o
+	ms.mu.Unlock()
+	theirs := *a.manifest
+	theirs.PackSizes = map[string]int64{extra: 4}
+	theirs.PrevPacks = []string{extra}
+	if _, err := b.PutJSON(ctx, manifestKey, &theirs, a.metag, false); err != nil {
+		t.Fatal(err)
+	}
+	exists := func() bool {
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		_, ok := ms.objs["bbd/"+extra]
+		return ok
+	}
+
+	a.maintainPacks(ctx)
+	if !exists() {
+		t.Fatal("maintenance pruned a pack the bucket's manifest names")
+	}
+	if err := newTestBox(t, b, "b").Take(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !exists() {
+		t.Fatal("take pruned with the manifest it read before restoring")
+	}
+}
+
+// manifest.json is guarded by its ETag alone, and an owner that is taken
+// over (not released) may still be inside a pass with the ETag of the
+// manifest the taker restored. take has to make that ETag stale; and when
+// the old owner publishes first, take has to restore what it published.
+func TestTakeFencesManifest(t *testing.T) {
+	ctx := context.Background()
+	nop := func() error { return nil }
+
+	t.Run("old owner cannot publish after the take", func(t *testing.T) {
+		b, _ := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		if err := a.loadManifest(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := newTestBox(t, b, "b").Take(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		// a has not looked at the lease yet and finishes a pass.
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "late.txt"), "written after the take")
+		if _, err := a.sy.Upload(ctx, a.manifest, &a.metag, 1, nop); !errors.Is(err, errPrecondition) {
+			t.Fatalf("old owner's upload after the take = %v, want a refused manifest write", err)
+		}
+	})
+
+	t.Run("old owner publishes during the take", func(t *testing.T) {
+		b, ms := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		if err := a.loadManifest(ctx); err != nil {
+			t.Fatal(err)
+		}
+		bx := newTestBox(t, b, "b")
+		published := false
+		ms.onPut = func(key string) (int, bool) {
+			// b is writing the lease it takes: it has restored already.
+			if key == "bbd/"+leaseKey && !published && bbState(bx) == "inactive" {
+				published = true
+				mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "late.txt"), "published during the take")
+				if _, err := a.sy.Upload(ctx, a.manifest, &a.metag, 1, nop); err != nil {
+					t.Error(err)
+				}
+			}
+			return 0, true
+		}
+		mustWrite(t, filepath.Join(bx.cfg.Home, "bb.state"), "active") // so the take's stop is visible
+		if err := bx.Take(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		if !published {
+			t.Fatal("the old owner never got to publish")
+		}
+		if got, _ := os.ReadFile(filepath.Join(bx.cfg.Home, ".bb", "late.txt")); string(got) != "published during the take" {
+			t.Fatalf("b has %q, want what the old owner published last", got)
+		}
+		if m := bx.manifestInBucket(t); m.Epoch != 2 {
+			t.Fatalf("manifest epoch %d after the take, want 2", m.Epoch)
+		}
+	})
+}
