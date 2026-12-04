@@ -269,8 +269,12 @@ func TestForcedTakeAndRestoreErrors(t *testing.T) {
 		b, ms := newTestBucket(t)
 		a = newTestBox(t, b, "a")
 		initOwner(t, a)
-		// A second pass, so this file's blob is in a pack of its own.
+		// A second pass, so this file's blob is in a pack of its own. The
+		// pass also writes file-table chunks; a 1-byte cap closes a pack
+		// after every blob so deleting this one does not take them along.
 		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "later.txt"), "second pack")
+		defer func(n int64) { packMaxBytes = n }(packMaxBytes)
+		packMaxBytes = 1
 		if err := a.uploadPass(ctx, actOwn); err != nil {
 			t.Fatal(err)
 		}
