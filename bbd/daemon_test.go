@@ -846,3 +846,50 @@ func TestTakeStopsWhenLeaseIsTakenAgain(t *testing.T) {
 		t.Errorf("manifest epoch = %d, want the later take's 3", m.Epoch)
 	}
 }
+
+// When a take fails after the owner has released, nobody holds the lease and
+// bb-app is stopped on both boxes. The taker gives the lease back and the
+// owner's daemon resumes.
+func TestFailedTakeGivesLeaseBack(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root writes into read-only directories")
+	}
+	b, _ := newTestBucket(t)
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	a.cfg.startBB()
+	bx := newTestBox(t, b, "b")
+	// b cannot write where one of a's files belongs, so its restore fails.
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "ro", "f.txt"), "x")
+	ro := filepath.Join(bx.cfg.Home, ".bb", "ro")
+	if err := os.MkdirAll(ro, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(ro, 0o755) })
+
+	done := make(chan struct{})
+	go func() { defer close(done); runTicks(ctx, a) }()
+	if err := bx.Take(ctx, false); !errors.Is(err, errPartialRestore) {
+		t.Fatalf("take = %v, want the restore to fail", err)
+	}
+	// a had released; it resumes within a tick or two of getting the lease back.
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if l, _, err := a.getLease(ctx); err == nil && l.State == stateHeld && l.ReturnedBy == "" && bbState(a) == "active" {
+			break
+		}
+	}
+	stop()
+	<-done
+	l, _, err := a.getLease(context.Background())
+	if err != nil || l.Owner != "a" || l.Epoch != 1 || l.State != stateHeld {
+		t.Fatalf("lease after the failed take: %+v (%v)", l, err)
+	}
+	if bbState(a) != "active" || bbState(bx) == "active" {
+		t.Fatalf("bb-app: a %s, b %s; want it running on a again", bbState(a), bbState(bx))
+	}
+	if loc := loadLocal(a.cfg.State); !loc.Held || loc.Epoch != 1 {
+		t.Fatalf("a's local state: %+v", loc)
+	}
+}

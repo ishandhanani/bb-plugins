@@ -95,6 +95,7 @@ func (d *Daemon) ownVersion(fresh bool) string {
 func (d *Daemon) renew(ctx context.Context) error {
 	nl := *d.lease
 	nl.RenewedAt = time.Now().UTC()
+	nl.ReturnedBy = ""
 	if v := d.ownVersion(false); v != "" {
 		nl.BBVersion = v
 	}
@@ -306,6 +307,18 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		if loadLocal(d.cfg.State) != loc {
 			return 0 // a take just finished; look again
 		}
+		if l != nil && l.ReturnedBy != "" && l.State == stateHeld && l.Owner == d.cfg.Host && l.Epoch == loc.Epoch && !loc.Lost {
+			// We released this lease and the box we released it to gave it
+			// back without taking it. It wrote nothing to the bucket, so
+			// what we uploaded before releasing is still the latest state
+			// and this box still has it: pick the tenure up again.
+			d.log.Info("lease given back; resuming", "by", l.ReturnedBy, "epoch", l.Epoch)
+			if err := saveLocal(d.cfg.State, Local{Epoch: loc.Epoch, Held: true}); err != nil {
+				d.log.Error("save local state", "err", err)
+				return d.cfg.Poll
+			}
+			return 0
+		}
 		// Stop it whether or not it is active: a unit that is failing and
 		// restarting is not "active" at the moment we ask, yet comes up.
 		if d.cfg.bbActive() {
@@ -453,13 +466,14 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	// takeover request makes the lease object new again.
 	watch := watchOwner(l)
 
-	// Once we ask, the lease may carry our takeover request. However take
-	// ends without the lease (timeout, Ctrl-C, a failed read or restore),
-	// the request has to go: the owner would otherwise stop bb-app and
-	// release to a box that is no longer waiting, leaving bb down on both.
-	asked := false
+	// From here the lease may come to carry our takeover request, or be
+	// released to us. However take ends without the lease (timeout, Ctrl-C,
+	// a failed read or restore), that has to be undone: the owner would
+	// otherwise stop bb-app for, or stay released to, a box that is no
+	// longer taking, and bb would be down on both.
+	took := false
 	defer func() {
-		if asked {
+		if !took {
 			d.withdraw(epoch)
 		}
 	}()
@@ -467,7 +481,6 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	// Ask the owner to let go. A lease that names this box but is not held
 	// locally has nobody to answer, so there is nothing to ask.
 	if l.State == stateHeld && l.Owner != me {
-		asked = true
 		for {
 			nl := *l
 			nl.TakeoverBy, nl.TakeoverAt = me, time.Now().UTC()
@@ -572,7 +585,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		}
 		fmt.Println("lease changed while restoring; restoring again")
 	}
-	asked = false // the lease is ours; its takeover request went with the old one
+	took = true // the lease is ours; there is nothing left to undo
 
 	// Fence the manifest. An owner that was taken over rather than released
 	// may still be inside a pass, holding the ETag of the manifest we just
@@ -622,19 +635,30 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	return d.cfg.startBB()
 }
 
-// withdraw clears our takeover request after giving up, so the owner goes
-// back to normal instead of waiting on us. It runs on its own context: the
+// withdraw undoes what a take that gave up left in the lease, so the owner
+// goes back to normal instead of waiting on us. A request the owner has not
+// answered is cleared. A lease the owner has already released to us is given
+// back to it, held, and its daemon resumes. It runs on its own context: the
 // usual way here is Ctrl-C, which cancelled the one take ran on.
 func (d *Daemon) withdraw(epoch int64) {
 	ctx, cancel := context.WithTimeout(context.Background(), leaseTimeout)
 	defer cancel()
+	me := d.cfg.Host
 	// The owner renews every few seconds, so the swap can lose a race or two.
 	for range 3 {
 		l, etag, err := d.getLease(ctx)
-		if err != nil || l.Epoch != epoch || l.TakeoverBy != d.cfg.Host {
+		if err != nil || l.Epoch != epoch {
 			return
 		}
-		l.TakeoverBy, l.TakeoverAt = "", time.Time{}
+		switch {
+		case l.State == stateHeld && l.TakeoverBy == me:
+			l.TakeoverBy, l.TakeoverAt = "", time.Time{}
+		case l.State == stateReleased && l.ReleasedTo == me && l.Owner != me:
+			l.State, l.ReleasedTo, l.ReturnedBy = stateHeld, "", me
+			fmt.Printf("gave the lease back to %s\n", l.Owner)
+		default:
+			return
+		}
 		if _, err := d.putLease(ctx, l, etag, false); !errors.Is(err, errPrecondition) {
 			return
 		}

@@ -21,6 +21,10 @@ type Lease struct {
 	TakeoverBy   string    `json:"takeover_by,omitempty"`
 	TakeoverAt   time.Time `json:"takeover_at,omitzero"`
 	ReleasedTo   string    `json:"released_to,omitempty"`
+	// ReturnedBy is set by the box a lease was released to when its take
+	// failed and it gave the lease back, held, to the owner. The owner's
+	// daemon then resumes; its next renewal clears the field.
+	ReturnedBy string `json:"returned_by,omitempty"`
 
 	// age is how long ago the bucket says this lease object was written,
 	// as of the read that produced it; -1 when unknown. Not stored.
