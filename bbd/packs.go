@@ -179,6 +179,22 @@ func (pw *PackWriter) AddBytes(raw []byte) (BlobRef, error) {
 	return pw.added(sha, int64(len(raw)), start, start+int64(len(pw.zbuf)))
 }
 
+// AddFrame appends a blob that is already a zstd frame, as fetched from
+// another pack, without decoding it. ref says what the frame holds.
+func (pw *PackWriter) AddFrame(ref BlobRef, frame []byte) (BlobRef, error) {
+	if kept, ok := pw.lookup(ref.SHA, ref.Size); ok {
+		return kept, nil
+	}
+	if err := pw.ensureOpen(); err != nil {
+		return BlobRef{}, err
+	}
+	start := pw.off
+	if _, err := pw.f.WriteAt(frame, start); err != nil {
+		return BlobRef{}, err
+	}
+	return pw.added(ref.SHA, ref.Size, start, start+int64(len(frame)))
+}
+
 // AddReader streams r through SHA-256 and zstd in a single pass, rolling back
 // the pack offset if the resulting hash is already present in known.
 func (pw *PackWriter) AddReader(r io.Reader) (BlobRef, error) {
@@ -283,6 +299,13 @@ func planSpans(refs []BlobRef) []rangeSpan {
 // onBlob(index, raw). onBlob may be called concurrently from up to workers
 // goroutines.
 func FetchBlobs(ctx context.Context, b *Bucket, refs []BlobRef, workers int, onBlob func(idx int, raw []byte) error) error {
+	return fetchFrames(ctx, b, refs, workers, func(idx int, _, raw []byte) error { return onBlob(idx, raw) })
+}
+
+// fetchFrames is FetchBlobs for a caller that copies blobs between packs: on
+// also gets the blob's zstd frame as the pack stores it. frame is valid only
+// during the call.
+func fetchFrames(ctx context.Context, b *Bucket, refs []BlobRef, workers int, on func(idx int, frame, raw []byte) error) error {
 	if len(refs) == 0 {
 		return nil
 	}
@@ -348,7 +371,7 @@ func FetchBlobs(ctx context.Context, b *Bucket, refs []BlobRef, workers int, onB
 						setErr(fmt.Errorf("hash mismatch for %s@%d", sp.pack, it.ref.Off))
 						return
 					}
-					if err := onBlob(it.idx, raw); err != nil {
+					if err := on(it.idx, zslice, raw); err != nil {
 						setErr(err)
 						return
 					}
@@ -610,14 +633,6 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		return false, nil
 	}
 
-	rawBlobs := make([][]byte, len(toMove))
-	if err := FetchBlobs(ctx, s.b, toMove, packWorkers, func(i int, raw []byte) error {
-		rawBlobs[i] = raw
-		return nil
-	}); err != nil {
-		return false, fmt.Errorf("compact fetch: %w", err)
-	}
-
 	seq := max(m.PackSeq, s.packSeq)
 	pw := newPackWriter(ctx, s.b, s.packNamer(epoch, &seq), filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
 		// A recipe chunk that encodes as before stays where it is, unless
@@ -634,13 +649,23 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 	})
 	defer pw.Abort()
 
+	// Every blob is a zstd frame of its own, so it moves as the bytes it
+	// already is: checked against its SHA-256 on the way, not compressed
+	// again, and written out as it arrives, so no more than the spans in
+	// flight are in memory however much the sparse packs hold.
 	remapped := make(map[string]BlobRef, len(toMove))
-	for i, raw := range rawBlobs {
-		ref, err := pw.AddBytes(raw)
+	var mu sync.Mutex
+	if err := fetchFrames(ctx, s.b, toMove, packWorkers, func(i int, frame, _ []byte) error {
+		mu.Lock()
+		defer mu.Unlock()
+		ref, err := pw.AddFrame(toMove[i], frame)
 		if err != nil {
-			return false, err
+			return err
 		}
 		remapped[toMove[i].SHA] = ref
+		return nil
+	}); err != nil {
+		return false, fmt.Errorf("compact: %w", err)
 	}
 	rewrite := func(r BlobRef) BlobRef {
 		if nr, ok := remapped[r.SHA]; ok {
