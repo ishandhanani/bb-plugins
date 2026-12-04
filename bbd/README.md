@@ -113,7 +113,6 @@ After=network-online.target
 ExecStart=%h/.local/bin/bbd run
 # bb runs with HOME=/home/ubuntu on both boxes; bbd must see the same home.
 Environment=HOME=/home/ubuntu
-Environment=BBD_HOST=workbox
 Restart=always
 RestartSec=10
 
@@ -123,6 +122,12 @@ WantedBy=default.target
 
 Then on the box with the real state: `bbd init`, and `systemctl --user
 enable --now bbd` on both boxes.
+
+The lease names a box by `BBD_HOST`, which defaults to the short hostname, so
+the two boxes must differ in it. If their hostnames are the same, set a
+different `BBD_HOST` on each box, both in the unit and in the shell that runs
+`bbd init` and `bbd take`: a box that uses one name in the service and
+another on the command line does not recognise its own lease.
 
 Also run `systemctl --user disable bb-app.service` on both boxes, so that
 only bbd starts bb-app. An enabled `bb-app.service` comes up at boot on the
