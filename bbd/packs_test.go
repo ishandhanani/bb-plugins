@@ -188,7 +188,7 @@ func TestPackDedupAndCoalescedRangeFetch(t *testing.T) {
 	b, ms := newTestBucket(t)
 	ctx := context.Background()
 
-	pw := newPackWriter(packKey(1, 1), t.TempDir(), nil)
+	pw := newPackWriter(ctx, b, func() string { return packKey(1, 1) }, t.TempDir(), nil)
 	r1, err := pw.AddBytes([]byte("hello world"))
 	if err != nil {
 		t.Fatal(err)
@@ -210,9 +210,9 @@ func TestPackDedupAndCoalescedRangeFetch(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	k, sz, err := pw.Finish(ctx, b)
-	if err != nil || k == "" || sz == 0 {
-		t.Fatalf("finish: k=%q sz=%d err=%v", k, sz, err)
+	packs, err := pw.Finish()
+	if err != nil || len(packs) != 1 || packs[0].Key != packKey(1, 1) || packs[0].Size == 0 {
+		t.Fatalf("finish: %+v err=%v", packs, err)
 	}
 
 	got := make([][]byte, 3)

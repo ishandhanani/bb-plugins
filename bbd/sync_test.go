@@ -761,3 +761,53 @@ func TestRecipeChunks(t *testing.T) {
 		t.Fatalf("restored bb.db differs: %s vs %s", a, bsum)
 	}
 }
+
+// A pass with more to send than one pack may hold writes several packs, each
+// its own PUT. All of them must be in the manifest and restore from it.
+func TestPassSplitsIntoSeveralPacks(t *testing.T) {
+	defer func(n int64) { packMaxBytes = n }(packMaxBytes)
+	packMaxBytes = 64 << 10
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA) // 480 KB that does not compress
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(m.PackSizes) < 4 || m.PackSeq != int64(len(m.PackSizes)) {
+		t.Fatalf("%d packs, pack_seq %d; want several, numbered in order", len(m.PackSizes), m.PackSeq)
+	}
+	ms.mu.Lock()
+	for key, size := range m.PackSizes {
+		o, ok := ms.objs["bbd/"+key]
+		if !ok || int64(len(o.data)) != size {
+			t.Errorf("%s: manifest says %d bytes, bucket has %d (present %v)", key, size, len(o.data), ok)
+		}
+		// One block past the limit at most: a pack closes after the blob that fills it.
+		if size > packMaxBytes+bbBlockSize+1024 {
+			t.Errorf("%s is %d bytes, over the %d limit", key, size, packMaxBytes)
+		}
+	}
+	ms.mu.Unlock()
+
+	syB := newSyncer(homeB, t.TempDir(), b, slog.Default())
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syB.Apply(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	var want, got int
+	w.QueryRow(`SELECT count(*) FROM blobs`).Scan(&want)
+	chk, err := openSQLite(filepath.Join(homeB, ".bb", "bb.db"), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer chk.Close()
+	if err := chk.QueryRow(`SELECT count(*) FROM blobs`).Scan(&got); err != nil || got != want {
+		t.Fatalf("restored %d rows (%v), want %d", got, err, want)
+	}
+}

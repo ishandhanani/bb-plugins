@@ -36,29 +36,47 @@ func packKey(epoch, seq int64) string {
 	return fmt.Sprintf("packs/e%d-%06d.pack", epoch, seq)
 }
 
-// PackWriter batches all new/changed blocks, files, and segments from one
-// upload pass into a single immutable pack file, deduplicating against any
-// content hash already live in the bucket.
+// packMaxBytes is the size at which a pack is closed and uploaded. A pass
+// with more than that to send writes several packs. One PutObject is capped
+// at 5 GiB by R2 and S3 and restarts from byte 0 when it fails, and a first
+// upload of a real ~/.bb is gigabytes; this bounds both what one request
+// carries and what a failed one has to send again.
+var packMaxBytes int64 = 256 << 20
+
+// packObj is one pack object a PackWriter uploaded.
+type packObj struct {
+	Key  string
+	Size int64
+}
+
+// PackWriter batches the new and changed blocks, files, and segments of one
+// upload pass into immutable pack objects, deduplicating against any content
+// hash already live in the bucket. A pack is uploaded when it reaches
+// packMaxBytes and the next one is started; Finish uploads the last.
 type PackWriter struct {
-	key    string
-	tmpDir string
+	ctx     context.Context
+	b       *Bucket
+	nextKey func() string // names the next pack, at its first blob
+	tmpDir  string
 	// known indexes the blobs already in the bucket, by SHA-256. It comes
-	// from loadKnown on first use and then also holds what this pack adds.
+	// from loadKnown on first use and then also holds what this pass adds.
 	known     map[string]BlobRef
 	loadKnown func() map[string]BlobRef
+
+	key       string // of the pack being written
 	f         *os.File
-	tmp       string
 	off       int64
+	done      []packObj
 	blockEnc  *zstd.Encoder
 	streamEnc *zstd.Encoder
 	zbuf      []byte
-	added     int
 }
 
-// newPackWriter starts a pack. loadKnown, when not nil, returns the blobs
-// already in the bucket to deduplicate against.
-func newPackWriter(key, tmpDir string, loadKnown func() map[string]BlobRef) *PackWriter {
-	return &PackWriter{key: key, tmpDir: tmpDir, loadKnown: loadKnown}
+// newPackWriter prepares a writer; nothing is created until the first blob
+// that is not already in the bucket. loadKnown, when not nil, returns the
+// blobs to deduplicate against.
+func newPackWriter(ctx context.Context, b *Bucket, nextKey func() string, tmpDir string, loadKnown func() map[string]BlobRef) *PackWriter {
+	return &PackWriter{ctx: ctx, b: b, nextKey: nextKey, tmpDir: tmpDir, loadKnown: loadKnown}
 }
 
 func (pw *PackWriter) lookup(sha string, size int64) (BlobRef, bool) {
@@ -78,6 +96,15 @@ func (pw *PackWriter) ensureOpen() error {
 	if pw.f != nil {
 		return nil
 	}
+	if pw.blockEnc == nil {
+		var err error
+		if pw.blockEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1)); err != nil {
+			return err
+		}
+		if pw.streamEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1)); err != nil {
+			return err
+		}
+	}
 	if err := os.MkdirAll(pw.tmpDir, 0o700); err != nil {
 		return err
 	}
@@ -85,21 +112,52 @@ func (pw *PackWriter) ensureOpen() error {
 	if err != nil {
 		return err
 	}
-	benc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		f.Close()
-		os.Remove(f.Name())
-		return err
-	}
-	senc, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
-	if err != nil {
-		benc.Close()
-		f.Close()
-		os.Remove(f.Name())
-		return err
-	}
-	pw.f, pw.tmp, pw.blockEnc, pw.streamEnc = f, f.Name(), benc, senc
+	pw.f, pw.off, pw.key = f, 0, ""
 	return nil
+}
+
+// seal uploads the open pack, if it holds anything, and closes it.
+func (pw *PackWriter) seal() error {
+	if pw.f == nil {
+		return nil
+	}
+	defer pw.closeFile()
+	if pw.off == 0 {
+		return nil
+	}
+	if _, err := pw.f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := pw.b.Put(pw.ctx, pw.key, pw.f, pw.off, "", false); err != nil {
+		return fmt.Errorf("upload %s: %w", pw.key, err)
+	}
+	pw.done = append(pw.done, packObj{pw.key, pw.off})
+	return nil
+}
+
+func (pw *PackWriter) closeFile() {
+	if pw.f != nil {
+		pw.f.Close()
+		os.Remove(pw.f.Name())
+		pw.f = nil
+	}
+}
+
+// added records a blob written at [start, end) of the open pack and uploads
+// the pack once it is full.
+func (pw *PackWriter) added(sha string, size, start, end int64) (BlobRef, error) {
+	if pw.key == "" {
+		// Named on its first blob, so a pass that only meets content the
+		// bucket already has uses up no pack name.
+		pw.key = pw.nextKey()
+	}
+	ref := BlobRef{SHA: sha, Size: size, Pack: pw.key, Off: start, ZLen: end - start}
+	pw.known[sha] = ref
+	pw.off = end
+	if pw.off >= packMaxBytes {
+		return ref, pw.seal()
+	}
+	return ref, nil
 }
 
 // AddBytes deduplicates raw by SHA-256 and, if new, appends a zstd frame to
@@ -115,17 +173,10 @@ func (pw *PackWriter) AddBytes(raw []byte) (BlobRef, error) {
 	}
 	pw.zbuf = pw.blockEnc.EncodeAll(raw, pw.zbuf[:0])
 	start := pw.off
-	if _, err := pw.f.Seek(start, io.SeekStart); err != nil {
+	if _, err := pw.f.WriteAt(pw.zbuf, start); err != nil {
 		return BlobRef{}, err
 	}
-	if _, err := pw.f.Write(pw.zbuf); err != nil {
-		return BlobRef{}, err
-	}
-	pw.off += int64(len(pw.zbuf))
-	pw.added++
-	ref := BlobRef{SHA: sha, Size: int64(len(raw)), Pack: pw.key, Off: start, ZLen: int64(len(pw.zbuf))}
-	pw.known[sha] = ref
-	return ref, nil
+	return pw.added(sha, int64(len(raw)), start, start+int64(len(pw.zbuf)))
 }
 
 // AddReader streams r through SHA-256 and zstd in a single pass, rolling back
@@ -145,13 +196,11 @@ func (pw *PackWriter) AddReader(r io.Reader) (BlobRef, error) {
 		err = cerr
 	}
 	if err != nil {
-		pw.f.Seek(start, io.SeekStart)
 		pw.f.Truncate(start)
 		return BlobRef{}, err
 	}
 	sha := hex.EncodeToString(h.Sum(nil))
 	if ref, ok := pw.lookup(sha, n); ok {
-		pw.f.Seek(start, io.SeekStart)
 		pw.f.Truncate(start)
 		return ref, nil
 	}
@@ -159,27 +208,17 @@ func (pw *PackWriter) AddReader(r io.Reader) (BlobRef, error) {
 	if err != nil {
 		return BlobRef{}, err
 	}
-	pw.off = end
-	pw.added++
-	ref := BlobRef{SHA: sha, Size: n, Pack: pw.key, Off: start, ZLen: end - start}
-	pw.known[sha] = ref
-	return ref, nil
+	return pw.added(sha, n, start, end)
 }
 
-// Finish uploads the pack to b if any bytes were written and cleans up the
-// temporary file.
-func (pw *PackWriter) Finish(ctx context.Context, b *Bucket) (string, int64, error) {
+// Finish uploads the open pack if any bytes were written to it and returns
+// every pack this writer uploaded, in order.
+func (pw *PackWriter) Finish() ([]packObj, error) {
 	defer pw.Abort()
-	if pw.f == nil || pw.off == 0 {
-		return "", 0, nil
+	if err := pw.seal(); err != nil {
+		return nil, err
 	}
-	if _, err := pw.f.Seek(0, io.SeekStart); err != nil {
-		return "", 0, err
-	}
-	if _, err := b.Put(ctx, pw.key, pw.f, pw.off, "", false); err != nil {
-		return "", 0, fmt.Errorf("upload %s: %w", pw.key, err)
-	}
-	return pw.key, pw.off, nil
+	return pw.done, nil
 }
 
 func (pw *PackWriter) Abort() {
@@ -191,14 +230,7 @@ func (pw *PackWriter) Abort() {
 		pw.streamEnc.Close()
 		pw.streamEnc = nil
 	}
-	if pw.f != nil {
-		pw.f.Close()
-		pw.f = nil
-	}
-	if pw.tmp != "" {
-		os.Remove(pw.tmp)
-		pw.tmp = ""
-	}
+	pw.closeFile()
 }
 
 type fetchReq struct {
@@ -586,9 +618,8 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		return false, fmt.Errorf("compact fetch: %w", err)
 	}
 
-	seq := max(m.PackSeq, s.packSeq) + 1
-	pk := packKey(epoch, seq)
-	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
+	seq := max(m.PackSeq, s.packSeq)
+	pw := newPackWriter(ctx, s.b, s.packNamer(epoch, &seq), filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
 		// A recipe chunk that encodes as before stays where it is, unless
 		// its pack is one of those being emptied.
 		stay := map[string]BlobRef{}
@@ -662,10 +693,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		next.BBDB = &BBDBManifest{FileSize: nr.FileSize, Recipe: chunks, Packs: recipePacks(nr)}
 	}
 
-	if pw.off > 0 {
-		s.packSeq = seq
-	}
-	uploadedKey, uploadedSize, err := pw.Finish(ctx, s.b)
+	packs, err := pw.Finish()
 	if err != nil {
 		return false, err
 	}
@@ -679,8 +707,10 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 			next.PackSizes[p] = sz
 		}
 	}
-	if uploadedKey != "" {
-		next.PackSizes[uploadedKey] = uploadedSize
+	var uploaded int64
+	for _, p := range packs {
+		next.PackSizes[p.Key] = p.Size
+		uploaded += p.Size
 	}
 
 	ne, err := s.b.PutJSON(ctx, manifestKey, &next, *etag, false)
@@ -692,6 +722,6 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		// Only now does the bucket hold the pack the remapped recipe names.
 		s.bbRecipe = nr
 	}
-	s.log.Info("compacted packs", "repacked", len(sparse), "new_pack", uploadedKey, "bytes", uploadedSize)
+	s.log.Info("compacted packs", "repacked", len(sparse), "new_packs", len(packs), "bytes", uploaded)
 	return true, nil
 }

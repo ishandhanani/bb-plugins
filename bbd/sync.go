@@ -219,10 +219,8 @@ type Syncer struct {
 	// the final pass before a release.
 	failed []string
 
-	// packSeq is the highest pack sequence this process has tried to upload.
-	// A pass that failed after its pack PUT (or whose manifest PUT landed
-	// with the response lost) leaves an object under that key, so the next
-	// attempt takes a new one instead of overwriting it.
+	// packSeq is the highest pack sequence this process has handed out;
+	// see packNamer.
 	packSeq int64
 }
 
@@ -459,12 +457,11 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	if remote.Files == nil {
 		remote.Files = map[string]Entry{}
 	}
-	seq := max(remote.PackSeq, s.packSeq) + 1
-	pk := packKey(epoch, seq)
+	seq := max(remote.PackSeq, s.packSeq)
 	// The index of every live blob is built on the first Add, so a pass
 	// that finds nothing to pack does not build it. By then syncBBDB has
 	// loaded the committed recipe if it was not in memory.
-	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
+	pw := newPackWriter(ctx, s.b, s.packNamer(epoch, &seq), filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
 		return collectKnownBlobs(remote, s.bbRecipe)
 	})
 	defer pw.Abort()
@@ -559,10 +556,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		return 0, err
 	}
 
-	if pw.off > 0 {
-		s.packSeq = seq
-	}
-	uploadedKey, uploadedSize, err := pw.Finish(ctx, s.b)
+	packs, err := pw.Finish()
 	if err != nil {
 		return 0, err
 	}
@@ -570,15 +564,12 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	m := &Manifest{
 		Version:    manifestVersion,
 		Epoch:      epoch,
-		PackSeq:    remote.PackSeq,
+		PackSeq:    seq,
 		UploadedAt: time.Now().UTC(),
 		BBDB:       bbManifest,
 		FileChunks: fileChunks,
 		Files:      next,
 		PrevPacks:  remote.PrevPacks,
-	}
-	if uploadedKey != "" {
-		m.PackSeq = seq
 	}
 	// On the first upload of a new epoch, rotate PrevPacks to the prior
 	// tenure's directly referenced packs so one full fallback tenure stays
@@ -593,8 +584,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			m.PackSizes[p] = sz
 		}
 	}
-	if uploadedKey != "" {
-		m.PackSizes[uploadedKey] = uploadedSize
+	var uploaded int64
+	for _, p := range packs {
+		m.PackSizes[p.Key] = p.Size
+		uploaded += p.Size
 	}
 
 	ne, err := s.b.PutJSON(ctx, manifestKey, m, *etag, *etag == "")
@@ -606,8 +599,21 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		s.bbRecipe, s.bbFP, s.bbFast = bbNext.recipe, bbNext.fp, bbNext.fast
 	}
 	s.commitStaged()
-	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "pack", uploadedKey, "pack_bytes", uploadedSize)
+	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "packs", len(packs), "pack_bytes", uploaded)
 	return bbDirty + changedFiles + deleted, nil
+}
+
+// packNamer returns the function a PackWriter calls for each pack it opens.
+// Every pack gets the sequence number after *seq, which starts at the highest
+// one the manifest or this process has used. A pass that failed after a pack
+// PUT (or whose manifest PUT landed with the response lost) leaves an object
+// under its key, so no key is ever handed out twice.
+func (s *Syncer) packNamer(epoch int64, seq *int64) func() string {
+	return func() string {
+		*seq++
+		s.packSeq = *seq
+		return packKey(epoch, *seq)
+	}
 }
 
 // commitStaged makes the pass's cache entries real. Call it only when the

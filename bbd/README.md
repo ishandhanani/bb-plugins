@@ -25,7 +25,7 @@ can never both win a write.
 The owner's daemon:
 
 - keeps `bb-app.service` running and renews the lease every 10 s;
-- every 60 s (`BBD_UPLOAD_EVERY`) uploads a single immutable pack
+- every 60 s (`BBD_UPLOAD_EVERY`) uploads an immutable pack
   (`packs/e<epoch>-<seq>.pack`) containing only what changed since the last
   pass: dirty 64 KB blocks of `~/.bb/bb.db`, changed files under `~/.bb`
   (minus logs, runtime, worktrees, bin, locks and per-box json), and
@@ -58,9 +58,11 @@ Whether the owner has gone silent is judged from the age the bucket reports for 
 ### Content-addressed packs, bb.db, and sessions
 
 Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>.pack`)
-deduplicated by SHA-256 across all live blobs. Each upload pass writes at most
-one pack object plus `manifest.json` (two R2 PUTs). Restores coalesce nearby
-blobs per pack and fetch them in parallel with HTTP `Range` requests.
+deduplicated by SHA-256 across all live blobs. Each upload pass writes one
+pack object plus `manifest.json` (two R2 PUTs). A pack is closed at 256 MB, so
+a pass with more than that to send, such as the first one, writes several
+packs, each its own PUT. Restores coalesce nearby blobs per pack and fetch
+them in parallel with HTTP `Range` requests.
 
 `manifest.json` is only the root of a snapshot: the epoch, the live packs, the ref of the `bb.db` recipe, and the refs of 256 file-table chunks. The table itself (one entry per mirrored file or session) is stored as those chunks inside the packs. A file's chunk depends on its path alone, so a pass uploads the chunks whose entries changed and leaves the rest. With the 88,000 files of a real `~/.bb` the table is 40 MB as one JSON object; as chunks, a pass that changes one file uploads a 46 KB `manifest.json` and a 29 KB pack.
 
