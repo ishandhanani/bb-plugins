@@ -14,7 +14,7 @@ driver and zstd-compressed content-addressed packfiles in R2.
 | `bbd run` | The daemon (a systemd user service on each box). |
 | `bbd take [--force]` | Run on the box you want to use. |
 | `bbd status` | Owner, epoch, last renew, bb version, last upload, packs, this box. |
-| `bbd init` | Once, on the box with the real state, while the bucket is empty. |
+| `bbd init` | Once, on the box with the real state. Refused when a lease exists. |
 
 ## How it works
 
@@ -98,7 +98,8 @@ You need, before anything runs:
    value) and `endpoint` (`https://<account>.r2.cloudflarestorage.com`).
 3. **A 1Password service-account token on each box** that can read that
    item, at `~/.config/op/ssh-agent-token`. bbd reads the credentials with
-   `op read` at startup and never writes them to disk.
+   `op read` at startup and never writes them to disk. (Without 1Password:
+   see `BBD_S3_*` under Settings.)
 4. **The same home path on both boxes,** because bb and the agents store
    absolute paths. A box whose user differs bind-mounts its home there.
 5. **The same bb-app version on both boxes;** `take` refuses otherwise.
@@ -146,6 +147,14 @@ Settings (environment, defaults in brackets): `BBD_HOME` [$HOME],
 `BBD_OP_TOKEN_FILE` [~/.config/op/ssh-agent-token]. Timers: `BBD_RENEW`
 [10s], `BBD_POLL` [30s], `BBD_UPLOAD_EVERY` [1m], `BBD_TAKE_WAIT` [2m],
 `BBD_STALE` [2m]. `BBD_DEBUG=1` for verbose logs.
+
+When `BBD_S3_ACCESS_KEY_ID`, `BBD_S3_SECRET_ACCESS_KEY` and `BBD_S3_ENDPOINT`
+are all set, bbd uses them as the credentials and does not call `op`. The e2e
+scripts run this way; so can a box without 1Password.
+
+`bbd init` only checks that no lease exists. It does not require an empty
+bucket: if an earlier run left a `manifest.json` under the prefix, init
+uploads what differs from it and then creates the lease.
 
 ## Build and test
 

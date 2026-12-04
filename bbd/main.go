@@ -88,7 +88,7 @@ const usage = `usage: bbd <command>
   run              daemon: own bb while holding the lease, else keep it stopped
   take [--force]   move bb to this box
   status           show the lease and this box's state
-  init             first upload from the box with the real state (empty bucket only)
+  init             first upload from the box with the real state (refused once a lease exists)
 `
 
 // parseArgs checks the command line before anything else runs, so a typo
