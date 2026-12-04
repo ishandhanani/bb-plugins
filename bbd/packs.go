@@ -493,8 +493,11 @@ func collectKnownBlobs(m *Manifest, recipe *BlockRecipe) map[string]BlobRef {
 	return known
 }
 
-// prunePacks deletes unreferenced packs under packs/ older than minAge.
-func prunePacks(ctx context.Context, b *Bucket, m *Manifest, minAge time.Duration) (int, error) {
+// prunePacks deletes packs under packs/ that m does not reference and that
+// are older than minAge. m must be the manifest the bucket holds now. epoch
+// is the caller's tenure: a pack from a later one belongs to an owner that
+// took over since, whose manifest the caller has not seen, and is left alone.
+func prunePacks(ctx context.Context, b *Bucket, m *Manifest, epoch int64, minAge time.Duration) (int, error) {
 	objs, err := b.ListObjects(ctx, "packs/")
 	if err != nil {
 		return 0, err
@@ -504,6 +507,10 @@ func prunePacks(ctx context.Context, b *Bucket, m *Manifest, minAge time.Duratio
 	deleted := 0
 	for _, o := range objs {
 		if live[o.Key] {
+			continue
+		}
+		var e, seq int64
+		if n, _ := fmt.Sscanf(o.Key, "packs/e%d-%d.pack", &e, &seq); n == 2 && e > epoch {
 			continue
 		}
 		if minAge > 0 && !o.LastModified.IsZero() && o.LastModified.After(cutoff) {

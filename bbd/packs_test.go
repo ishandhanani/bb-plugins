@@ -542,12 +542,16 @@ func TestPackGCAndPrevPacksProtection(t *testing.T) {
 			".bb/a": {Blob: &BlobRef{Pack: "packs/e2-000002.pack"}},
 		},
 	}
-	deleted, err := prunePacks(ctx, b, m, 0)
+	putPack("packs/e3-000001.pack") // from an owner that took over after us
+	deleted, err := prunePacks(ctx, b, m, 2, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if deleted != 1 {
 		t.Fatalf("expected 1 orphan deleted, got %d", deleted)
+	}
+	if _, ok := ms.objs["bbd/packs/e3-000001.pack"]; !ok {
+		t.Errorf("a pack from a later epoch must be left alone")
 	}
 	if _, ok := ms.objs["bbd/packs/e1-000001.pack"]; !ok {
 		t.Errorf("PrevPacks entry must be protected")
@@ -602,7 +606,7 @@ func TestPackCompaction(t *testing.T) {
 	if len(m.PackSizes) != 1 {
 		t.Fatalf("expected 1 compacted pack, got %v", m.PackSizes)
 	}
-	if deleted, err := prunePacks(ctx, b, m, 0); err != nil || deleted != 2 {
+	if deleted, err := prunePacks(ctx, b, m, 1, 0); err != nil || deleted != 2 {
 		t.Fatalf("expected 2 old sparse packs pruned, got deleted=%d err=%v", deleted, err)
 	}
 	// The file table's chunks were in the packs that are gone now, so what

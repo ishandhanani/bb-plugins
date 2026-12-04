@@ -207,6 +207,15 @@ func (d *Daemon) maintainPacks(ctx context.Context) {
 	}
 	epoch := d.lease.Epoch
 	d.keepLease(ctx, actOwn, func(ctx context.Context) error {
+		// Pruning deletes every pack d.manifest does not name. If anything
+		// has written manifest.json since we read or wrote it (an owner
+		// that was replaced can still land one write), ours is out of date
+		// and the packs it lacks are live.
+		var cur Manifest
+		if etag, err := d.b.GetJSON(ctx, manifestKey, &cur); err != nil || etag != d.metag {
+			d.manifest = nil
+			return nil
+		}
 		if _, err := d.sy.compactPacks(ctx, d.manifest, &d.metag, epoch, d.sy.bbRecipe); err != nil {
 			d.log.Warn("compact packs", "err", err)
 			if errors.Is(err, errPrecondition) {
@@ -214,7 +223,7 @@ func (d *Daemon) maintainPacks(ctx context.Context) {
 				return nil
 			}
 		}
-		if n, err := prunePacks(ctx, d.b, d.manifest, 5*time.Minute); err != nil {
+		if n, err := prunePacks(ctx, d.b, d.manifest, epoch, 5*time.Minute); err != nil {
 			d.log.Warn("prune packs", "err", err)
 		} else if n > 0 {
 			d.log.Info("pruned packs", "deleted", n)
@@ -543,13 +552,10 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		return err
 	}
 	fmt.Println("took lease, epoch", nl.Epoch)
-	if err := d.cfg.startBB(); err != nil {
-		return err
-	}
-	if _, err := prunePacks(ctx, d.b, d.manifest, 5*time.Minute); err != nil {
-		d.log.Warn("prune packs", "err", err)
-	}
-	return nil
+	// No pruning here: the manifest in hand was read before the restore,
+	// and an owner that was taken over rather than released may have
+	// published since. The daemon prunes with the manifest it holds.
+	return d.cfg.startBB()
 }
 
 // withdraw clears our takeover request after giving up, so the owner goes

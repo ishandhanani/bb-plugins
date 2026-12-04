@@ -523,3 +523,50 @@ func TestTakeIgnoresClockSkew(t *testing.T) {
 		}
 	})
 }
+
+// Pruning deletes what the manifest in hand does not name, so it must not
+// run on a manifest that is behind the bucket's: an owner that was replaced
+// can still land one manifest write, and its packs are then live.
+func TestPruneNeedsTheCurrentManifest(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	if err := a.loadManifest(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Someone else publishes a manifest that names one more pack, long ago
+	// enough that the pack's age no longer protects it.
+	extra := "packs/e1-000099.pack"
+	if _, err := b.Put(ctx, extra, strings.NewReader("blob"), 4, "", false); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	o := ms.objs["bbd/"+extra]
+	o.mod = time.Now().Add(-time.Hour).UTC()
+	ms.objs["bbd/"+extra] = o
+	ms.mu.Unlock()
+	theirs := *a.manifest
+	theirs.PackSizes = map[string]int64{extra: 4}
+	theirs.PrevPacks = []string{extra}
+	if _, err := b.PutJSON(ctx, manifestKey, &theirs, a.metag, false); err != nil {
+		t.Fatal(err)
+	}
+	exists := func() bool {
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		_, ok := ms.objs["bbd/"+extra]
+		return ok
+	}
+
+	a.maintainPacks(ctx)
+	if !exists() {
+		t.Fatal("maintenance pruned a pack the bucket's manifest names")
+	}
+	if err := newTestBox(t, b, "b").Take(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	if !exists() {
+		t.Fatal("take pruned with the manifest it read before restoring")
+	}
+}
