@@ -633,7 +633,7 @@ func TestIdlePassWritesNothing(t *testing.T) {
 func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	defer func(d time.Duration) { cacheSaveEvery = d }(cacheSaveEvery)
 	cacheSaveEvery = time.Hour
-	b, _ := newTestBucket(t)
+	b, ms := newTestBucket(t)
 	ctx := context.Background()
 	home, state := t.TempDir(), t.TempDir()
 	w := seedBBDB(t, home)
@@ -674,10 +674,23 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// A second prompt goes out as a delta, well inside cacheSaveEvery.
+	// A second prompt goes out as a delta, well inside cacheSaveEvery. The
+	// state dir is copied as it is while the manifest PUT is in flight.
 	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('second', 'sess-d')`)
 	exec(`UPDATE sessions SET last_activity_at = 2 WHERE id = 'sess-d'`)
+	crashed := t.TempDir()
+	ms.onPut = func(key string) (int, bool) {
+		if key == "bbd/"+manifestKey {
+			for _, name := range []string{"cache.json", "devin.json"} {
+				if data, err := os.ReadFile(filepath.Join(state, name)); err == nil {
+					os.WriteFile(filepath.Join(crashed, name), data, 0o600)
+				}
+			}
+		}
+		return 0, true
+	}
 	upload()
+	ms.onPut = nil
 	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
 		t.Fatalf("session chain has %d segments, want a full one and a delta", n)
 	}
@@ -688,14 +701,20 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	}
 
 	// The owner dies here. A later take on this box knows what is on disk.
-	back := newSyncer(home, state, b, slog.Default())
-	if err := back.ApplyFiles(ctx, m); err != nil {
-		t.Fatal(err)
+	takeBack := func(state, when string) {
+		t.Helper()
+		if err := newSyncer(home, state, b, slog.Default()).ApplyFiles(ctx, m); err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := dv.QueryRow(`SELECT count(*) FROM prompt_history WHERE session_id = 'sess-d'`).Scan(&n); err != nil || n != 2 {
+			t.Fatalf("owner died %s: prompt_history has %d rows after the take-back (%v), want 2: a delta was applied twice", when, n, err)
+		}
 	}
-	var n int
-	if err := dv.QueryRow(`SELECT count(*) FROM prompt_history WHERE session_id = 'sess-d'`).Scan(&n); err != nil || n != 2 {
-		t.Fatalf("prompt_history has %d rows after the take-back (%v), want 2: a delta was applied twice", n, err)
-	}
+	takeBack(state, "after the pass")
+	// Or it died earlier, with the manifest written and the cache not yet:
+	// what the disk held while that PUT was in flight.
+	takeBack(crashed, "between the manifest write and the cache write")
 }
 
 // The file table is stored as chunks in the packs; manifest.json only names

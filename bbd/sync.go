@@ -190,6 +190,9 @@ type cacheEnt struct {
 	SHA     string             `json:"sha"`
 	Applied []string           `json:"applied,omitempty"` // applied segment SHAs for devin
 	DevinWM map[string]tableWM `json:"devin_wm,omitempty"`
+	// Pending is the chain a manifest write in flight gives a Devin
+	// session; see notePending.
+	Pending []string `json:"pending,omitempty"`
 }
 
 // Syncer mirrors bb.db (as 64 KB content-addressed blocks), ~/.bb, and
@@ -700,6 +703,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		uploaded += p.Size
 	}
 
+	s.notePending()
 	ne, err := s.b.PutJSON(ctx, manifestKey, m, *etag, *etag == "")
 	if err != nil {
 		return 0, fmt.Errorf("write manifest: %w", err)
@@ -734,6 +738,28 @@ func (s *Syncer) packNamer(epoch int64, seq *int64) func() string {
 		*seq++
 		s.packSeq = *seq
 		return taggedPackKey(epoch, *seq, s.packTag)
+	}
+}
+
+// notePending writes down, before the manifest PUT, the chain that PUT gives
+// each Devin session this pass exported. The chain a box holds is saved
+// right after the PUT, but a crash can fall between the two. Restore would
+// then find the manifest one delta ahead of the disk and apply that delta to
+// rows this box wrote itself. With the intent on disk first, restore counts
+// a chain the manifest carries as held when it is either the saved one or
+// the pending one; if the PUT never landed, the pending chain matches
+// nothing and is ignored.
+func (s *Syncer) notePending() {
+	noted := false
+	for rel, st := range s.staged {
+		if len(st.Applied) > 0 {
+			ce := s.cache[rel]
+			ce.Pending = st.Applied
+			s.cache[rel], noted = ce, true
+		}
+	}
+	if noted {
+		s.saveDevin()
 	}
 }
 
@@ -1114,7 +1140,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 
 		case kindDevin:
 			c := s.cache[p]
-			matched := prefixSegMatch(e.Segments, c.Applied)
+			matched := max(prefixSegMatch(e.Segments, c.Applied), prefixSegMatch(e.Segments, c.Pending))
 			if matched == len(e.Segments) && matched > 0 {
 				continue
 			}
