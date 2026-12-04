@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createRunState, dispatch, pinForDrop, projectColumn } from "../engine.ts";
 import type { FactoryConfig, FactoryEffect, PrSnapshot } from "../graph.ts";
-import { BABYSIT_ONLY, WORKFLOWS, isBabysitOnly, isLocalReason, manualFixRefusal, noProjectReason, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
+import { BABYSIT_ONLY, MAX_CHECKS, WORKFLOWS, isBabysitOnly, isLocalReason, manualFixRefusal, noProjectReason, type BabysitNodeOutput, type FixPublishOutput, type FixWorkOutput, type ReviewNodeOutput, type SyncNodeOutput } from "../workflows.ts";
 
 const CONFIG: FactoryConfig = {
   maxRounds: 6,
@@ -112,6 +112,7 @@ describe("author_loop workflow", () => {
     const chk2 = s6.effects.find((e) => e.type === "start_node")!.nodeRun;
     assert.equal(chk2.nodeId, "fix_check");
     assert.equal(chk2.params.checkAttempt, 2);
+    assert.deepEqual(chk2.params.recheck, { rejections: [{ commit: "local_1", reason: "missing test" }], checkedHead: null });
 
     const s7 = dispatch(WORKFLOWS, s6.state, { type: "node_completed", nodeRunId: chk2.id, output: { rejected: [], worktree: "/wt" } }, pr, CONFIG, t + 6000);
     const pub1 = s7.effects.find((e) => e.type === "start_node")!.nodeRun;
@@ -226,15 +227,34 @@ describe("author_loop workflow", () => {
     assert.ok(restarted && restarted.nodeRun.nodeId === "fix_work" && restarted.nodeRun.params.trigger === "human");
   });
 
-  it("sends card to needs_you after 2nd check rejection and on unresolved ASK items", () => {
+  it("revises again while the recheck raises only new objections, and stops on a repeat or at the cap", () => {
     const t = 4_000_000;
     const pr = makePr();
-    const s0 = createRunState(WORKFLOWS, "author_loop", pr, CONFIG, t, { entry: "fix_check", params: { run: 1, kind: "fix", trigger: "round:1", checkAttempt: 2 } });
-    const chk = Object.values(s0.state.active)[0];
-    const s1 = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: chk.id, output: { rejected: [{ commit: "abc1234567", reason: "still broken" }], worktree: "/wt" } }, pr, CONFIG, t + 100);
+    const atCheck = (attempt: number) => {
+      const s = createRunState(WORKFLOWS, "author_loop", pr, CONFIG, t, { entry: "fix_check", params: { run: 1, kind: "fix", trigger: "round:1", checkAttempt: attempt } });
+      return { state: s.state, chk: Object.values(s.state.active)[0] };
+    };
+
+    // A recheck that finds something new in a changed commit goes back to the agent, with what it read.
+    const a = atCheck(2);
+    const next = dispatch(WORKFLOWS, a.state, { type: "node_completed", nodeRunId: a.chk.id, output: { rejected: [{ commit: "def", reason: "new test is vacuous", repeat: false }], worktree: "/wt", head: "local_3" } }, pr, CONFIG, t + 100);
+    const rev = next.effects.find((e) => e.type === "start_node")!.nodeRun;
+    assert.equal(rev.nodeId, "fix_revise");
+    assert.equal(rev.params.checkAttempt, 3);
+    assert.equal(rev.params.checkedHead, "local_3");
+
+    // A repeated objection is a disagreement only the author settles.
+    const b = atCheck(2);
+    const s1 = dispatch(WORKFLOWS, b.state, { type: "node_completed", nodeRunId: b.chk.id, output: { rejected: [{ commit: "abc1234567", reason: "still broken", repeat: true }, { commit: "fff", reason: "new" }], worktree: "/wt" } }, pr, CONFIG, t + 100);
     assert.equal(s1.state.currentNode, "needs_you");
-    assert.match(s1.state.needsYou ?? "", /rejected 1 commit twice/);
+    assert.match(s1.state.needsYou ?? "", /still disagree on 1 commit,.*abc1234567 still broken/);
     assert.ok(s1.effects.some((e) => e.type === "notify" && e.event === "needs_you"));
+
+    // The cap is a backstop for a check that keeps finding new things.
+    const c = atCheck(MAX_CHECKS);
+    const s2 = dispatch(WORKFLOWS, c.state, { type: "node_completed", nodeRunId: c.chk.id, output: { rejected: [{ commit: "abc", reason: "another" }], worktree: "/wt" } }, pr, CONFIG, t + 100);
+    assert.equal(s2.state.currentNode, "needs_you");
+    assert.match(s2.state.needsYou ?? "", new RegExp(`after ${MAX_CHECKS} checks`));
 
     // Unresolved ASK items at ready_gate -> needs_you instead of babysit
     const prAsk = makePr({ unresolvedAsks: 2, hasDeslopRun: true, fullRoundCount: 2, lastFullRoundHead: pr.headSha });

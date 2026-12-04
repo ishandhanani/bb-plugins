@@ -66,7 +66,7 @@ export function stageLabel(stage: BoardStage, lane: BoardLane): string {
 
 /** What a column means in a lane, for its tooltip and its empty state. */
 export function stageHint(stage: BoardStage, lane: BoardLane): string {
-  if (lane === "mine" && stage === "human_review") return "Only you can unblock these: a question from the author's agent, a commit the check rejected twice, or a job that stopped";
+  if (lane === "mine" && stage === "human_review") return "Only you can unblock these: a question from the author's agent, a commit the check and the agent still disagree on, or a job that stopped";
   if (lane === "mine" && stage === "babysit") return "Reviewed at the current head, nothing above a nit open. CI is babysat; request reviewers when you want. A new push, or a reviewer's comments, sends it back through the loop. A card you drag here yourself is CI only: reviewers are answered, and no AI review runs until you drag it out";
   return BOARD_STAGE_HINT[stage];
 }

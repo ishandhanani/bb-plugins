@@ -3,7 +3,8 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { ANALYST_CI_RULE, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
+import { parseCheckReply } from "../../factory-spec.ts";
+import { ANALYST_CI_RULE, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, recheckPrompt, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
 
 const DIR = fileURLToPath(new URL("../..", import.meta.url));
 const FILES = loadFactoryFiles(DIR);
@@ -262,5 +263,20 @@ describe("repo-scoped personal skills in factory-skills.json", () => {
       ["dynamo-modal-build", "personal"],
     ]);
     assert.deepEqual(skillFiles(FILES.skills, sglang, "fix", found, []).map((f) => f.name), ["gh-comment-ledger"]);
+  });
+});
+
+describe("the recheck", () => {
+  it("diffs against what the check read, and carries its rejections and the agent's answer", () => {
+    const text = recheckPrompt(FILES, { headBefore: "base000", checkedHead: "old1111", head: "new2222", rejections: [{ commit: "abc123456789xyz", reason: "test is\n vacuous" }], response: "Kept abc: reverting the fix fails TestX." });
+    assert.match(text, /git range-diff base000\.\.old1111 base000\.\.new2222/);
+    assert.match(text, /- abc123456789: test is vacuous/);
+    assert.match(text, /Kept abc: reverting the fix fails TestX\./);
+    assert.match(text, /"repeat": boolean/);
+  });
+
+  it("reads repeat from a REJECT, and false when it is missing", () => {
+    const reply = parseCheckReply('```ai-check\n{"summary":"s","verdicts":[{"commit":"a","verdict":"REJECT","reason":"r","repeat":true},{"commit":"b","verdict":"reject","reason":"r"}]}\n```');
+    assert.deepEqual(reply.verdicts.map((v) => [v.verdict, v.repeat]), [["REJECT", true], ["REJECT", false]]);
   });
 });

@@ -83,10 +83,10 @@ flowchart TD
     PERF --> AR
 
     AR -- "progress or human threads<br/>(below cap; sync_gate if conflicting)" --> FW["fix_work"]
-    FW -- "local commits" --> FC["fix_check<br/>(fresh context)"]
+    FW -- "local commits" --> FC["fix_check<br/>(fresh context, then rechecks)"]
     FW -- "0 commits (fix)" --> FP["fix_publish"]
-    FC -- "reject (1st)" --> FR["fix_revise"] --> FC
-    FC -- "reject (2nd)" --> NY
+    FC -- "new objections<br/>(below MAX_CHECKS)" --> FR["fix_revise<br/>(fix, drop, or dispute)"] --> FC
+    FC -- "repeated objection,<br/>or MAX_CHECKS" --> NY
     FC -- "pass" --> FP["fix_publish<br/>(push & reply)"]
     FP -- "head moved" --> RG
     FP -- "no push + ASK" --> NY
@@ -144,14 +144,14 @@ flowchart TD
     OPEN["open PR --babysit<br/>(never starts round 1)"] --> BS["babysit (idle)<br/>onEnter: ciTickDecision"]
     BS -- "PR added, or anyone pushes" --> BS
     BS -- "your PR: a person's review,<br/>or bot threads quiet for botSettle" --> FW["fix_work"]
-    FW -- "local commits" --> FC["fix_check<br/>(fresh context)"]
+    FW -- "local commits" --> FC["fix_check<br/>(fresh context, then rechecks)"]
     FW -- "0 commits" --> FP
-    FC -- "reject (1st)" --> FR["fix_revise"] --> FC
+    FC -- "new objections<br/>(below MAX_CHECKS)" --> FR["fix_revise<br/>(fix, drop, or dispute)"] --> FC
     FC -- "pass" --> FP["fix_publish<br/>(push & reply)"]
     FP --> FD["fix_done<br/>(no review round)"]
     FD -- "done" --> BS
     FD -- "ASK" --> NY["needs_you"]
-    FC -- "reject (2nd)" --> NY
+    FC -- "repeated objection,<br/>or MAX_CHECKS" --> NY
     FW -- "agent stopped" --> NY
     BS -- "bot threads answered maxRounds times in a row" --> NY
     NY -- "a person's review" --> FW
@@ -228,6 +228,7 @@ flowchart TD
     NY -- "factory start / drag into Review or Fix and check / factory fix" --> START
 ```
 
+- **The check converges instead of starting over**: the first `fix_check` is a fresh adversarial review. After `fix_revise` (which may fix, drop, or dispute a rejection with evidence in its summary), the same checker thread gets the `check@recheck` prompt: `git range-diff` against the head it read, its own rejections, and the agent's answer, so it settles what it raised and reads only changed commits. The card stops only on an objection the checker marks `repeat` (a real disagreement) or after `MAX_CHECKS`. The PR description is out of the check's scope because `fix_publish` corrects it after the push.
 - **One hook for the record**: a start failure emits the same `stop_node` effect as any stopped node, so `onAbort` closes what the executor opened (`review`: the `ai_rounds` row; `perf`: the round's perf state; `fix_work`, `fix_revise`, `fix_publish`, `fix_check`, `ci_sync`: the `fix_runs` row; `ci_babysit` opens none), the thread slot is freed, and the review queue moves on. Nothing shows as running with no thread behind it.
 - **Where the card goes** (`startFailed()` in `workflows.ts`, through `WorkflowDef.onStartFailed`): the needs-you node of the workflow, `needs_you` in `author_loop` and `babysit_only`, `human_review` in `review_loop`. A job that started and then failed keeps its node's own `onFail`.
 - **The perf turn carries on**: its round has already posted, so a perf turn that cannot start takes the node's `onFail` edge to `after_review` (the head counts as reviewed, the findings reach the author's agent) and adds one notify. The commit check does not carry on: its fix run is closed, the commits stay local, and the card goes to the needs-you node.

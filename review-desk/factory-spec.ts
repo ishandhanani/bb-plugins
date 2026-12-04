@@ -310,7 +310,8 @@ export function parseFixReply(text: string): FixReply {
 //
 // A reviewer that has never seen the PR reads the commits the author's agent
 // made (a fix, a deslop, a CI fix) and argues against pushing each one. What it
-// rejects goes back to the agent once; a second rejection goes to you.
+// rejects goes back to the agent, which fixes or disputes it; the same reviewer
+// then rechecks only that. An objection it repeats goes to you.
 
 export const CHECK_FENCE = "ai-check";
 
@@ -324,13 +325,13 @@ export function checkerIntro(c: { owner: string; repo: string; number: number; t
 
 const checkReplySchema = z.object({
   summary: z.string().default(""),
-  verdicts: z.array(z.object({ commit: z.string().default(""), verdict: z.string(), reason: z.string().default("") })).default([]),
+  verdicts: z.array(z.object({ commit: z.string().default(""), verdict: z.string(), reason: z.string().default(""), repeat: z.boolean().default(false) })).default([]),
 });
-export interface CheckVerdict { commit: string; verdict: "PASS" | "REJECT"; reason: string }
+export interface CheckVerdict { commit: string; verdict: "PASS" | "REJECT"; reason: string; repeat: boolean }
 
 export function parseCheckReply(text: string): { summary: string; verdicts: CheckVerdict[] } {
   const reply = checkReplySchema.parse(replyJson(text, CHECK_FENCE));
-  return { summary: reply.summary, verdicts: reply.verdicts.map((v) => ({ commit: v.commit.trim(), verdict: v.verdict.trim().toUpperCase() === "REJECT" ? "REJECT" : "PASS", reason: v.reason.trim() })) };
+  return { summary: reply.summary, verdicts: reply.verdicts.map((v) => ({ commit: v.commit.trim(), verdict: v.verdict.trim().toUpperCase() === "REJECT" ? "REJECT" : "PASS", reason: v.reason.trim(), repeat: v.repeat })) };
 }
 
 // -- learn: after a merge, human comments against AI findings --------------------

@@ -1,6 +1,6 @@
-// Pluggable Commit Checker node executor (fresh-context adversarial review of local commits).
+// Pluggable Commit Checker node executor: a fresh-context adversarial review of local commits, then rechecks in the same thread.
 import { CHECK_FENCE, checkerIntro, parseCheckReply, type CheckVerdict } from "../../factory-spec.ts";
-import { checkPrompt } from "../../factory-prompts.ts";
+import { checkPrompt, recheckPrompt } from "../../factory-prompts.ts";
 import type { FactoryStore } from "../store.ts";
 import type { FactoryTelemetry } from "../telemetry.ts";
 import type { FactoryHostDeps, FixRunView, NodeExecContext, NodeExecutor, SlotSpec } from "../types.ts";
@@ -41,17 +41,23 @@ export function createCheckExecutor(deps: FactoryHostDeps, store: FactoryStore, 
       const commits = (ctx.params.localCommits as { sha: string; title: string }[] | undefined) ?? [];
       const jobId = `${ctx.reviewId}:check:${run}:${r.checks + 1}`;
       const skills = await ctx.stageSkills("check", [], jobId);
-      const prompt = checkPrompt(deps.factoryFiles, {
-        owner: ctx.row.owner,
-        repo: ctx.row.repo,
-        number: ctx.row.number,
-        baseSha: ctx.row.base_sha,
-        headBefore: r.head_before,
-        head: commits.at(-1)?.sha ?? "HEAD",
-        items: deps.parseJson<FixRunView["items"]>(r.items_json, []),
-        skills: skills.block,
-      });
-      const spec = checkerSpec(ctx);
+      const head = commits.at(-1)?.sha ?? "HEAD";
+      // After a revise, the same thread settles its own rejections instead of a fresh reviewer starting over.
+      const recheck = ctx.params.recheck as { rejections: { commit: string; reason: string }[]; checkedHead: string | null } | undefined;
+      const isRecheck = recheck !== undefined && recheck.checkedHead !== null && recheck.rejections.length > 0;
+      const prompt = isRecheck
+        ? recheckPrompt(deps.factoryFiles, { headBefore: r.head_before, checkedHead: recheck.checkedHead!, head, rejections: recheck.rejections, response: String(ctx.params.summary ?? "") })
+        : checkPrompt(deps.factoryFiles, {
+            owner: ctx.row.owner,
+            repo: ctx.row.repo,
+            number: ctx.row.number,
+            baseSha: ctx.row.base_sha,
+            headBefore: r.head_before,
+            head,
+            items: deps.parseJson<FixRunView["items"]>(r.items_json, []),
+            skills: skills.block,
+          });
+      const spec = isRecheck ? { ...checkerSpec(ctx), freshThread: false } : checkerSpec(ctx);
       telemetry.notePrompt(jobId, prompt, spec.intro(ctx.row));
       const { threadId } = await ctx.sendSlot(spec, prompt, { title: `#${ctx.row.number} · Check` });
       await deps.bb.sdk.threads.update({ threadId, title: `#${ctx.row.number} · Check` }).catch(() => undefined);
@@ -101,8 +107,9 @@ export function createCheckExecutor(deps: FactoryHostDeps, store: FactoryStore, 
       });
       telemetry.emitOutcome(`${ctx.reviewId}:fix:${run}`, "check_rejected", rejected.length, rejected.map((v) => `${v.commit.slice(0, 10)}: ${v.reason}`).join(" | ").slice(0, 1_000));
       return {
-        rejected: rejected.map((v) => ({ commit: v.commit, reason: v.reason })),
+        rejected: rejected.map((v) => ({ commit: v.commit, reason: v.reason, repeat: v.repeat })),
         worktree: ctx.getBranchTarget(ctx.reviewId)?.worktree ?? "the PR branch's worktree",
+        head: ((ctx.params.localCommits as { sha: string }[] | undefined) ?? []).at(-1)?.sha,
       };
     },
 
