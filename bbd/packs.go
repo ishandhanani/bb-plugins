@@ -438,8 +438,10 @@ func prunePacks(ctx context.Context, b *Bucket, m *Manifest, minAge time.Duratio
 	return deleted, nil
 }
 
-// compactPacks repacks live blobs out of sparse or fragmented packs when dead
-// space grows large (>30% dead and >32 MB dead, or >100 live packs).
+// compactPacks repacks live blobs out of sparse or fragmented packs. A pack
+// is sparse when more than half of its bytes are dead. Compaction runs once
+// the sparse packs hold 32 MB of dead bytes between them, or once more than
+// 100 packs are live; in that case packs under 4 MB are repacked as well.
 func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, epoch int64, recipe *BlockRecipe) (bool, error) {
 	if m == nil || len(m.PackSizes) == 0 {
 		return false, nil
