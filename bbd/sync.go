@@ -233,6 +233,9 @@ type Syncer struct {
 	failed     []string
 	unreadDirs []string
 
+	// enc is the pair of zstd encoders every pass of this syncer packs with.
+	enc packEncoders
+
 	// bbItems is how many items the last walk of ~/.bb found. present is
 	// the set of local paths, kept between the passes that need one.
 	bbItems int
@@ -518,6 +521,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	pw := newPackWriter(ctx, s.b, s.packNamer(epoch, &seq), filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
 		return collectKnownBlobs(remote, s.bbRecipe)
 	})
+	pw.enc = &s.enc
 	defer pw.Abort()
 	s.staged = map[string]cacheEnt{}
 	s.failed, s.unreadDirs = nil, nil
@@ -534,22 +538,43 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	if err != nil {
 		return 0, err
 	}
-	// next is the new file table. It stays nil, meaning "as remote.Files",
-	// until the first entry differs: most passes change nothing.
-	var next map[string]Entry
+	// The pass changes remote.Files in place and remembers what it replaced.
+	// Unless the manifest that carries the changes gets written, they are
+	// taken back, so the table is never ahead of the bucket. A copy of the
+	// table for every pass that changed one entry was 16 MB at 88,000 files.
+	type was struct {
+		e   Entry
+		had bool
+	}
+	undo := map[string]was{}
+	published := false
+	defer func() {
+		if published {
+			return
+		}
+		for rel, w := range undo {
+			if w.had {
+				remote.Files[rel] = w.e
+			} else {
+				delete(remote.Files, rel)
+			}
+		}
+	}()
 	var dirtyChunk [fileChunkCount]bool
 	touch := func(rel string) {
-		if next == nil {
-			next = maps.Clone(remote.Files)
+		if _, ok := undo[rel]; !ok {
+			e, had := remote.Files[rel]
+			undo[rel] = was{e, had}
 		}
 		dirtyChunk[fileChunkOf(rel)] = true
 	}
 	set := func(rel string, e Entry) {
 		touch(rel)
-		next[rel] = e
+		remote.Files[rel] = e
 	}
 	changedFiles := 0
 	met := 0 // remote entries that have an item behind them
+	total := len(remote.Files)
 
 	for _, it := range items {
 		// A stopped pass publishes nothing: the lease may already be
@@ -591,7 +616,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	// path, so when every remote entry was met above there is nothing to
 	// look for, and the set of local paths is not built.
 	var deleted int
-	if met < len(remote.Files) {
+	if met < total {
 		if s.present == nil {
 			s.present = make(map[string]struct{}, len(items))
 		}
@@ -605,7 +630,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 				continue
 			}
 			touch(p)
-			delete(next, p)
+			delete(remote.Files, p)
 			if _, ok := s.cache[p]; ok {
 				delete(s.cache, p)
 				s.cacheDirty = true
@@ -614,17 +639,13 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			deleted++
 		}
 	}
-	if next == nil {
-		next = remote.Files
-	}
-
 	if !bbChanged && changedFiles == 0 && deleted == 0 {
 		// Everything read this pass matches what the bucket already has.
 		s.commitStaged()
 		return 0, nil
 	}
 
-	fileChunks, err := packFileChunks(pw, next, remote.FileChunks, &dirtyChunk)
+	fileChunks, err := packFileChunks(pw, remote.Files, remote.FileChunks, &dirtyChunk)
 	if err != nil {
 		return 0, err
 	}
@@ -641,7 +662,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		UploadedAt: time.Now().UTC(),
 		BBDB:       bbManifest,
 		FileChunks: fileChunks,
-		Files:      next,
+		Files:      remote.Files,
 		PrevPacks:  remote.PrevPacks,
 	}
 	// On the first upload of a new epoch, rotate PrevPacks to the prior
@@ -669,6 +690,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		return 0, fmt.Errorf("write manifest: %w", err)
 	}
 	*remote, *etag = *m, ne
+	published = true
 	if bbChanged {
 		s.bbRecipe, s.bbFP, s.bbFast = bbNext.recipe, bbNext.fp, bbNext.fast
 	}

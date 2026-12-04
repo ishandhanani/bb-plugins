@@ -241,7 +241,10 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 		name string
 		// lost: the manifest PUT lands but the client sees an error.
 		lost bool
-	}{{"put fails", false}, {"put lands, response lost", true}} {
+		// pack: it is the pack PUT that fails, so the pass's blobs never
+		// reach the bucket at all.
+		pack bool
+	}{{"put fails", false, false}, {"put lands, response lost", true, false}, {"pack put fails", false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			b, ms := newTestBucket(t)
 			ctx := context.Background()
@@ -263,15 +266,22 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 			}
 			mustWrite(t, file, "v2 is longer")
 			ms.onPut = func(key string) (int, bool) {
-				if key == "bbd/"+manifestKey {
+				if tc.pack && strings.HasPrefix(key, "bbd/packs/") {
+					return http.StatusForbidden, false
+				}
+				if !tc.pack && key == "bbd/"+manifestKey {
 					return http.StatusForbidden, tc.lost
 				}
 				return 0, true
 			}
+			before := m.Files[".bb/f.txt"]
 			if _, err := syA.Upload(ctx, m, &etag, 1, nop); err == nil {
 				t.Fatal("pass 2 must fail")
 			}
 			ms.onPut = nil
+			if got := m.Files[".bb/f.txt"]; !reflect.DeepEqual(got, before) {
+				t.Fatalf("the file table kept an entry of the failed pass: %+v", got)
+			}
 
 			// Pass 3 dirties other blocks; the pass-2 block is now clean.
 			if _, err := w.Exec(`INSERT INTO blobs(body) VALUES (randomblob(30000))`); err != nil {

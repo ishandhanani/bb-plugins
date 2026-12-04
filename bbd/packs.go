@@ -77,9 +77,40 @@ type PackWriter struct {
 	hold bool       // see Hold
 	done []packObj
 
-	blockEnc  *zstd.Encoder
-	streamEnc *zstd.Encoder
-	zbuf      []byte
+	// enc is the syncer's pair of encoders when it gave one, else own.
+	enc  *packEncoders
+	own  packEncoders
+	zbuf []byte
+}
+
+// packEncoders are the two zstd encoders a PackWriter writes with: one for
+// whole blocks, one for streams. Each holds megabytes of tables and history
+// (18.5 MB the pair), so a Syncer keeps one pair for all its passes instead
+// of every pass building them to write a 20 KB pack.
+type packEncoders struct {
+	block, stream *zstd.Encoder
+}
+
+func (e *packEncoders) open() (err error) {
+	if e.block == nil {
+		if e.block, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1)); err != nil {
+			return err
+		}
+	}
+	if e.stream == nil {
+		e.stream, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1))
+	}
+	return err
+}
+
+func (e *packEncoders) close() {
+	if e.block != nil {
+		e.block.Close()
+	}
+	if e.stream != nil {
+		e.stream.Close()
+	}
+	e.block, e.stream = nil, nil
 }
 
 // newPackWriter prepares a writer; nothing is created until the first blob
@@ -106,14 +137,11 @@ func (pw *PackWriter) ensureOpen() error {
 	if pw.f != nil {
 		return nil
 	}
-	if pw.blockEnc == nil {
-		var err error
-		if pw.blockEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1)); err != nil {
-			return err
-		}
-		if pw.streamEnc, err = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault), zstd.WithEncoderConcurrency(1)); err != nil {
-			return err
-		}
+	if pw.enc == nil {
+		pw.enc = &pw.own
+	}
+	if err := pw.enc.open(); err != nil {
+		return err
 	}
 	if err := os.MkdirAll(pw.tmpDir, 0o700); err != nil {
 		return err
@@ -209,7 +237,7 @@ func (pw *PackWriter) AddBytes(raw []byte) (BlobRef, error) {
 	if err := pw.ensureOpen(); err != nil {
 		return BlobRef{}, err
 	}
-	pw.zbuf = pw.blockEnc.EncodeAll(raw, pw.zbuf[:0])
+	pw.zbuf = pw.enc.block.EncodeAll(raw, pw.zbuf[:0])
 	start := pw.off
 	if _, err := pw.f.WriteAt(pw.zbuf, start); err != nil {
 		return BlobRef{}, err
@@ -244,9 +272,9 @@ func (pw *PackWriter) AddReader(r io.Reader) (BlobRef, error) {
 		return BlobRef{}, err
 	}
 	h := sha256.New()
-	pw.streamEnc.Reset(pw.f)
-	n, err := io.Copy(io.MultiWriter(h, pw.streamEnc), r)
-	if cerr := pw.streamEnc.Close(); err == nil {
+	pw.enc.stream.Reset(pw.f)
+	n, err := io.Copy(io.MultiWriter(h, pw.enc.stream), r)
+	if cerr := pw.enc.stream.Close(); err == nil {
 		err = cerr
 	}
 	if err != nil {
@@ -277,14 +305,7 @@ func (pw *PackWriter) Finish() ([]packObj, error) {
 }
 
 func (pw *PackWriter) Abort() {
-	if pw.blockEnc != nil {
-		pw.blockEnc.Close()
-		pw.blockEnc = nil
-	}
-	if pw.streamEnc != nil {
-		pw.streamEnc.Close()
-		pw.streamEnc = nil
-	}
+	pw.own.close()
 	for _, p := range pw.full {
 		p.f.Close()
 		os.Remove(p.f.Name())
@@ -710,6 +731,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 		}
 		return stay
 	})
+	pw.enc = &s.enc
 	defer pw.Abort()
 
 	// Every blob is a zstd frame of its own, so it moves as the bytes it
