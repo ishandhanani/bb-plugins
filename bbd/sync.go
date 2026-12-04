@@ -578,7 +578,11 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		if err != nil {
 			// Files vanish under a live bb all the time, and a busy SQLite
 			// can refuse a backup. Retry next pass and keep the bucket's copy.
-			s.log.Debug("skip", "path", it.rel, "err", err)
+			if errors.Is(err, errTooLarge) {
+				s.log.Warn("skip", "path", it.rel, "err", err) // this one will not go away
+			} else {
+				s.log.Debug("skip", "path", it.rel, "err", err)
+			}
 			s.failed = append(s.failed, it.rel+": "+err.Error())
 			continue
 		}
@@ -721,7 +725,18 @@ func entryHasContent(e Entry) bool {
 	}
 }
 
+// maxItemBytes is the largest file bbd takes. A file is one blob, a blob
+// sits in one pack, and a pack is one PUT, which R2 and S3 cap at 5 GiB.
+// Past that the bucket refuses the pack, and with it every other change of
+// the pass, again on each retry.
+var maxItemBytes int64 = 4 << 30
+
+var errTooLarge = errors.New("too large to sync")
+
 func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *PackWriter) (Entry, bool, error) {
+	if it.kind != kindLink && it.kind != kindDevin && it.size > maxItemBytes {
+		return Entry{}, false, fmt.Errorf("%w: %d bytes, and one file may be at most %d", errTooLarge, it.size, maxItemBytes)
+	}
 	switch it.kind {
 	case kindLink:
 		sum := sha256.Sum256([]byte(it.link))

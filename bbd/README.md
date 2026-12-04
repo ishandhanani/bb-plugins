@@ -139,6 +139,7 @@ the one in bb-app's own install, so the writer behaves like bb.
 ## Known limits
 
 - Crash RPO is the time since the last upload pass that succeeded: `BBD_UPLOAD_EVERY` (default 1 min) while passes succeed, longer while the bucket cannot be reached (`bbd status` shows the last upload). A clean `bbd take` flushes the final state after stopping bb (zero data loss), whereas a sudden hard power loss on the owner loses writes made since that pass. Lower `BBD_UPLOAD_EVERY` (e.g. `15s`) if you want a tighter window.
+- A file over 4 GiB is not synced (`bb.db` and Devin's sessions are not files in this sense). One file is one blob in one pack, a pack is one PUT, and R2 takes at most 5 GiB in a PUT. The owner's log names the file on every pass, the rest of the pass goes through, and a release waits, since it would hand over without the file: move the file out of `~/.bb` or take with `--force`.
 - Right after bb runs `VACUUM` on `bb.db`, pages shift across blocks, so the
   next upload pass ships a larger pack (blocks that stayed identical still
   deduplicate by hash).

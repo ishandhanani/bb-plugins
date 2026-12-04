@@ -1189,3 +1189,30 @@ func TestTwoWritersNeverShareAPackKey(t *testing.T) {
 		t.Fatalf("restored who.txt = %q", got)
 	}
 }
+
+// A file past the single-PUT limit is left out and reported; it must not
+// be packed, because the bucket would refuse that pack and every other
+// change of the pass with it.
+func TestOversizedFileIsLeftOutAndReported(t *testing.T) {
+	defer func(n int64) { maxItemBytes = n }(maxItemBytes)
+	maxItemBytes = 100
+	b, _ := newTestBucket(t)
+	home := t.TempDir()
+	seedBBDB(t, home)
+	mustWrite(t, filepath.Join(home, ".bb", "small.txt"), "fits")
+	mustWrite(t, filepath.Join(home, ".bb", "huge.bin"), strings.Repeat("x", 500))
+	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := sy.Upload(context.Background(), m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatalf("the pass must go through without the file: %v", err)
+	}
+	if _, ok := m.Files[".bb/small.txt"]; !ok {
+		t.Error("the other file was not uploaded")
+	}
+	if _, ok := m.Files[".bb/huge.bin"]; ok {
+		t.Error("the oversized file was packed")
+	}
+	if len(sy.failed) != 1 || !strings.HasPrefix(sy.failed[0], ".bb/huge.bin: too large to sync") {
+		t.Errorf("failed = %v, want the oversized file named", sy.failed)
+	}
+}
