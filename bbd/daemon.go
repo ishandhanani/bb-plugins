@@ -17,6 +17,9 @@ const leaseKey = "lease.json"
 // neither renews nor notices a takeover.
 var leaseTimeout = 20 * time.Second
 
+// takePoll is how often a waiting `take` re-reads the lease.
+var takePoll = 2 * time.Second
+
 var errStop = errors.New("lease no longer ours")
 
 type Daemon struct {
@@ -379,9 +382,21 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	}
 	epoch := l.Epoch
 
+	// Once we ask, the lease may carry our takeover request. However take
+	// ends without the lease (timeout, Ctrl-C, a failed read or restore),
+	// the request has to go: the owner would otherwise stop bb-app and
+	// release to a box that is no longer waiting, leaving bb down on both.
+	asked := false
+	defer func() {
+		if asked {
+			d.withdraw(epoch)
+		}
+	}()
+
 	// Ask the owner to let go. A lease that names this box but is not held
 	// locally has nobody to answer, so there is nothing to ask.
 	if l.State == stateHeld && l.Owner != me {
+		asked = true
 		for {
 			nl := *l
 			nl.TakeoverBy, nl.TakeoverAt = me, time.Now().UTC()
@@ -413,10 +428,13 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 				break
 			}
 			if time.Now().After(deadline) {
-				d.withdraw(ctx, epoch)
 				return fmt.Errorf("%s did not release within %s; it may be busy uploading. Retry, or use --force if it is gone", l.Owner, d.cfg.TakeWait)
 			}
-			time.Sleep(2 * time.Second)
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(takePoll):
+			}
 			if l, etag, err = d.getLease(ctx); err != nil {
 				return err
 			}
@@ -461,6 +479,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		}
 		fmt.Println("lease changed while restoring; restoring again")
 	}
+	asked = false // the lease is ours; its takeover request went with the old one
 	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch, Held: true}); err != nil {
 		return err
 	}
@@ -475,14 +494,22 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 }
 
 // withdraw clears our takeover request after giving up, so the owner goes
-// back to normal instead of waiting on us.
-func (d *Daemon) withdraw(ctx context.Context, epoch int64) {
-	l, etag, err := d.getLease(ctx)
-	if err != nil || l.Epoch != epoch || l.TakeoverBy != d.cfg.Host {
-		return
+// back to normal instead of waiting on us. It runs on its own context: the
+// usual way here is Ctrl-C, which cancelled the one take ran on.
+func (d *Daemon) withdraw(epoch int64) {
+	ctx, cancel := context.WithTimeout(context.Background(), leaseTimeout)
+	defer cancel()
+	// The owner renews every few seconds, so the swap can lose a race or two.
+	for range 3 {
+		l, etag, err := d.getLease(ctx)
+		if err != nil || l.Epoch != epoch || l.TakeoverBy != d.cfg.Host {
+			return
+		}
+		l.TakeoverBy, l.TakeoverAt = "", time.Time{}
+		if _, err := d.putLease(ctx, l, etag, false); !errors.Is(err, errPrecondition) {
+			return
+		}
 	}
-	l.TakeoverBy, l.TakeoverAt = "", time.Time{}
-	d.putLease(ctx, l, etag, false)
 }
 
 func (d *Daemon) Init(ctx context.Context) error {

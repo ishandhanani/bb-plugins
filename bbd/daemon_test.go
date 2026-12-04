@@ -40,6 +40,7 @@ esac
 		Renew: 20 * time.Millisecond, Poll: 20 * time.Millisecond, UploadEvery: time.Millisecond,
 		TakeWait: 5 * time.Second, Stale: time.Minute,
 	}
+	takePoll = 10 * time.Millisecond
 	return newDaemon(cfg, b, slog.Default())
 }
 
@@ -161,5 +162,31 @@ func TestLeaseWriteNeedsETag(t *testing.T) {
 	}
 	if ms.putReqs != before {
 		t.Fatal("unconditional lease write reached the bucket")
+	}
+}
+
+// A take that stops waiting for any reason must take its request back. If it
+// stays in the lease, the owner stops bb-app and releases to a box that has
+// already left, and bb is down on both.
+func TestTakeWithdrawsRequestWhenInterrupted(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a) // a holds the lease and never answers
+	bx := newTestBox(t, b, "b")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	if err := bx.Take(ctx, false); err == nil {
+		t.Fatal("take succeeded against an owner that never released")
+	}
+	l, _, err := a.getLease(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.TakeoverBy != "" {
+		t.Fatalf("takeover request by %q left in the lease", l.TakeoverBy)
+	}
+	if l.Owner != "a" || l.Epoch != 1 || l.State != stateHeld {
+		t.Fatalf("lease changed: %+v", l)
 	}
 }
