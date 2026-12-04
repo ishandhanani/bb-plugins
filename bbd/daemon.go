@@ -12,6 +12,11 @@ import (
 
 const leaseKey = "lease.json"
 
+// leaseTimeout bounds one lease read or write. The lease is a few hundred
+// bytes, so anything slower is a stalled connection, and a tick stuck on one
+// neither renews nor notices a takeover.
+var leaseTimeout = 20 * time.Second
+
 var errStop = errors.New("lease no longer ours")
 
 type Daemon struct {
@@ -38,12 +43,26 @@ func newDaemon(cfg *Config, b *Bucket, log *slog.Logger) *Daemon {
 func (d *Daemon) bbDB() string { return filepath.Join(d.cfg.Home, ".bb", "bb.db") }
 
 func (d *Daemon) getLease(ctx context.Context) (*Lease, string, error) {
+	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
+	defer cancel()
 	var l Lease
 	etag, err := d.b.GetJSON(ctx, leaseKey, &l)
 	if err != nil {
 		return nil, "", err
 	}
 	return &l, etag, nil
+}
+
+// putLease is the only lease write. It is a compare-and-swap on etag, or a
+// create when there is no lease yet; a write with neither condition would
+// overwrite another box's lease, so it is refused here.
+func (d *Daemon) putLease(ctx context.Context, l *Lease, etag string, create bool) (string, error) {
+	if etag == "" && !create {
+		return "", errors.New("lease write without an ETag to match")
+	}
+	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
+	defer cancel()
+	return d.b.PutJSON(ctx, leaseKey, l, etag, create)
 }
 
 // --- owner duties --------------------------------------------------------
@@ -55,7 +74,7 @@ func (d *Daemon) renew(ctx context.Context) error {
 	if d.uploadAt.After(nl.LastUploadAt) {
 		nl.LastUploadAt = d.uploadAt
 	}
-	etag, err := d.b.PutJSON(ctx, leaseKey, &nl, d.etag, false)
+	etag, err := d.putLease(ctx, &nl, d.etag, false)
 	if err != nil {
 		return err
 	}
@@ -202,7 +221,7 @@ func (d *Daemon) release(ctx context.Context) error {
 	if d.uploadAt.After(nl.LastUploadAt) {
 		nl.LastUploadAt = d.uploadAt
 	}
-	if _, err := d.b.PutJSON(ctx, leaseKey, &nl, d.etag, false); err != nil {
+	if _, err := d.putLease(ctx, &nl, d.etag, false); err != nil {
 		return fmt.Errorf("write released lease: %w", err)
 	}
 	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch}); err != nil {
@@ -366,7 +385,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		for {
 			nl := *l
 			nl.TakeoverBy, nl.TakeoverAt = me, time.Now().UTC()
-			etag2, err := d.b.PutJSON(ctx, leaseKey, &nl, etag, false)
+			etag2, err := d.putLease(ctx, &nl, etag, false)
 			if err == nil {
 				l, etag = &nl, etag2
 				break
@@ -427,7 +446,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		// it finished releasing after we gave up on it), what we restored
 		// may be older than what it uploaded, so restore again.
 		nl = nextLease(l, me, ver, time.Now().UTC())
-		_, err = d.b.PutJSON(ctx, leaseKey, nl, etag, false)
+		_, err = d.putLease(ctx, nl, etag, false)
 		if err == nil {
 			break
 		}
@@ -463,7 +482,7 @@ func (d *Daemon) withdraw(ctx context.Context, epoch int64) {
 		return
 	}
 	l.TakeoverBy, l.TakeoverAt = "", time.Time{}
-	d.b.PutJSON(ctx, leaseKey, l, etag, false)
+	d.putLease(ctx, l, etag, false)
 }
 
 func (d *Daemon) Init(ctx context.Context) error {
@@ -489,7 +508,7 @@ func (d *Daemon) Init(ctx context.Context) error {
 		return err
 	}
 	l.RenewedAt, l.LastUploadAt = time.Now().UTC(), time.Now().UTC()
-	if _, err := d.b.PutJSON(ctx, leaseKey, l, "", true); err != nil {
+	if _, err := d.putLease(ctx, l, "", true); err != nil {
 		return fmt.Errorf("create lease: %w", err)
 	}
 	if err := saveLocal(d.cfg.State, Local{Epoch: 1, Held: true}); err != nil {

@@ -122,3 +122,44 @@ func TestUploadPassStopsWhenLeaseMoves(t *testing.T) {
 		t.Fatalf("the old owner wrote the manifest after losing the lease (%s -> %s)", before, after)
 	}
 }
+
+// A lease request that stalls must not hold the tick: the owner could neither
+// renew nor see a takeover for as long as TCP takes to give up.
+func TestLeaseCallsHaveADeadline(t *testing.T) {
+	b, ms := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	defer func(d time.Duration) { leaseTimeout = d }(leaseTimeout)
+	leaseTimeout = 50 * time.Millisecond
+
+	ms.onPut = func(key string) (int, bool) {
+		if key == "bbd/"+leaseKey {
+			time.Sleep(500 * time.Millisecond)
+		}
+		return 0, true
+	}
+	start := time.Now()
+	if err := a.renew(context.Background()); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("renew against a stalled bucket = %v, want a deadline error", err)
+	}
+	if d := time.Since(start); d > 300*time.Millisecond {
+		t.Fatalf("renew blocked for %s", d)
+	}
+}
+
+// Every lease write is a compare-and-swap. With no ETag to match it would be
+// a plain overwrite of whatever another box wrote.
+func TestLeaseWriteNeedsETag(t *testing.T) {
+	b, ms := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	before := ms.putReqs
+	stolen := *a.lease
+	stolen.Owner = "b"
+	if _, err := a.putLease(context.Background(), &stolen, "", false); err == nil {
+		t.Fatal("unconditional lease write was accepted")
+	}
+	if ms.putReqs != before {
+		t.Fatal("unconditional lease write reached the bucket")
+	}
+}

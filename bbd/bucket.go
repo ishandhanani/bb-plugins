@@ -15,6 +15,7 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
+	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/aws/smithy-go"
@@ -82,11 +83,19 @@ type ObjectInfo struct {
 	LastModified time.Time
 }
 
+// responseHeaderTimeout is how long the bucket may take to answer once a
+// request is fully sent. The SDK's default client has no such limit, so a
+// connection that stalls there would block the caller until TCP gives up.
+const responseHeaderTimeout = time.Minute
+
 func newBucket(c *Config, cr creds) *Bucket {
 	cfg := aws.Config{
 		Region:      c.Region,
 		Credentials: credentials.NewStaticCredentialsProvider(cr.keyID, cr.secret, ""),
 		Retryer:     func() aws.Retryer { return retry.NewStandard() },
+		HTTPClient: awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.ResponseHeaderTimeout = responseHeaderTimeout
+		}),
 	}
 	cl := s3.NewFromConfig(cfg, func(o *s3.Options) {
 		o.BaseEndpoint = aws.String(cr.endpoint)
