@@ -338,7 +338,9 @@ func sessionKeep(missing []string) func(string) bool {
 
 // Upload syncs bb.db (as 64 KB content-addressed blocks), ~/.bb files, and
 // referenced agent sessions into one immutable pack object and atomically
-// advances manifest.json via If-Match.
+// advances manifest.json via If-Match. check is polled between items and
+// bb.db blocks; when it returns an error the pass ends with that error and
+// writes no manifest.
 func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epoch int64, check func() error) (int, error) {
 	if remote.Files == nil {
 		remote.Files = map[string]Entry{}
@@ -369,11 +371,12 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	present := make(map[string]bool, len(items))
 	failed := map[string]bool{}
 	changedFiles := 0
-	var cerr error
 
 	for _, it := range items {
-		if cerr = check(); cerr != nil {
-			break
+		// A stopped pass publishes nothing: the lease may already be
+		// someone else's, and a half-read tree is not a state bb was in.
+		if err := check(); err != nil {
+			return 0, err
 		}
 		present[it.rel] = true
 		old, hasOld := remote.Files[it.rel]
@@ -401,21 +404,19 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	}
 
 	var deleted int
-	if cerr == nil {
-		keepSession := sessionKeep(missing)
-		for p := range remote.Files {
-			if !present[p] && !failed[p] && !keepSession(p) {
-				delete(next, p)
-				delete(s.cache, p)
-				deleted++
-			}
+	keepSession := sessionKeep(missing)
+	for p := range remote.Files {
+		if !present[p] && !failed[p] && !keepSession(p) {
+			delete(next, p)
+			delete(s.cache, p)
+			deleted++
 		}
 	}
 
 	if !bbChanged && changedFiles == 0 && deleted == 0 {
 		// Everything read this pass matches what the bucket already has.
 		s.commitStaged()
-		return 0, cerr
+		return 0, nil
 	}
 
 	if pw.off > 0 {
@@ -465,7 +466,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	}
 	s.commitStaged()
 	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "pack", uploadedKey, "pack_bytes", uploadedSize)
-	return bbDirty + changedFiles + deleted, cerr
+	return bbDirty + changedFiles + deleted, nil
 }
 
 // commitStaged makes the pass's cache entries real. Call it only when the
