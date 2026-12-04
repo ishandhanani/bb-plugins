@@ -7,8 +7,10 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"os/signal"
@@ -89,15 +91,41 @@ const usage = `usage: bbd <command>
   init             first upload from the box with the real state (empty bucket only)
 `
 
+// parseArgs checks the command line before anything else runs, so a typo
+// gets the usage text and not an error from reading credentials. --force
+// belongs to take alone.
+func parseArgs(args []string) (cmd string, force bool, err error) {
+	if len(args) == 0 {
+		return "", false, errors.New("no command")
+	}
+	cmd = args[0]
+	fs := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	switch cmd {
+	case "take":
+		fs.BoolVar(&force, "force", false, "take without waiting for the owner to release")
+	case "run", "status", "init":
+	default:
+		return "", false, fmt.Errorf("unknown command %q", cmd)
+	}
+	if err := fs.Parse(args[1:]); err != nil {
+		return "", false, fmt.Errorf("%s: %w", cmd, err)
+	}
+	if fs.NArg() > 0 {
+		return "", false, fmt.Errorf("%s: unexpected argument %q", cmd, fs.Arg(0))
+	}
+	return cmd, force, nil
+}
+
 func main() {
-	if len(os.Args) < 2 {
+	cmd, force, err := parseArgs(os.Args[1:])
+	if err != nil {
+		if len(os.Args) > 1 {
+			fmt.Fprintln(os.Stderr, "bbd:", err)
+		}
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
 	}
-	cmd, args := os.Args[1], os.Args[2:]
-	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
-	force := fs.Bool("force", false, "take without waiting for the owner to release")
-	fs.Parse(args)
 
 	cfg := loadConfig()
 	level := slog.LevelInfo
@@ -119,14 +147,11 @@ func main() {
 	case "run":
 		err = d.Run(ctx)
 	case "take":
-		err = d.Take(ctx, *force)
+		err = d.Take(ctx, force)
 	case "status":
 		err = d.Status(ctx)
 	case "init":
 		err = d.Init(ctx)
-	default:
-		fmt.Fprint(os.Stderr, usage)
-		os.Exit(2)
 	}
 	if err != nil {
 		fail(err)

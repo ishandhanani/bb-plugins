@@ -115,3 +115,29 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 		t.Errorf("temp files left behind: %v", left)
 	}
 }
+
+func TestParseArgs(t *testing.T) {
+	for _, c := range []struct {
+		args  []string
+		cmd   string
+		force bool
+		ok    bool
+	}{
+		{[]string{"run"}, "run", false, true},
+		{[]string{"status"}, "status", false, true},
+		{[]string{"init"}, "init", false, true},
+		{[]string{"take"}, "take", false, true},
+		{[]string{"take", "--force"}, "take", true, true},
+		{nil, "", false, false},
+		{[]string{"help"}, "", false, false},
+		{[]string{"tkae"}, "", false, false},
+		{[]string{"run", "--force"}, "", false, false}, // --force means nothing outside take
+		{[]string{"init", "--force"}, "", false, false},
+		{[]string{"take", "now"}, "", false, false},
+	} {
+		cmd, force, err := parseArgs(c.args)
+		if (err == nil) != c.ok || cmd != c.cmd || force != c.force {
+			t.Errorf("parseArgs(%q) = %q, %v, %v", c.args, cmd, force, err)
+		}
+	}
+}
