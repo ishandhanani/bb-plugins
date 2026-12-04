@@ -169,10 +169,15 @@ func (d *Daemon) loadManifest(ctx context.Context) error {
 	var m Manifest
 	etag, err := d.b.GetJSON(ctx, manifestKey, &m)
 	if errors.Is(err, errNotFound) {
-		m, etag, err = Manifest{}, "", nil
+		m, etag, err = Manifest{Version: manifestVersion}, "", nil
 	}
 	if err != nil {
 		return err
+	}
+	// A layout this bbd does not know would be half-understood on restore
+	// and then overwritten by the next upload.
+	if m.Version != manifestVersion {
+		return fmt.Errorf("manifest.json has layout version %d, this bbd reads version %d; use the same bbd on both boxes", m.Version, manifestVersion)
 	}
 	if m.Files == nil {
 		m.Files = map[string]Entry{}

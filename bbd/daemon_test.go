@@ -380,3 +380,36 @@ func (d *Daemon) manifestInBucket(t *testing.T) *Manifest {
 	}
 	return &m
 }
+
+// A manifest written by a bbd with another layout must be refused, not
+// restored in part and then overwritten.
+func TestManifestVersionIsChecked(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	if err := a.loadManifest(ctx); err != nil {
+		t.Fatalf("own manifest: %v", err)
+	}
+
+	newer := *a.manifest
+	newer.Version = manifestVersion + 1
+	if _, err := b.PutJSON(ctx, manifestKey, &newer, a.metag, false); err != nil {
+		t.Fatal(err)
+	}
+	before := manifestETag(t, ms)
+	if err := a.loadManifest(ctx); err == nil || !strings.Contains(err.Error(), "layout version") {
+		t.Fatalf("loadManifest of a newer layout = %v", err)
+	}
+	a.manifest = nil
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "new.txt"), "x")
+	if err := a.uploadPass(ctx, actOwn); err == nil {
+		t.Fatal("upload pass went ahead on a manifest it cannot read")
+	}
+	if manifestETag(t, ms) != before {
+		t.Fatal("a manifest of another layout was overwritten")
+	}
+	if err := newTestBox(t, b, "b").Take(ctx, true); err == nil {
+		t.Fatal("take restored from a manifest it cannot read")
+	}
+}
