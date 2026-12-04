@@ -749,7 +749,7 @@ func TestFileTableChunks(t *testing.T) {
 	if n := changed(first.FileChunks, second.FileChunks); n != 1 {
 		t.Errorf("one edited file rewrote %d chunks", n)
 	}
-	if pack := objSize(packKey(1, second.PackSeq)); pack > 4096 {
+	if pack := objSize(taggedPackKey(1, second.PackSeq, sy.packTag)); pack == 0 || pack > 4096 {
 		t.Errorf("one edited file uploaded a %d-byte pack", pack)
 	}
 	if now := objSize(manifestKey); now > whole+256 {
@@ -1149,5 +1149,43 @@ func TestUnreadableDirectoryIsNotADeletion(t *testing.T) {
 		if !slices.ContainsFunc(sy.failed, func(f string) bool { return strings.HasPrefix(f, rel+": ") }) {
 			t.Errorf("the pass does not report %s as unread: %v", rel, sy.failed)
 		}
+	}
+}
+
+// Two writers can come to the same epoch and pack sequence: two `bbd init`
+// runs that both found no lease. Packs are plain PUTs, so with one key the
+// second upload replaced the first, and the manifest that won pointed into
+// the other's bytes.
+func TestTwoWritersNeverShareAPackKey(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	nop := func() error { return nil }
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	seedBBDB(t, homeB) // other random rows
+	mustWrite(t, filepath.Join(homeA, ".bb", "who.txt"), "box a")
+	mustWrite(t, filepath.Join(homeB, ".bb", "who.txt"), "box b")
+
+	// a's upload and manifest land first; b then uploads its pack under
+	// the same epoch and sequence and loses the manifest write.
+	mA, etagA := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := newSyncer(homeA, t.TempDir(), b, slog.Default()).Upload(ctx, mA, &etagA, 1, nop); err != nil {
+		t.Fatal(err)
+	}
+	mB, etagB := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := newSyncer(homeB, t.TempDir(), b, slog.Default()).Upload(ctx, mB, &etagB, 1, nop); !errors.Is(err, errPrecondition) {
+		t.Fatalf("second writer's upload = %v, want its manifest write refused", err)
+	}
+
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatalf("the manifest that won: %v", err)
+	}
+	home := t.TempDir()
+	if err := newSyncer(home, t.TempDir(), b, slog.Default()).Apply(ctx, stored); err != nil {
+		t.Fatalf("restore from the manifest that won: %v", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(home, ".bb", "who.txt")); string(got) != "box a" {
+		t.Fatalf("restored who.txt = %q", got)
 	}
 }

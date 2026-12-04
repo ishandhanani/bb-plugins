@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -225,12 +226,17 @@ type Syncer struct {
 	unreadDirs []string
 
 	// packSeq is the highest pack sequence this process has handed out;
-	// see packNamer.
+	// see packNamer. packTag is this syncer's part of every pack key it
+	// writes; see taggedPackKey.
 	packSeq int64
+	packTag string
 }
 
 func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
 	s := &Syncer{home: home, state: state, b: b, log: log, cache: map[string]cacheEnt{}, bbSeed: maphash.MakeSeed()}
+	var tag [4]byte
+	rand.Read(tag[:])
+	s.packTag = hex.EncodeToString(tag[:])
 	if f, err := os.ReadFile(filepath.Join(state, "cache.json")); err == nil {
 		_ = json.Unmarshal(f, &s.cache)
 	}
@@ -678,7 +684,7 @@ func (s *Syncer) packNamer(epoch int64, seq *int64) func() string {
 	return func() string {
 		*seq++
 		s.packSeq = *seq
-		return packKey(epoch, *seq)
+		return taggedPackKey(epoch, *seq, s.packTag)
 	}
 }
 

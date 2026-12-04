@@ -200,7 +200,7 @@ func TestPackDedupAndCoalescedRangeFetch(t *testing.T) {
 	b, ms := newTestBucket(t)
 	ctx := context.Background()
 
-	pw := newPackWriter(ctx, b, func() string { return packKey(1, 1) }, t.TempDir(), nil)
+	pw := newPackWriter(ctx, b, func() string { return taggedPackKey(1, 1, "t") }, t.TempDir(), nil)
 	r1, err := pw.AddBytes([]byte("hello world"))
 	if err != nil {
 		t.Fatal(err)
@@ -223,7 +223,7 @@ func TestPackDedupAndCoalescedRangeFetch(t *testing.T) {
 		t.Fatal(err)
 	}
 	packs, err := pw.Finish()
-	if err != nil || len(packs) != 1 || packs[0].Key != packKey(1, 1) || packs[0].Size == 0 {
+	if err != nil || len(packs) != 1 || packs[0].Key != taggedPackKey(1, 1, "t") || packs[0].Size == 0 {
 		t.Fatalf("finish: %+v err=%v", packs, err)
 	}
 
@@ -695,7 +695,7 @@ func TestFetchBlobsReportsCancellation(t *testing.T) {
 	// Two blobs in packs of their own, so they are two requests.
 	var refs []BlobRef
 	for i := range 2 {
-		pw := newPackWriter(ctx, b, func() string { return packKey(1, int64(i+1)) }, t.TempDir(), nil)
+		pw := newPackWriter(ctx, b, func() string { return taggedPackKey(1, int64(i+1), "t") }, t.TempDir(), nil)
 		ref, err := pw.AddBytes([]byte(strings.Repeat("payload ", 100+i)))
 		if err != nil {
 			t.Fatal(err)
@@ -727,7 +727,7 @@ func TestStalledRangeReadFails(t *testing.T) {
 	stallTimeout = 100 * time.Millisecond
 	b, ms := newTestBucket(t)
 	ctx := context.Background()
-	pw := newPackWriter(ctx, b, func() string { return packKey(1, 1) }, t.TempDir(), nil)
+	pw := newPackWriter(ctx, b, func() string { return taggedPackKey(1, 1, "t") }, t.TempDir(), nil)
 	ref, err := pw.AddBytes(bytes.Repeat([]byte("a blob that is long enough to be cut in half "), 50))
 	if err != nil {
 		t.Fatal(err)

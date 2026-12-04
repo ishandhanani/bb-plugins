@@ -21,7 +21,7 @@ import (
 type BlobRef struct {
 	SHA  string `json:"sha"`  // hex sha256 of uncompressed bytes
 	Size int64  `json:"size"` // uncompressed byte length
-	Pack string `json:"pack"` // e.g. "packs/e1-000001.pack"
+	Pack string `json:"pack"` // e.g. "packs/e1-000001-9f3a61c2.pack"
 	Off  int64  `json:"off"`  // byte offset inside pack
 	ZLen int64  `json:"zlen"` // compressed byte length inside pack
 }
@@ -32,8 +32,15 @@ const (
 	rangeMaxSpan     = 4 * 1024 * 1024
 )
 
-func packKey(epoch, seq int64) string {
-	return fmt.Sprintf("packs/e%d-%06d.pack", epoch, seq)
+// taggedPackKey is the key a syncer gives a pack: the epoch, the pack's
+// number in that epoch, and the syncer's own random tag. Packs are written
+// with a plain PUT, so two writers that came to the same epoch and sequence
+// number would replace each other's object; the manifest of the one that
+// wins the manifest write would then point into the other's bytes. Two
+// `bbd init` runs at once are that case. With the tag no two processes ever
+// write the same key.
+func taggedPackKey(epoch, seq int64, tag string) string {
+	return fmt.Sprintf("packs/e%d-%06d-%s.pack", epoch, seq, tag)
 }
 
 // packMaxBytes is the size at which a pack is closed and uploaded. A pass
@@ -550,8 +557,8 @@ func prunePacks(ctx context.Context, b *Bucket, m *Manifest, epoch int64, minAge
 		if live[o.Key] {
 			continue
 		}
-		var e, seq int64
-		if n, _ := fmt.Sscanf(o.Key, "packs/e%d-%d.pack", &e, &seq); n == 2 && e > epoch {
+		var e int64
+		if n, _ := fmt.Sscanf(o.Key, "packs/e%d-", &e); n == 1 && e > epoch {
 			continue
 		}
 		if minAge > 0 && !o.LastModified.IsZero() && o.LastModified.After(cutoff) {
