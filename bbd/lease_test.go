@@ -1,6 +1,10 @@
 package main
 
 import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 )
@@ -73,5 +77,41 @@ func TestVersionFromUnit(t *testing.T) {
 	}
 	if _, err := versionFromUnit("[Service]\nExecStart=/bin/true\n"); err == nil {
 		t.Fatal("expected error without bb-app.js")
+	}
+}
+
+// The daemon and a `bbd take` on the same box both write state.json. With
+// one shared temp name, one writer renamed the other's half-written file or
+// found its own already gone.
+func TestWriteFileAtomicConcurrent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "state.json")
+	valid := map[string]bool{}
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for w := range 8 {
+		body := fmt.Sprintf(`{"epoch":%d,"held":true,"pad":"%0*d"}`, w, 4096*(w+1), 0)
+		valid[body] = true
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for range 100 {
+				if err := writeFileAtomic(path, []byte(body), 0o600, false); err != nil {
+					errs <- err
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
+	}
+	got, err := os.ReadFile(path)
+	if err != nil || !valid[string(got)] {
+		t.Fatalf("state.json is not one writer's whole contents (%d bytes, %v)", len(got), err)
+	}
+	if left, _ := filepath.Glob(path + ".*"); len(left) > 0 {
+		t.Errorf("temp files left behind: %v", left)
 	}
 }

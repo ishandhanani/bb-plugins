@@ -302,7 +302,7 @@ func saveBlockHashCache(path string, c *blockHashCache) error {
 	for i := range c.hashes {
 		buf.Write(c.hashes[i][:])
 	}
-	return writeFileAtomic(path, buf.Bytes(), 0o600)
+	return writeFileAtomic(path, buf.Bytes(), 0o600, false)
 }
 
 // hashRawFileBlocks hashes the raw on-disk bytes of path in blockSize chunks

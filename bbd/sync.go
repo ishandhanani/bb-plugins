@@ -119,7 +119,7 @@ func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
 
 func (s *Syncer) saveCache() {
 	b, _ := json.Marshal(s.cache)
-	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, 0o600); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, 0o600, false); err != nil {
 		s.log.Warn("save cache", "err", err)
 	}
 }

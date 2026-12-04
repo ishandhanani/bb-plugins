@@ -110,16 +110,39 @@ func loadLocal(dir string) Local {
 
 func saveLocal(dir string, l Local) error {
 	b, _ := json.Marshal(l)
-	return writeFileAtomic(filepath.Join(dir, "state.json"), b, 0o600)
+	return writeFileAtomic(filepath.Join(dir, "state.json"), b, 0o600, true)
 }
 
-func writeFileAtomic(path string, b []byte, mode os.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+// writeFileAtomic replaces path with b through a temp file and a rename.
+// The temp file has a name of its own, because the daemon and a `bbd take`
+// on the same box both write state.json. durable syncs the data before the
+// rename: without it a power loss soon after can leave the new name with no
+// contents, which for state.json reads as "this box does not hold the lease".
+// Caches skip the sync; an empty one is only a cache miss.
+func writeFileAtomic(path string, b []byte, mode os.FileMode, durable bool) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, b, mode); err != nil {
+	f, err := os.CreateTemp(dir, filepath.Base(path)+".*.tmp")
+	if err != nil {
 		return err
 	}
-	return os.Rename(tmp, path)
+	_, err = f.Write(b)
+	if err == nil {
+		err = f.Chmod(mode)
+	}
+	if err == nil && durable {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(f.Name(), path)
+	}
+	if err != nil {
+		os.Remove(f.Name())
+	}
+	return err
 }
