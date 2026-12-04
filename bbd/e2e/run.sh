@@ -20,17 +20,18 @@ if [ -n "${BB_DB:-}" ]; then
 else
   q "$A/.bb/bb.db" "PRAGMA journal_mode=WAL;
     CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER);
-    CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT);" >/dev/null
+    CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL);" >/dev/null
 fi
 q "$A/.bb/bb.db" "PRAGMA journal_mode=WAL;" >/dev/null
-# Rows that point at the sessions we create below (columns bb requires get dummies).
+# Rows that point at the sessions we create below (columns bb requires get
+# dummies). The event is a thread/identity one, the kind bbd reads.
 insert_thread() { # db id provider session
   local cols vals
   cols=$(sqlite3 "$1" "SELECT group_concat(name) FROM pragma_table_info('threads') WHERE (\"notnull\"=1 AND dflt_value IS NULL) OR pk>0")
   vals=$(sqlite3 "$1" "SELECT group_concat(CASE name WHEN 'id' THEN '''$2''' WHEN 'provider_id' THEN '''$3''' ELSE CASE WHEN type LIKE 'int%' THEN '0' ELSE '''x''' END END) FROM pragma_table_info('threads') WHERE (\"notnull\"=1 AND dflt_value IS NULL) OR pk>0")
   sqlite3 "$1" "PRAGMA foreign_keys=OFF; INSERT INTO threads ($cols) VALUES ($vals);"
   cols=$(sqlite3 "$1" "SELECT group_concat(name) FROM pragma_table_info('events') WHERE (\"notnull\"=1 AND dflt_value IS NULL) OR pk>0")
-  vals=$(sqlite3 "$1" "SELECT group_concat(CASE name WHEN 'id' THEN '''ev-$2''' WHEN 'thread_id' THEN '''$2''' WHEN 'scope_kind' THEN '''thread''' ELSE CASE WHEN type LIKE 'int%' THEN '0' ELSE '''x''' END END) FROM pragma_table_info('events') WHERE (\"notnull\"=1 AND dflt_value IS NULL) OR pk>0")
+  vals=$(sqlite3 "$1" "SELECT group_concat(CASE name WHEN 'id' THEN '''ev-$2''' WHEN 'thread_id' THEN '''$2''' WHEN 'scope_kind' THEN '''thread''' WHEN 'type' THEN '''thread/identity''' ELSE CASE WHEN type LIKE 'int%' THEN '0' ELSE '''x''' END END) FROM pragma_table_info('events') WHERE (\"notnull\"=1 AND dflt_value IS NULL) OR pk>0")
   sqlite3 "$1" "PRAGMA foreign_keys=OFF; INSERT INTO events ($cols, provider_thread_id) VALUES ($vals, '$4');"
 }
 insert_thread "$A/.bb/bb.db" e2e-cl claude-code $CL

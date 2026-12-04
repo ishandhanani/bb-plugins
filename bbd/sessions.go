@@ -14,10 +14,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
-	"time"
 
 	_ "modernc.org/sqlite"
 )
@@ -49,76 +47,45 @@ func openSQLite(path string, readOnly bool) (*sql.DB, error) {
 	return db, nil
 }
 
-// refScan remembers which provider sessions each bb thread has used. A full
-// scan of events reads all of bb.db (seconds on a 1.5 GB db), so after the
-// first one we only read events past the highest rowid seen, and redo the
-// full scan hourly in case bb's VACUUM renumbered rowids or pruned events.
-type refScan struct {
-	lastRowid int64
-	fullAt    time.Time
-	byThread  map[string]map[string]bool
-}
-
 // referencedSessions returns provider -> provider session ids for every bb
 // thread that still exists. Agent session files are only worth syncing when
 // a bb thread points at them; everything else in ~/.claude is noise.
-func (r *refScan) referencedSessions(bbDB string) (map[string][]string, error) {
+//
+// A thread gets a provider session through a thread/identity event, and bb
+// keeps a partial index on those (events_provider_identity_idx), so this
+// reads a few thousand index entries where a scan of every event with a
+// provider_thread_id reads most of bb.db: 5 ms against 630 ms on a 1.5 GB
+// bb.db with 2.1 M events, for the same 703 pairs. That is cheap enough to
+// run in full on every pass, so there is no rowid watermark to keep (SQLite
+// is free to renumber the rowids of events in a VACUUM).
+func referencedSessions(bbDB string) (map[string][]string, error) {
 	db, err := openSQLite(bbDB, true)
 	if err != nil {
 		return nil, err
 	}
 	defer db.Close()
-	var maxRowid int64
-	if err := db.QueryRow(`SELECT ifnull(max(rowid),0) FROM events`).Scan(&maxRowid); err != nil {
-		return nil, err
-	}
-	if r.byThread == nil || maxRowid < r.lastRowid || time.Since(r.fullAt) > time.Hour {
-		r.byThread, r.lastRowid, r.fullAt = map[string]map[string]bool{}, 0, time.Now()
-	}
-	rows, err := db.Query(`SELECT rowid, thread_id, provider_thread_id FROM events
-		WHERE rowid > ? AND provider_thread_id IS NOT NULL`, r.lastRowid)
-	if err != nil {
-		return nil, err
-	}
-	for rows.Next() {
-		var rowid int64
-		var th, id string
-		if err := rows.Scan(&rowid, &th, &id); err != nil {
-			rows.Close()
-			return nil, err
-		}
-		if r.byThread[th] == nil {
-			r.byThread[th] = map[string]bool{}
-		}
-		r.byThread[th][id] = true
-		r.lastRowid = max(r.lastRowid, rowid)
-	}
-	rows.Close()
-	r.lastRowid = max(r.lastRowid, maxRowid)
-
-	// Threads are few; read them fresh so deletions apply at once.
-	rows, err = db.Query(`SELECT id, provider_id FROM threads WHERE deleted_at IS NULL`)
+	rows, err := db.Query(`SELECT DISTINCT t.provider_id, e.provider_thread_id
+		FROM events e JOIN threads t ON t.id = e.thread_id
+		WHERE e.type = 'thread/identity' AND e.provider_thread_id IS NOT NULL
+		AND t.deleted_at IS NULL`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := map[string][]string{}
 	for rows.Next() {
-		var th, p string
-		if err := rows.Scan(&th, &p); err != nil {
+		var p, id string
+		if err := rows.Scan(&p, &id); err != nil {
 			return nil, err
 		}
-		for id := range r.byThread[th] {
-			// Ids become path parts; refuse anything that could escape.
-			if id == "" || strings.ContainsAny(id, "/\\") || strings.HasPrefix(id, ".") {
-				continue
-			}
-			out[p] = append(out[p], id)
+		// Ids become path parts; refuse anything that could escape.
+		if id == "" || strings.ContainsAny(id, "/\\") || strings.HasPrefix(id, ".") {
+			continue
 		}
+		out[p] = append(out[p], id)
 	}
 	for p := range out {
 		sort.Strings(out[p])
-		out[p] = slices.Compact(out[p])
 	}
 	return out, rows.Err()
 }
@@ -138,7 +105,7 @@ func markAppendable(items []item) []item {
 // it could not find on this box, so their copies in the bucket are kept: a
 // missing file here is not a reason to delete the other box's copy.
 func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
-	refs, err := s.refs.referencedSessions(filepath.Join(s.home, ".bb", "bb.db"))
+	refs, err := referencedSessions(filepath.Join(s.home, ".bb", "bb.db"))
 	if err != nil {
 		return nil, nil, fmt.Errorf("read bb.db threads: %w", err)
 	}

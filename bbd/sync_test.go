@@ -170,7 +170,7 @@ func seedBBDB(t *testing.T, home string) *sql.DB {
 	for _, q := range []string{
 		`PRAGMA journal_mode=WAL`,
 		`CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER)`,
-		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT)`,
+		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL)`,
 		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BLOB)`,
 	} {
 		if _, err := w.Exec(q); err != nil {
@@ -419,5 +419,56 @@ func TestRestoreFileDirectorySwap(t *testing.T) {
 	sync("directory became a symlink")
 	if got, err := os.Readlink(filepath.Join(homeB, ".bb", "ts", "x")); err != nil || got != "elsewhere" {
 		t.Fatalf("x -> %q (%v)", got, err)
+	}
+}
+
+// Which sessions a thread uses is read in full on every pass. The scan used
+// to resume from the highest events rowid it had seen. events has a text
+// primary key, and SQLite lets VACUUM renumber the rowids of such a table;
+// a session first referenced after that could land at or below the
+// watermark and stay unsynced until the hourly full scan. SQLite 3.45 and
+// 3.53 happen to keep the rowids, so the test renumbers them by hand.
+func TestSessionReferencedAfterRowidsRenumber(t *testing.T) {
+	home := t.TempDir()
+	w := seedBBDB(t, home)
+	exec := func(q string) {
+		t.Helper()
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL), ('gone', 'claude-code', 1)`)
+	exec(`INSERT INTO events VALUES ('e1','t1','sess-old','thread/identity'), ('e2','t1','sess-old','item/completed'),
+		('e3','t1','sess-old','item/completed'), ('e4','t1','sess-old','item/completed'), ('e5','gone','sess-gone','thread/identity')`)
+	for _, id := range []string{"sess-old", "sess-new", "sess-gone", "sess-stray"} {
+		mustWrite(t, filepath.Join(home, ".claude", "projects", "p", id+".jsonl"), "{}\n")
+	}
+	s := newSyncer(home, t.TempDir(), nil, slog.Default())
+	rels := func() []string {
+		t.Helper()
+		items, _, err := s.sessionItems()
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, it := range items {
+			out = append(out, filepath.Base(it.rel))
+		}
+		return out
+	}
+	if got := rels(); !reflect.DeepEqual(got, []string{"sess-old.jsonl"}) {
+		t.Fatalf("referenced sessions = %v", got)
+	}
+
+	// bb prunes three events and a VACUUM packs the surviving rowids down;
+	// the thread then moves to a new provider session, and the three new
+	// events take the freed rowids. A non-identity event that carries a
+	// session id introduces nothing.
+	exec(`DELETE FROM events WHERE id IN ('e2','e3','e4')`)
+	exec(`UPDATE events SET rowid = 2 WHERE id = 'e5'`)
+	exec(`INSERT INTO events VALUES ('e6','t1','sess-new','thread/identity'), ('e7','t1','sess-new','item/completed'),
+		('e8','t1','sess-stray','item/completed')`)
+	if got := rels(); !reflect.DeepEqual(got, []string{"sess-new.jsonl", "sess-old.jsonl"}) {
+		t.Fatalf("referenced sessions after the renumbering = %v", got)
 	}
 }

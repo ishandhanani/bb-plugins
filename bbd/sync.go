@@ -92,7 +92,6 @@ type Syncer struct {
 	// bytes are in the bucket only once the pass's manifest is written, so
 	// Upload merges staged into cache after that PUT and drops it otherwise.
 	staged map[string]cacheEnt
-	refs   refScan
 
 	// bb.db block recipe and dirty-check fingerprint of the last manifest
 	// this box wrote or restored. Never ahead of the bucket.

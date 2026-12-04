@@ -250,7 +250,7 @@ func TestBBDBIncrementalSyncAndVacuum(t *testing.T) {
 		`PRAGMA journal_mode=WAL`,
 		`PRAGMA wal_autocheckpoint=0`,
 		`CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER)`,
-		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT)`,
+		`CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL)`,
 		`CREATE TABLE blobs (id INTEGER PRIMARY KEY, body BLOB)`,
 	} {
 		if _, err := w.Exec(q); err != nil {
@@ -345,9 +345,9 @@ func TestAppendOnlyJSONLIncremental(t *testing.T) {
 	db, _ := openSQLite(dbA, false)
 	db.Exec(`PRAGMA journal_mode=WAL;
 		CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER);
-		CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT);
+		CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL);
 		INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
-		INSERT INTO events VALUES ('e1', 't1', 'sess-1');`)
+		INSERT INTO events VALUES ('e1', 't1', 'sess-1', 'thread/identity');`)
 	db.Close()
 
 	rel := ".claude/projects/p/sess-1.jsonl"
@@ -573,7 +573,7 @@ func TestPackCompaction(t *testing.T) {
 	}
 	db.Exec(`PRAGMA journal_mode=WAL;
 		CREATE TABLE threads (id TEXT PRIMARY KEY, provider_id TEXT NOT NULL, deleted_at INTEGER);
-		CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT);`)
+		CREATE TABLE events (id TEXT PRIMARY KEY, thread_id TEXT NOT NULL, provider_thread_id TEXT, type TEXT NOT NULL);`)
 	db.Close()
 
 	syA := newSyncer(homeA, stateA, b, slog.Default())
