@@ -570,3 +570,64 @@ func TestPruneNeedsTheCurrentManifest(t *testing.T) {
 		t.Fatal("take pruned with the manifest it read before restoring")
 	}
 }
+
+// manifest.json is guarded by its ETag alone, and an owner that is taken
+// over (not released) may still be inside a pass with the ETag of the
+// manifest the taker restored. take has to make that ETag stale; and when
+// the old owner publishes first, take has to restore what it published.
+func TestTakeFencesManifest(t *testing.T) {
+	ctx := context.Background()
+	nop := func() error { return nil }
+
+	t.Run("old owner cannot publish after the take", func(t *testing.T) {
+		b, _ := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		if err := a.loadManifest(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if err := newTestBox(t, b, "b").Take(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		// a has not looked at the lease yet and finishes a pass.
+		mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "late.txt"), "written after the take")
+		if _, err := a.sy.Upload(ctx, a.manifest, &a.metag, 1, nop); !errors.Is(err, errPrecondition) {
+			t.Fatalf("old owner's upload after the take = %v, want a refused manifest write", err)
+		}
+	})
+
+	t.Run("old owner publishes during the take", func(t *testing.T) {
+		b, ms := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		if err := a.loadManifest(ctx); err != nil {
+			t.Fatal(err)
+		}
+		bx := newTestBox(t, b, "b")
+		published := false
+		ms.onPut = func(key string) (int, bool) {
+			// b is writing the lease it takes: it has restored already.
+			if key == "bbd/"+leaseKey && !published && bbState(bx) == "inactive" {
+				published = true
+				mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "late.txt"), "published during the take")
+				if _, err := a.sy.Upload(ctx, a.manifest, &a.metag, 1, nop); err != nil {
+					t.Error(err)
+				}
+			}
+			return 0, true
+		}
+		mustWrite(t, filepath.Join(bx.cfg.Home, "bb.state"), "active") // so the take's stop is visible
+		if err := bx.Take(ctx, true); err != nil {
+			t.Fatal(err)
+		}
+		if !published {
+			t.Fatal("the old owner never got to publish")
+		}
+		if got, _ := os.ReadFile(filepath.Join(bx.cfg.Home, ".bb", "late.txt")); string(got) != "published during the take" {
+			t.Fatalf("b has %q, want what the old owner published last", got)
+		}
+		if m := bx.manifestInBucket(t); m.Epoch != 2 {
+			t.Fatalf("manifest epoch %d after the take, want 2", m.Epoch)
+		}
+	})
+}

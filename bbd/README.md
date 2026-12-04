@@ -31,9 +31,12 @@ The owner's daemon:
   (minus logs, runtime, worktrees, bin, locks and per-box json), and
   incremental deltas for the Claude Code, Codex and Devin sessions that live
   bb threads point at;
-- updates `manifest.json` with `If-Match` (so a box that lost the lease can
-  never replace the new owner's manifest) and periodically compacts sparse
-  packs and prunes packs older than the previous tenure;
+- updates `manifest.json` with `If-Match` and periodically compacts sparse
+  packs and prunes packs older than the previous tenure. A box that lost the
+  lease cannot replace the new owner's manifest: `take` rewrites
+  `manifest.json` once as soon as it has the lease, which makes the ETag the
+  old owner holds stale, and if the old owner published first, `take`
+  restores again from what it published;
 - on a takeover request: stops bb-app, runs one final upload pass, and marks
   the lease released to the requester. If that pass could not read an item
   (the owner's log names it), the owner keeps the lease and tries again on

@@ -472,6 +472,32 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		fmt.Printf("asked %s to release (epoch %d)\n", l.Owner, epoch)
 	}
 
+	// restore makes this box match the manifest the bucket holds.
+	restore := func() error {
+		if err := d.loadManifest(ctx); err != nil {
+			return err
+		}
+		dl, tot, err := d.sy.restoreBBDB(ctx, d.manifest.BBDB)
+		if err != nil {
+			return err
+		}
+		fmt.Printf("restored bb.db (%d/%d blocks downloaded)\n", dl, tot)
+		fmt.Printf("restoring %d files and sessions\n", len(d.manifest.Files))
+		if err := d.sy.ApplyFiles(ctx, d.manifest); err != nil {
+			// --force may accept items that could not be put in place. It
+			// never accepts a tree that was not restored: the first upload
+			// from here would publish this box's old tree as the truth.
+			if !errors.Is(err, errPartialRestore) {
+				return fmt.Errorf("%w; nothing taken, bb-app left stopped", err)
+			}
+			if !force {
+				return fmt.Errorf("%w; nothing taken, bb-app left stopped (use --force to take anyway)", err)
+			}
+			fmt.Fprintf(os.Stderr, "bbd: warning: %v (logged above); taking anyway because of --force. Those items keep this box's copy, which the next upload publishes\n", err)
+		}
+		return nil
+	}
+
 	deadline := time.Now().Add(d.cfg.TakeWait)
 	var nl *Lease
 	for attempt := 0; ; attempt++ {
@@ -505,26 +531,8 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		if err := d.cfg.stopBB(); err != nil {
 			return err
 		}
-		if err := d.loadManifest(ctx); err != nil {
+		if err := restore(); err != nil {
 			return err
-		}
-		dl, tot, err := d.sy.restoreBBDB(ctx, d.manifest.BBDB)
-		if err != nil {
-			return err
-		}
-		fmt.Printf("restored bb.db (%d/%d blocks downloaded)\n", dl, tot)
-		fmt.Printf("restoring %d files and sessions\n", len(d.manifest.Files))
-		if err := d.sy.ApplyFiles(ctx, d.manifest); err != nil {
-			// --force may accept items that could not be put in place. It
-			// never accepts a tree that was not restored: the first upload
-			// from here would publish this box's old tree as the truth.
-			if !errors.Is(err, errPartialRestore) {
-				return fmt.Errorf("%w; nothing taken, bb-app left stopped", err)
-			}
-			if !force {
-				return fmt.Errorf("%w; nothing taken, bb-app left stopped (use --force to take anyway)", err)
-			}
-			fmt.Fprintf(os.Stderr, "bbd: warning: %v (logged above); taking anyway because of --force. Those items keep this box's copy, which the next upload publishes\n", err)
 		}
 
 		// The compare-and-swap against the lease we decided on is what
@@ -548,6 +556,33 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		fmt.Println("lease changed while restoring; restoring again")
 	}
 	asked = false // the lease is ours; its takeover request went with the old one
+
+	// Fence the manifest. An owner that was taken over rather than released
+	// may still be inside a pass, holding the ETag of the manifest we just
+	// restored, and manifest.json is guarded by that ETag alone. Writing it
+	// once from here makes that ETag stale, so the old owner's PUT fails.
+	// If ours fails instead, the old owner got in first: what it published
+	// is newer than what we restored, so restore again and retry.
+	for attempt := 0; ; attempt++ {
+		fenced := *d.manifest
+		if fenced.Epoch != nl.Epoch {
+			// As on the first upload of a tenure: keep the last tenure's packs.
+			fenced.PrevPacks = directLivePacks(d.manifest)
+			fenced.Epoch = nl.Epoch
+		}
+		metag, err := d.b.PutJSON(ctx, manifestKey, &fenced, d.metag, false)
+		if err == nil {
+			d.manifest, d.metag = &fenced, metag
+			break
+		}
+		if !errors.Is(err, errPrecondition) || attempt >= 2 {
+			return fmt.Errorf("fence manifest: %w; the lease is taken but bb-app is not started, run take again", err)
+		}
+		fmt.Println("the previous owner published after the restore; restoring again")
+		if err := restore(); err != nil {
+			return err
+		}
+	}
 	if err := saveLocal(d.cfg.State, Local{Epoch: nl.Epoch, Held: true}); err != nil {
 		return err
 	}
