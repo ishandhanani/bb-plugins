@@ -235,6 +235,11 @@ type Syncer struct {
 	failed     []string
 	unreadDirs []string
 
+	// devinSeen is what devinItems last answered, and devinKey the state
+	// of sessions.db it answered for.
+	devinKey  string
+	devinSeen []item
+
 	// packSeq is the highest pack sequence this process has handed out;
 	// see packNamer. packTag is this syncer's part of every pack key it
 	// writes; see taggedPackKey.

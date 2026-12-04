@@ -562,6 +562,42 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 		t.Fatalf("delta from the importing box repeats rows it imported: %s", fromB.String())
 	}
 
+	// 2c. A message already sent is rewritten in place to another length:
+	// no row is new and none is gone, yet the next segment must be a full
+	// one, or the rewrite never leaves this box. The cheap probe that
+	// decides whether to export at all must see such a rewrite too.
+	fp := func() string {
+		t.Helper()
+		items, err := a.devinItems([]string{"s1"}, map[string]bool{})
+		if err != nil || len(items) != 1 {
+			t.Fatalf("devinItems = %v, %v", items, err)
+		}
+		return items[0].fp
+	}
+	before := fp()
+	exec(a, `UPDATE tool_call_state SET j='{"status":"redone, and longer"}' WHERE session_id='s1' AND tool_call_id='tc1'`)
+	if fp() == before {
+		t.Fatal("fingerprint unchanged after a tool call was rewritten in place")
+	}
+	before = fp()
+	if fp() != before {
+		t.Fatal("fingerprint moved with nothing written")
+	}
+	exec(a, `UPDATE message_nodes SET chat_message='{"content":"first, edited"}' WHERE session_id='s1' AND node_id=1`)
+	if fp() == before {
+		t.Fatal("fingerprint unchanged after a message was rewritten in place")
+	}
+	var rewritten bytes.Buffer
+	if wmA2, mode, err = a.exportDevinDelta("s1", wmA2, &rewritten); err != nil || mode != "full" {
+		t.Fatalf("segment after an in-place rewrite: mode=%s err=%v, want full", mode, err)
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{rewritten.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+	if n := queryInt(b, `SELECT count(*) FROM message_nodes WHERE session_id='s1' AND chat_message='{"content":"first, edited"}'`); n != 1 {
+		t.Fatal("the rewritten message did not reach B")
+	}
+
 	// 3. Delete a prior message_node on A -> exporter must detect deletion and fall back to "full".
 	exec(a, `DELETE FROM message_nodes WHERE session_id='s1' AND node_id=2`)
 	var resetBuf bytes.Buffer

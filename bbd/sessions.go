@@ -225,9 +225,25 @@ func (s *Syncer) devinDB() string {
 // rows are rewritten in place it is a hash of every row, by primary key: the
 // next delta carries the rows whose hash changed and the keys that are gone.
 type tableWM struct {
-	MaxRowid int64             `json:"max_rowid"`
-	Count    int64             `json:"count"`
-	Rows     map[string]string `json:"rows"`
+	MaxRowid int64 `json:"max_rowid"`
+	Count    int64 `json:"count"`
+	// Bytes is lenExpr summed over the rows at or below MaxRowid. Rows of
+	// an append-only table are not sent twice, so one that Devin rewrites
+	// in place would never reach the other box. A rewrite that changes a
+	// value's length changes this sum, and the next segment is then a full
+	// one. A rewrite of the same length is not seen.
+	Bytes int64             `json:"bytes"`
+	Rows  map[string]string `json:"rows"`
+}
+
+// lenExpr is SQL for the byte length of the columns of t that are copied.
+// SQLite takes it from the row's header and does not read the values.
+func lenExpr(t devinTable) string {
+	parts := make([]string, len(t.cols))
+	for i, c := range t.cols {
+		parts[i] = `ifnull(octet_length(` + qident(c) + `),0)`
+	}
+	return `(` + strings.Join(parts, `+`) + `)`
 }
 
 type devinTable struct {
@@ -389,6 +405,17 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 	} else if err != nil {
 		return nil, err
 	}
+	// The probes below read every referenced session, about 30 ms for a
+	// dozen real ones, and Devin is idle on most passes: when neither the
+	// database nor its WAL has been written since the last pass, the last
+	// answer stands.
+	key := statFP(path) + "|" + statFP(path+"-wal") + "|" + strings.Join(ids, ",")
+	if key == s.devinKey {
+		for _, it := range s.devinSeen {
+			found[it.abs] = true
+		}
+		return s.devinSeen, nil
+	}
 	db, err := openSQLite(path, true)
 	if err != nil {
 		return nil, err
@@ -407,9 +434,12 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 		} else if n == 0 {
 			continue
 		}
-		// Row counts and the highest rowid per table, plus the whole
-		// sessions row (Devin bumps last_activity_at as it works). Reading
-		// every row's length instead costs seconds on a 700 MB db.
+		// Per table: the row count, the highest rowid, and the byte
+		// length of the rows (lenExpr), which moves when Devin rewrites a
+		// row in place to another length, a tool call going from running
+		// to done for one. For sessions, the whole row: Devin bumps
+		// last_activity_at as it works. A rewrite that keeps every length
+		// and leaves the session row alone is not seen here.
 		h := sha256.New()
 		for _, t := range tabs {
 			parts := []string{"count(*)", "ifnull(max(rowid),0)"}
@@ -417,6 +447,8 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 				for _, c := range t.cols {
 					parts = append(parts, "ifnull(quote("+qident(c)+"),'')")
 				}
+			} else {
+				parts = append(parts, "ifnull(sum("+lenExpr(t)+"),0)")
 			}
 			var probe string
 			q := `SELECT ` + strings.Join(parts, "||','||") + ` FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ?`
@@ -428,6 +460,7 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 		found[id] = true
 		items = append(items, item{rel: "@devin/" + id + ".jsonl", kind: kindDevin, abs: id, fp: hex.EncodeToString(h.Sum(nil))[:32]})
 	}
+	s.devinKey, s.devinSeen = key, items
 	return items, nil
 }
 
@@ -481,12 +514,14 @@ func (s *Syncer) exportDevinDelta(id string, prevWM map[string]tableWM, w io.Wri
 				}
 				continue
 			}
-			var cnt int64
-			q := `SELECT count(*) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid <= ?`
-			if err := tx.QueryRowContext(ctx, q, id, pw.MaxRowid).Scan(&cnt); err != nil {
+			// The rows already sent must all still be there, and none of
+			// them rewritten to another length.
+			var cnt, size int64
+			q := `SELECT count(*), ifnull(sum(` + lenExpr(t) + `),0) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid <= ?`
+			if err := tx.QueryRowContext(ctx, q, id, pw.MaxRowid).Scan(&cnt, &size); err != nil {
 				return nil, "", err
 			}
-			if cnt != pw.Count {
+			if cnt != pw.Count || size != pw.Bytes {
 				ok = false
 				break
 			}
@@ -552,6 +587,12 @@ func (s *Syncer) exportDevinDelta(id string, prevWM map[string]tableWM, w io.Wri
 				del[c] = vals[i]
 			}
 			if err := enc.Encode(devinLine{Table: t.name, Del: del}); err != nil {
+				return nil, "", err
+			}
+		}
+		if t.rowidPK {
+			q := `SELECT ifnull(sum(` + lenExpr(t) + `),0) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ? AND rowid <= ?`
+			if err := tx.QueryRowContext(ctx, q, id, wm.MaxRowid).Scan(&wm.Bytes); err != nil {
 				return nil, "", err
 			}
 		}
@@ -722,12 +763,12 @@ func (s *Syncer) importDevinSegments(id string, segs [][]byte) (map[string]table
 		if !t.rowidPK {
 			continue
 		}
-		var cnt, maxR int64
-		q := `SELECT count(*), ifnull(max(rowid),0) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ?`
-		if err := conn.QueryRowContext(ctx, q, id).Scan(&cnt, &maxR); err != nil {
+		var cnt, maxR, size int64
+		q := `SELECT count(*), ifnull(max(rowid),0), ifnull(sum(` + lenExpr(t) + `),0) FROM ` + qident(t.name) + ` WHERE ` + qident(t.key) + ` = ?`
+		if err := conn.QueryRowContext(ctx, q, id).Scan(&cnt, &maxR, &size); err != nil {
 			return nil, err
 		}
-		wm[t.name] = tableWM{MaxRowid: maxR, Count: cnt}
+		wm[t.name] = tableWM{MaxRowid: maxR, Count: cnt, Bytes: size}
 	}
 	if _, err := conn.ExecContext(ctx, "COMMIT"); err != nil {
 		return nil, err
