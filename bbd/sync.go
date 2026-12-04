@@ -43,7 +43,12 @@ const (
 	manifestKey      = "manifest.json"
 	manifestVersion  = 3
 	maxDeltaSegments = 32
-	// fileChunkCount is how many chunks the file table is split into.
+	// fileChunkCount is how many chunks the file table is split into. It
+	// is part of the manifest layout, as is the hash in fileChunkOf: an
+	// entry is found, and replaced, in the chunk the two name. With either
+	// changed, an updated entry would land in another chunk while its old
+	// copy stayed behind, and loadFiles would merge the two in no set
+	// order. Changing either needs a new manifestVersion.
 	fileChunkCount = 256
 )
 
