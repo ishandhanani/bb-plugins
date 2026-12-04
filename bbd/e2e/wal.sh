@@ -25,7 +25,8 @@ daemon B
 sleep 3
 
 "${NODE:-node}" "$(dirname "$0")/bbwriter.js" "$DB" "$DURATION" | tee "$WORK/writer.log"
-grep -q "0 failed with SQLITE_BUSY" "$WORK/writer.log" || die "bbwriter hit SQLITE_BUSY during sync"
+# ", 0 failed": a bare "0 failed" would also match 10 or 100 failures.
+grep -q ", 0 failed with SQLITE_BUSY" "$WORK/writer.log" || die "bbwriter hit SQLITE_BUSY during sync"
 WANT=$(sqlite3 "$DB" .sha3sum)
 
 t0=$SECONDS
