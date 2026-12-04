@@ -134,7 +134,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 					continue // <id>.jsonl must be a file, <id> a dir
 				}
 				found[id] = true
-				items = append(items, markAppendable(s.walkPlain(filepath.Join(root, p.Name(), e.Name()), s.unread))...)
+				items = append(items, markAppendable(s.walkPlain(filepath.Join(root, p.Name(), e.Name()), 0, s.unread))...)
 			}
 		}
 	}
@@ -161,7 +161,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 				for _, id := range ids {
 					if want[id] && strings.HasSuffix(base, "-"+id) {
 						found[id] = true
-						items = append(items, markAppendable(s.walkPlain(p, s.unread))...)
+						items = append(items, markAppendable(s.walkPlain(p, 0, s.unread))...)
 					}
 				}
 				return nil

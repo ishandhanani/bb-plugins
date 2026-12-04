@@ -233,6 +233,9 @@ type Syncer struct {
 	failed     []string
 	unreadDirs []string
 
+	// bbItems is how many items the last walk of ~/.bb found.
+	bbItems int
+
 	// devinSeen is what devinItems last answered, and devinKey the state
 	// of sessions.db it answered for.
 	devinKey  string
@@ -246,7 +249,7 @@ type Syncer struct {
 }
 
 func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
-	s := &Syncer{home: home, state: state, b: b, log: log, cache: map[string]cacheEnt{}, bbSeed: maphash.MakeSeed()}
+	s := &Syncer{home: filepath.Clean(home), state: state, b: b, log: log, cache: map[string]cacheEnt{}, bbSeed: maphash.MakeSeed()}
 	var tag [4]byte
 	rand.Read(tag[:])
 	s.packTag = hex.EncodeToString(tag[:])
@@ -390,13 +393,16 @@ func (s *Syncer) underUnread(p string) bool {
 }
 
 // walkPlain lists files under root (or root itself) as items keyed by their
-// path relative to $HOME. onErr, when not nil, is told each path that could
-// not be read; the walk goes on without it.
-func (s *Syncer) walkPlain(root string, onErr func(rel string, err error)) []item {
-	var out []item
+// path relative to $HOME; root must lie under s.home. hint is how many items
+// to expect. onErr, when not nil, is told each path that could not be read;
+// the walk goes on without it.
+func (s *Syncer) walkPlain(root string, hint int, onErr func(rel string, err error)) []item {
+	out := make([]item, 0, hint)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		rel, _ := filepath.Rel(s.home, p)
-		rel = filepath.ToSlash(rel)
+		// Every path the walk hands over starts with s.home and a
+		// separator, both in clean form, so the relative path is what
+		// follows. filepath.Rel cleans both paths again for every file.
+		rel := filepath.ToSlash(p[len(s.home)+1:])
 		if err != nil {
 			// root itself, or a directory that could not be listed.
 			if onErr != nil {
@@ -448,7 +454,8 @@ func mustReadlink(p string) string {
 }
 
 func (s *Syncer) collect() ([]item, []string, error) {
-	items := s.walkPlain(filepath.Join(s.home, ".bb"), s.unread)
+	items := s.walkPlain(filepath.Join(s.home, ".bb"), s.bbItems, s.unread)
+	s.bbItems = len(items)
 	sess, missing, err := s.sessionItems()
 	if err != nil {
 		return nil, nil, err
@@ -1066,7 +1073,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	// into a directory, or the reverse, the old entry here is in the way of
 	// the new one.
 	var removed int
-	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), nil) {
+	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), len(m.Files), nil) {
 		if _, ok := m.Files[it.rel]; ok {
 			continue
 		}

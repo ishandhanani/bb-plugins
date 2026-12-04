@@ -534,7 +534,7 @@ func TestWalkFingerprintMatchesStatFP(t *testing.T) {
 	mustWrite(t, filepath.Join(home, ".bb", "run.sh"), "#!/bin/sh\n")
 	os.Chmod(filepath.Join(home, ".bb", "run.sh"), 0o755)
 	s := &Syncer{home: home}
-	items := s.walkPlain(filepath.Join(home, ".bb"), nil)
+	items := s.walkPlain(filepath.Join(home, ".bb"), 0, nil)
 	if len(items) != 2 {
 		t.Fatalf("items = %+v", items)
 	}
@@ -1334,5 +1334,23 @@ func TestPluginDBSyncsByBlock(t *testing.T) {
 	}
 	if err := got.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
 		t.Fatalf("restored database integrity: %q (%v)", check, err)
+	}
+}
+
+// The walk takes an item's path relative to $HOME by cutting the home prefix
+// off. That has to hold for a home given with a trailing slash too.
+func TestWalkRelativePaths(t *testing.T) {
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a")
+	mustWrite(t, filepath.Join(home, ".bb", "sub", "b.txt"), "b")
+	for _, given := range []string{home, home + "/"} {
+		s := newSyncer(given, t.TempDir(), nil, slog.Default())
+		var rels []string
+		for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), 0, nil) {
+			rels = append(rels, it.rel)
+		}
+		if want := []string{".bb/a.txt", ".bb/sub/b.txt"}; !reflect.DeepEqual(rels, want) {
+			t.Errorf("home %q: walked %v, want %v", given, rels, want)
+		}
 	}
 }
