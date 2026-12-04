@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
@@ -93,6 +94,8 @@ type Syncer struct {
 	// bytes are in the bucket only once the pass's manifest is written, so
 	// Upload merges staged into cache after that PUT and drops it otherwise.
 	staged map[string]cacheEnt
+	// cacheDirty says the cache in memory differs from cache.json.
+	cacheDirty bool
 
 	// bb.db block recipe and dirty-check fingerprint of the last manifest
 	// this box wrote or restored. Never ahead of the bucket.
@@ -352,8 +355,12 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	}
 	seq := max(remote.PackSeq, s.packSeq) + 1
 	pk := packKey(epoch, seq)
-	known := collectKnownBlobs(remote, s.bbRecipe)
-	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), known)
+	// The index of every live blob is built on the first Add, so a pass
+	// that finds nothing to pack does not build it. By then syncBBDB has
+	// loaded the committed recipe if it was not in memory.
+	pw := newPackWriter(pk, filepath.Join(s.state, "tmp"), func() map[string]BlobRef {
+		return collectKnownBlobs(remote, s.bbRecipe)
+	})
 	defer pw.Abort()
 	s.staged = map[string]cacheEnt{}
 	s.failed = nil
@@ -370,12 +377,16 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	if err != nil {
 		return 0, err
 	}
-	next := make(map[string]Entry, len(remote.Files))
-	for k, v := range remote.Files {
-		next[k] = v
+	// next is the new file table. It stays nil, meaning "as remote.Files",
+	// until the first entry differs: most passes change nothing.
+	var next map[string]Entry
+	set := func(rel string, e Entry) {
+		if next == nil {
+			next = maps.Clone(remote.Files)
+		}
+		next[rel] = e
 	}
-	present := make(map[string]bool, len(items))
-	failed := map[string]bool{}
+	present := make(map[string]struct{}, len(items))
 	changedFiles := 0
 
 	for _, it := range items {
@@ -384,14 +395,13 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		if err := check(); err != nil {
 			return 0, err
 		}
-		present[it.rel] = true
+		present[it.rel] = struct{}{}
 		old, hasOld := remote.Files[it.rel]
 		ce, hasCache := s.cache[it.rel]
 
 		// Fast path: fingerprint unchanged and remote already has this entry
 		// with matching metadata.
 		if hasOld && hasCache && ce.FP == it.fp && old.Kind == it.kind && old.Mode == it.mode && old.Link == it.link && entryHasContent(old) {
-			next[it.rel] = old
 			continue
 		}
 
@@ -400,12 +410,11 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			// Files vanish under a live bb all the time, and a busy SQLite
 			// can refuse a backup. Retry next pass and keep the bucket's copy.
 			s.log.Debug("skip", "path", it.rel, "err", err)
-			failed[it.rel] = true
 			s.failed = append(s.failed, it.rel+": "+err.Error())
 			continue
 		}
-		next[it.rel] = e
 		if changed {
+			set(it.rel, e)
 			changedFiles++
 		}
 	}
@@ -413,11 +422,21 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	var deleted int
 	keepSession := sessionKeep(missing)
 	for p := range remote.Files {
-		if !present[p] && !failed[p] && !keepSession(p) {
-			delete(next, p)
-			delete(s.cache, p)
-			deleted++
+		if _, ok := present[p]; ok || keepSession(p) {
+			continue
 		}
+		if next == nil {
+			next = maps.Clone(remote.Files)
+		}
+		delete(next, p)
+		if _, ok := s.cache[p]; ok {
+			delete(s.cache, p)
+			s.cacheDirty = true
+		}
+		deleted++
+	}
+	if next == nil {
+		next = remote.Files
 	}
 
 	if !bbChanged && changedFiles == 0 && deleted == 0 {
@@ -481,9 +500,14 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 func (s *Syncer) commitStaged() {
 	for rel, ce := range s.staged {
 		s.cache[rel] = ce
+		s.cacheDirty = true
 	}
 	s.staged = nil
-	s.saveCache()
+	// cache.json is about 230 bytes a file; an idle pass must not rewrite it.
+	if s.cacheDirty {
+		s.saveCache()
+		s.cacheDirty = false
+	}
 }
 
 func entryHasContent(e Entry) bool {
@@ -587,7 +611,10 @@ func (s *Syncer) packAppend(it item, old Entry, hasOld bool, pw *PackWriter) (En
 		Segments: []BlobRef{ref},
 	}
 	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA}
-	changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || len(old.Segments) == 0
+	// One fresh segment in place of several is a change too, even when the
+	// bytes are the same: the blob just packed is only live if the manifest
+	// names it.
+	changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || len(old.Segments) != 1
 	return e, changed, nil
 }
 

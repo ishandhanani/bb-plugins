@@ -40,9 +40,12 @@ func packKey(epoch, seq int64) string {
 // upload pass into a single immutable pack file, deduplicating against any
 // content hash already live in the bucket.
 type PackWriter struct {
-	key       string
-	tmpDir    string
+	key    string
+	tmpDir string
+	// known indexes the blobs already in the bucket, by SHA-256. It comes
+	// from loadKnown on first use and then also holds what this pack adds.
 	known     map[string]BlobRef
+	loadKnown func() map[string]BlobRef
 	f         *os.File
 	tmp       string
 	off       int64
@@ -52,11 +55,23 @@ type PackWriter struct {
 	added     int
 }
 
-func newPackWriter(key, tmpDir string, known map[string]BlobRef) *PackWriter {
-	if known == nil {
-		known = map[string]BlobRef{}
+// newPackWriter starts a pack. loadKnown, when not nil, returns the blobs
+// already in the bucket to deduplicate against.
+func newPackWriter(key, tmpDir string, loadKnown func() map[string]BlobRef) *PackWriter {
+	return &PackWriter{key: key, tmpDir: tmpDir, loadKnown: loadKnown}
+}
+
+func (pw *PackWriter) lookup(sha string, size int64) (BlobRef, bool) {
+	if pw.known == nil {
+		if pw.loadKnown != nil {
+			pw.known = pw.loadKnown()
+		}
+		if pw.known == nil {
+			pw.known = map[string]BlobRef{}
+		}
 	}
-	return &PackWriter{key: key, tmpDir: tmpDir, known: known}
+	ref, ok := pw.known[sha]
+	return ref, ok && ref.Size == size
 }
 
 func (pw *PackWriter) ensureOpen() error {
@@ -92,7 +107,7 @@ func (pw *PackWriter) ensureOpen() error {
 func (pw *PackWriter) AddBytes(raw []byte) (BlobRef, error) {
 	sum := sha256.Sum256(raw)
 	sha := hex.EncodeToString(sum[:])
-	if ref, ok := pw.known[sha]; ok && ref.Size == int64(len(raw)) {
+	if ref, ok := pw.lookup(sha, int64(len(raw))); ok {
 		return ref, nil
 	}
 	if err := pw.ensureOpen(); err != nil {
@@ -135,7 +150,7 @@ func (pw *PackWriter) AddReader(r io.Reader) (BlobRef, error) {
 		return BlobRef{}, err
 	}
 	sha := hex.EncodeToString(h.Sum(nil))
-	if ref, ok := pw.known[sha]; ok && ref.Size == n {
+	if ref, ok := pw.lookup(sha, n); ok {
 		pw.f.Seek(start, io.SeekStart)
 		pw.f.Truncate(start)
 		return ref, nil

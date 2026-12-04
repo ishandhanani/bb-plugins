@@ -542,3 +542,53 @@ func TestWalkFingerprintMatchesStatFP(t *testing.T) {
 		}
 	}
 }
+
+// A pass that finds nothing changed must not rewrite cache.json (about 230
+// bytes a file, so 20 MB a minute for a real ~/.bb) or write to the bucket.
+func TestIdlePassWritesNothing(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	home, state := t.TempDir(), t.TempDir()
+	seedBBDB(t, home)
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a")
+	sy := newSyncer(home, state, b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() int {
+		t.Helper()
+		n, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil })
+		if err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	upload()
+	cache := filepath.Join(state, "cache.json")
+	before, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	puts := ms.putReqs
+
+	if n := upload(); n != 0 {
+		t.Fatalf("idle pass reported %d changes", n)
+	}
+	after, err := os.Stat(cache)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(before, after) {
+		t.Error("idle pass rewrote cache.json")
+	}
+	if ms.putReqs != puts {
+		t.Errorf("idle pass sent %d PUTs", ms.putReqs-puts)
+	}
+
+	// A change is still seen, cached, and published.
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a, changed")
+	if n := upload(); n != 1 {
+		t.Fatalf("changed pass reported %d changes", n)
+	}
+	if now, _ := os.Stat(cache); os.SameFile(before, now) {
+		t.Error("changed pass did not save the cache")
+	}
+}

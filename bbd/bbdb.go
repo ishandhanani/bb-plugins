@@ -383,11 +383,6 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 			return prev, nil, 0, fmt.Errorf("decode bb.db recipe: %w", err)
 		}
 		s.bbRecipe, s.bbFast = cur, nil
-		for _, ref := range cur.Blocks {
-			if ref.SHA != "" && ref.Pack != "" {
-				pw.known[ref.SHA] = ref
-			}
-		}
 	}
 
 	var blocks []BlobRef
