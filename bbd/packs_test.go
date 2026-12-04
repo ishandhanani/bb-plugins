@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"encoding/xml"
 	"errors"
@@ -788,5 +789,165 @@ func TestStalledRangeReadFails(t *testing.T) {
 	ms.stallGet = "bbd/" + ref.Pack
 	if err := fetch(); !errors.Is(err, errStalled) {
 		t.Fatalf("a stalled read = %v, want it reported as stalled", err)
+	}
+}
+
+// scanFile reads the database file past SQLite, so it must give the snapshot
+// SQLite gives. Both scans run inside one read transaction and are compared
+// block for block. In WAL mode a second connection writes and a third
+// checkpoints between the blocks of the first scan, so that pages move from
+// the WAL into the file, and new frames arrive, under it. A rollback-journal
+// database lets no writer in under a reader, so there the writes come
+// between the scans.
+func TestFileScanMatchesPageScan(t *testing.T) {
+	writes := []string{
+		`UPDATE t SET body = randomblob(700) WHERE id = abs(random()) % 600 + 1`,
+		`INSERT INTO t(body) VALUES (randomblob(3000))`,
+		`UPDATE t SET body = randomblob(5000) WHERE id = abs(random()) % 600 + 1`,
+		`DELETE FROM t WHERE id = (SELECT max(id) FROM t WHERE id > 600)`,
+		`UPDATE t SET body = randomblob(700) WHERE id = abs(random()) % 600 + 1`,
+		`INSERT INTO t(body) VALUES (randomblob(9000))`,
+	}
+	for _, mode := range []string{"WAL", "DELETE"} {
+		t.Run(mode, func(t *testing.T) {
+			p := filepath.Join(t.TempDir(), "x.db")
+			open := func() *sql.DB {
+				db, err := openSQLite(p, false)
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { db.Close() })
+				return db
+			}
+			w := open()
+			exec := func(q string) {
+				t.Helper()
+				if _, err := w.Exec(q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			exec(`PRAGMA page_size=1024`)
+			exec(`PRAGMA journal_mode=` + mode)
+			exec(`PRAGMA wal_autocheckpoint=0`) // pages move only when the test says so
+			exec(`PRAGMA synchronous=OFF`)      // the test does not pull the plug
+			exec(`CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`)
+			exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 600) INSERT INTO t SELECT i, randomblob(700) FROM n`)
+			ck := open()
+			for _, q := range []string{
+				`PRAGMA synchronous=OFF`,
+				`PRAGMA busy_timeout=0`, // a checkpoint under a scan gives up, it does not wait
+			} {
+				if _, err := ck.Exec(q); err != nil {
+					t.Fatal(q, err)
+				}
+			}
+			wal := mode == "WAL"
+
+			var mixed, short, clean int
+			for round := range 16 {
+				// What the scan finds: a log just truncated, a log with a
+				// few frames, a log partly copied into the file, a log
+				// with everything in it.
+				for k := range 3 {
+					exec(writes[(round+k)%len(writes)])
+				}
+				switch {
+				case round%8 == 7:
+					exec(`VACUUM`)
+				case !wal:
+				case round%4 == 0:
+					exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+				case round%4 == 1:
+					exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+					exec(writes[round%len(writes)])
+					exec(writes[1])
+				case round%4 == 2:
+					exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+					exec(writes[round%len(writes)])
+				}
+				// What readDBBlocks itself gives, whichever scan it picks,
+				// while nothing else is writing.
+				var whole [][]byte
+				if _, _, _, err := readDBBlocks(p, 4096, func(_ int, blk []byte) error {
+					whole = append(whole, bytes.Clone(blk))
+					return nil
+				}); err != nil {
+					t.Fatalf("round %d: %v", round, err)
+				}
+				func() {
+					// The raw descriptor is closed after the connection, as
+					// in readDBBlocks.
+					var f *os.File
+					defer func() { f.Close() }()
+					db, err := openSQLite(p, true)
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer db.Close()
+					tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					defer tx.Rollback()
+					sh, err := shapeOf(tx, 4096)
+					if err != nil {
+						t.Fatal(err)
+					}
+					inWAL, ok := walPages(p+"-wal", sh.pageSize)
+					if !ok {
+						t.Fatalf("round %d: WAL not readable", round)
+					}
+					if f, err = os.Open(p); err != nil {
+						t.Fatal(err)
+					}
+					if st, _ := f.Stat(); st.Size() < sh.fileSize {
+						short++
+					}
+					switch n := len(inWAL); {
+					case n == 0:
+						clean++
+					case n < int(sh.pageCount)/2:
+						mixed++
+					}
+
+					var direct [][]byte
+					if err := scanFile(tx, f, sh, inWAL, func(idx int, blk []byte) error {
+						direct = append(direct, bytes.Clone(blk))
+						if !wal || idx%16 != 3 {
+							return nil
+						}
+						exec(writes[(round+idx)%len(writes)])
+						// Busy when the scan's snapshot is in the way.
+						ck.Exec([]string{`PRAGMA wal_checkpoint(PASSIVE)`, `PRAGMA wal_checkpoint(TRUNCATE)`}[idx/16%2])
+						return nil
+					}); err != nil {
+						t.Fatalf("round %d: %v", round, err)
+					}
+					n := 0
+					if err := scanPages(tx, sh, func(idx int, blk []byte) error {
+						if idx >= len(direct) || !bytes.Equal(direct[idx], blk) {
+							t.Fatalf("round %d: block %d of %d differs (%d pages in the WAL)", round, idx, sh.numBlocks, len(inWAL))
+						}
+						if idx >= len(whole) || !bytes.Equal(whole[idx], blk) {
+							t.Fatalf("round %d: readDBBlocks gave another block %d of %d (%d pages in the WAL)", round, idx, sh.numBlocks, len(inWAL))
+						}
+						n++
+						return nil
+					}); err != nil {
+						t.Fatalf("round %d: %v", round, err)
+					}
+					if n != len(direct) || n != len(whole) {
+						t.Fatalf("round %d: %d blocks from SQLite, %d from the file, %d from readDBBlocks", round, n, len(direct), len(whole))
+					}
+				}()
+			}
+			// Without these the comparison proved less than it says.
+			if wal && (mixed == 0 || short == 0 || clean == 0) {
+				t.Errorf("scans: %d with part of the database in the WAL, %d of a file shorter than the database, %d with an empty WAL; want some of each", mixed, short, clean)
+			}
+			if !wal && clean == 0 {
+				t.Error("no scan read the whole database from the file")
+			}
+		})
 	}
 }

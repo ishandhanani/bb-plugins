@@ -7,9 +7,11 @@ import (
 	"database/sql"
 	"encoding/binary"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -211,13 +213,26 @@ func decodeRecipe(data []byte) (*BlockRecipe, error) {
 	}, nil
 }
 
-// readDBBlocks reads a consistent snapshot of a live (or stopped) WAL SQLite
-// database via sqlite_dbpage in one read-only transaction, which stays open
-// for the whole scan (about 1 s for a 1.5 GB db), so fn must not wait on
-// anything but the local disk. Pages are
-// placed at their exact byte offset (pgno-1)*pageSize so sparse gaps such as
-// SQLite's 1 GiB lock-byte page stay zero-filled at the right offset.
+// readDBBlocks reads a consistent snapshot of a live (or stopped) SQLite
+// database in one read-only transaction and hands it to fn in blocks of
+// blockSize. The transaction stays open for the whole scan, so fn must not
+// wait on anything but the local disk. Pages sit at their exact byte offset
+// (pgno-1)*pageSize, and SQLite's lock-byte page at 1 GiB is all zero.
+//
+// Where it can, it reads the database file directly and asks SQLite only for
+// the pages that have a frame in the WAL (scanFile). Reading every page
+// through sqlite_dbpage costs an allocation the size of the page each, in
+// the driver: 1.5 GB a pass for a 1.5 GB bb.db.
 func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte) error) (fileSize, pageSize, usedBlockSize int64, err error) {
+	// Closed last, after the connection: closing any descriptor of a file
+	// drops every lock this process holds on it, SQLite's included.
+	var file *os.File
+	defer func() {
+		if file != nil {
+			file.Close()
+		}
+	}()
+	before, _ := os.Stat(dbPath)
 	db, err := openSQLite(dbPath, true)
 	if err != nil {
 		return 0, 0, 0, err
@@ -230,37 +245,68 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 	}
 	defer tx.Rollback()
 
-	var pageCount int64
-	if err := tx.QueryRow(`PRAGMA page_size`).Scan(&pageSize); err != nil {
-		return 0, 0, 0, fmt.Errorf("page_size: %w", err)
+	sh, err := shapeOf(tx, blockSize)
+	if err != nil || sh.fileSize == 0 {
+		return 0, sh.pageSize, sh.blockSize, err
 	}
-	if err := tx.QueryRow(`PRAGMA page_count`).Scan(&pageCount); err != nil {
-		return 0, 0, 0, fmt.Errorf("page_count: %w", err)
+	// The snapshot is fixed by now (shapeOf read from the database), which
+	// scanFile relies on. With many pages in the WAL, one query per page
+	// is slower than the scan of all of them: after a VACUUM, say.
+	inWAL, ok := walPages(dbPath+"-wal", sh.pageSize)
+	if ok = ok && int64(len(inWAL)) <= sh.pageCount/16; ok {
+		// The file SQLite opened, or none: a database can be replaced
+		// by a rename between the two opens.
+		var now fs.FileInfo
+		if file, err = os.Open(dbPath); err == nil {
+			now, err = file.Stat()
+		}
+		ok = err == nil && os.SameFile(before, now)
 	}
-	if blockSize < pageSize {
-		blockSize = pageSize
+	if ok {
+		err = scanFile(tx, file, sh, inWAL, fn)
+	} else {
+		err = scanPages(tx, sh, fn)
 	}
-	fileSize = pageCount * pageSize
-	if fileSize == 0 {
-		return 0, pageSize, blockSize, nil
+	if err != nil {
+		return 0, 0, 0, err
 	}
-	numBlocks := (fileSize + blockSize - 1) / blockSize
+	return sh.fileSize, sh.pageSize, sh.blockSize, nil
+}
 
+// dbShape is the size of a database as one read transaction sees it.
+type dbShape struct {
+	pageSize, pageCount int64
+	fileSize, blockSize int64
+	numBlocks           int64
+}
+
+func (sh dbShape) blockLen(b int64) int64 {
+	return min(sh.blockSize, sh.fileSize-b*sh.blockSize)
+}
+
+// shapeOf reads the shape and, by reading at all, fixes tx's snapshot.
+func shapeOf(tx *sql.Tx, blockSize int64) (sh dbShape, err error) {
+	if err := tx.QueryRow(`PRAGMA page_size`).Scan(&sh.pageSize); err != nil {
+		return sh, fmt.Errorf("page_size: %w", err)
+	}
+	if err := tx.QueryRow(`PRAGMA page_count`).Scan(&sh.pageCount); err != nil {
+		return sh, fmt.Errorf("page_count: %w", err)
+	}
+	sh.blockSize = max(blockSize, sh.pageSize)
+	sh.fileSize = sh.pageCount * sh.pageSize
+	sh.numBlocks = (sh.fileSize + sh.blockSize - 1) / sh.blockSize
+	return sh, nil
+}
+
+// scanPages reads every page through sqlite_dbpage.
+func scanPages(tx *sql.Tx, sh dbShape, fn func(idx int, block []byte) error) error {
 	rows, err := tx.Query(`SELECT pgno, data FROM sqlite_dbpage ORDER BY pgno`)
 	if err != nil {
-		return 0, 0, 0, fmt.Errorf("sqlite_dbpage: %w", err)
+		return fmt.Errorf("sqlite_dbpage: %w", err)
 	}
 	defer rows.Close()
 
-	blockLen := func(b int64) int64 {
-		rem := fileSize - b*blockSize
-		if rem < blockSize {
-			return rem
-		}
-		return blockSize
-	}
-
-	buf := make([]byte, blockSize)
+	buf := make([]byte, sh.blockSize)
 	cur := int64(0)
 	for rows.Next() {
 		var pgno int64
@@ -268,36 +314,132 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 		// need not make a copy of its own for every row.
 		var data sql.RawBytes
 		if err := rows.Scan(&pgno, &data); err != nil {
-			return 0, 0, 0, err
+			return err
 		}
 		if pgno <= 0 {
 			continue
 		}
-		pageOff := (pgno - 1) * pageSize
-		if pageOff >= fileSize {
+		pageOff := (pgno - 1) * sh.pageSize
+		if pageOff >= sh.fileSize {
 			continue
 		}
-		blk := pageOff / blockSize
+		blk := pageOff / sh.blockSize
 		for cur < blk {
-			if err := fn(int(cur), buf[:blockLen(cur)]); err != nil {
-				return 0, 0, 0, err
+			if err := fn(int(cur), buf[:sh.blockLen(cur)]); err != nil {
+				return err
 			}
 			clear(buf)
 			cur++
 		}
-		copy(buf[pageOff%blockSize:], data)
+		copy(buf[pageOff%sh.blockSize:], data)
 	}
 	if err := rows.Err(); err != nil {
-		return 0, 0, 0, err
+		return err
 	}
-	for cur < numBlocks {
-		if err := fn(int(cur), buf[:blockLen(cur)]); err != nil {
-			return 0, 0, 0, err
+	for cur < sh.numBlocks {
+		if err := fn(int(cur), buf[:sh.blockLen(cur)]); err != nil {
+			return err
 		}
 		clear(buf)
 		cur++
 	}
-	return fileSize, pageSize, blockSize, nil
+	return nil
+}
+
+// walPages returns the pages that have a frame in the WAL at walPath, or
+// false when the file cannot be made sense of. A WAL that is absent or
+// empty has none.
+//
+// It is the set scanFile must not read from the database file. Every frame
+// that carries the header's salts counts, committed or not, so the set can
+// only be too large, and a page in it is read through SQLite, which is
+// always right. Frames of an earlier generation of the log, which carry
+// other salts, were copied into the database file before the log was
+// restarted.
+func walPages(walPath string, pageSize int64) (map[int64]struct{}, bool) {
+	f, err := os.Open(walPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, true
+	} else if err != nil {
+		return nil, false
+	}
+	defer f.Close()
+	var hdr [32]byte
+	if n, _ := f.ReadAt(hdr[:], 0); n == 0 {
+		return nil, true
+	} else if n < len(hdr) {
+		return nil, false
+	}
+	if magic := binary.BigEndian.Uint32(hdr[0:]); magic != 0x377f0682 && magic != 0x377f0683 {
+		return nil, false
+	}
+	if int64(binary.BigEndian.Uint32(hdr[8:])) != pageSize {
+		return nil, false
+	}
+	pages := map[int64]struct{}{}
+	var frame [24]byte
+	for off := int64(len(hdr)); ; off += int64(len(frame)) + pageSize {
+		if n, _ := f.ReadAt(frame[:], off); n < len(frame) {
+			return pages, true
+		}
+		if bytes.Equal(frame[8:16], hdr[16:24]) {
+			pages[int64(binary.BigEndian.Uint32(frame[0:]))] = struct{}{}
+		}
+	}
+}
+
+// scanFile reads the database file itself, one block per read into one
+// buffer, and takes from SQLite only the pages in inWAL. tx must already
+// hold its snapshot, and inWAL must have been read after that.
+//
+// Why the file is the snapshot for every other page: a checkpoint copies WAL
+// frames into the file only up to the oldest snapshot still open, which is
+// ours or older. A page with no frame at or below our snapshot is therefore
+// not written while tx is open, and what the file holds for it is what the
+// snapshot sees. A page with such a frame may be written, or not yet; it is
+// in inWAL, because every frame the snapshot includes was in the log before
+// the snapshot began, and inWAL was read after. The log cannot be restarted
+// under a snapshot that uses it, and if the snapshot uses none of it,
+// checkpoints are shut out of the file for as long as tx is open. A
+// database in rollback-journal mode has no WAL, and no writer can touch its
+// file under a read transaction.
+func scanFile(tx *sql.Tx, f *os.File, sh dbShape, inWAL map[int64]struct{}, fn func(idx int, block []byte) error) error {
+	page, err := tx.Prepare(`SELECT data FROM sqlite_dbpage WHERE pgno = ?`)
+	if err != nil {
+		return fmt.Errorf("sqlite_dbpage: %w", err)
+	}
+	defer page.Close()
+
+	perBlock := sh.blockSize / sh.pageSize
+	lockPage := 0x40000000/sh.pageSize + 1 // SQLite never uses it; sqlite_dbpage gives zeros
+	buf := make([]byte, sh.blockSize)
+	for b := int64(0); b < sh.numBlocks; b++ {
+		blk := buf[:sh.blockLen(b)]
+		// The file can end before the snapshot's database does: pages
+		// added since the last checkpoint are in the WAL only.
+		n, err := f.ReadAt(blk, b*sh.blockSize)
+		if err != nil && err != io.EOF {
+			return err
+		}
+		clear(blk[n:])
+		for i := int64(0); i < int64(len(blk))/sh.pageSize; i++ {
+			pgno, at := b*perBlock+i+1, blk[i*sh.pageSize:(i+1)*sh.pageSize]
+			if pgno == lockPage {
+				clear(at)
+			} else if _, ok := inWAL[pgno]; ok {
+				var data []byte
+				if err := page.QueryRow(pgno).Scan(&data); err != nil {
+					return fmt.Errorf("sqlite_dbpage %d: %w", pgno, err)
+				}
+				clear(at)
+				copy(at, data)
+			}
+		}
+		if err := fn(int(b), blk); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Local raw block-hash cache so restore avoids re-scanning an unchanged local
@@ -421,7 +563,7 @@ type bbScan struct {
 	fast   []uint64
 }
 
-// syncBBDB scans bb.db via sqlite_dbpage and packs only changed 64 KB blocks
+// syncBBDB scans bb.db (readDBBlocks) and packs only changed 64 KB blocks
 // into pw. When bb.db changed it returns the new BBDBManifest together with
 // the state that goes with it; the caller installs that state on the syncer
 // only after the manifest is written, because until then the blocks it names

@@ -842,7 +842,7 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 }
 
 // packSQLite sends a plugin's SQLite database the way bb.db is sent: read in
-// one snapshot through sqlite_dbpage and cut into 64 KB blocks, each a blob
+// one snapshot (readDBBlocks) and cut into 64 KB blocks, each a blob
 // of its own. A block the bucket already has costs its hash and nothing
 // more, so a pass uploads the blocks a write touched. The blocks are the
 // entry's segments, in file order.
