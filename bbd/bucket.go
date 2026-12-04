@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
+	awsmiddleware "github.com/aws/aws-sdk-go-v2/aws/middleware"
 	"github.com/aws/aws-sdk-go-v2/aws/retry"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -138,11 +139,23 @@ func classify(err error) error {
 }
 
 func (b *Bucket) Open(ctx context.Context, rel string) (io.ReadCloser, string, error) {
+	r, etag, _, err := b.open(ctx, rel)
+	return r, etag, err
+}
+
+// open also returns the object's age by the bucket's own clock: the Date of
+// the response minus the object's Last-Modified. It is -1 when the bucket
+// did not send both.
+func (b *Bucket) open(ctx context.Context, rel string) (r io.ReadCloser, etag string, age time.Duration, err error) {
 	out, err := b.s3.GetObject(ctx, &s3.GetObjectInput{Bucket: &b.name, Key: aws.String(b.key(rel))})
 	if err != nil {
-		return nil, "", classify(err)
+		return nil, "", 0, classify(err)
 	}
-	return out.Body, aws.ToString(out.ETag), nil
+	age = -1
+	if now, ok := awsmiddleware.GetServerTime(out.ResultMetadata); ok && out.LastModified != nil {
+		age = max(now.Sub(*out.LastModified), 0)
+	}
+	return out.Body, aws.ToString(out.ETag), age, nil
 }
 
 // GetRange fetches the inclusive byte range [start, end] of rel.
@@ -161,12 +174,18 @@ func (b *Bucket) GetRange(ctx context.Context, rel string, start, end int64) ([]
 }
 
 func (b *Bucket) GetJSON(ctx context.Context, rel string, v any) (etag string, err error) {
-	r, etag, err := b.Open(ctx, rel)
+	etag, _, err = b.GetJSONAge(ctx, rel, v)
+	return etag, err
+}
+
+// GetJSONAge is GetJSON plus the object's age as open reports it.
+func (b *Bucket) GetJSONAge(ctx context.Context, rel string, v any) (etag string, age time.Duration, err error) {
+	r, etag, age, err := b.open(ctx, rel)
 	if err != nil {
-		return "", err
+		return "", 0, err
 	}
 	defer r.Close()
-	return etag, json.NewDecoder(r).Decode(v)
+	return etag, age, json.NewDecoder(r).Decode(v)
 }
 
 // Put uploads body. ifMatch makes it a compare-and-swap on that ETag;

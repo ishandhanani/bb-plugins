@@ -458,3 +458,68 @@ func TestStandbyStopsBBApp(t *testing.T) {
 		t.Errorf("daemon start made bb-app %s on the owner", got)
 	}
 }
+
+// Whether the owner is dead is decided without comparing the two boxes'
+// clocks: renewed_at is the owner's wall clock, and when the taker's ran
+// ahead of it every lease looked silent, while one that ran behind never saw
+// a dead owner go stale.
+func TestTakeIgnoresClockSkew(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("live owner whose clock is an hour behind", func(t *testing.T) {
+		b, _ := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		bx := newTestBox(t, b, "b")
+		bx.cfg.TakeWait = 300 * time.Millisecond
+
+		// The owner renews but never releases.
+		octx, stop := context.WithCancel(ctx)
+		done := make(chan struct{})
+		go func() {
+			defer close(done)
+			for octx.Err() == nil {
+				if l, etag, err := a.getLease(octx); err == nil {
+					l.RenewedAt = time.Now().Add(-time.Hour).UTC()
+					a.putLease(octx, l, etag, false)
+				}
+				time.Sleep(a.cfg.Renew)
+			}
+		}()
+		err := bx.Take(ctx, false)
+		stop()
+		<-done
+		if err == nil || !strings.Contains(err.Error(), "did not release") {
+			t.Fatalf("take = %v, want it to wait for the live owner and give up", err)
+		}
+		if l, _, _ := a.getLease(ctx); l.Owner != "a" || l.Epoch != 1 {
+			t.Fatalf("lease taken from a live owner: %+v", l)
+		}
+	})
+
+	t.Run("dead owner whose clock was an hour ahead", func(t *testing.T) {
+		b, ms := newTestBucket(t)
+		a := newTestBox(t, b, "a")
+		initOwner(t, a)
+		l := *a.lease
+		l.RenewedAt = time.Now().Add(time.Hour).UTC()
+		if _, err := a.putLease(ctx, &l, a.etag, false); err != nil {
+			t.Fatal(err)
+		}
+		// Nothing has written the lease for five minutes, by the bucket's clock.
+		ms.mu.Lock()
+		o := ms.objs["bbd/"+leaseKey]
+		o.mod = time.Now().Add(-5 * time.Minute)
+		ms.objs["bbd/"+leaseKey] = o
+		ms.mu.Unlock()
+
+		bx := newTestBox(t, b, "b")
+		bx.cfg.TakeWait = 300 * time.Millisecond
+		if err := bx.Take(ctx, false); err != nil {
+			t.Fatalf("take from a dead owner: %v", err)
+		}
+		if l, _, _ := bx.getLease(ctx); l.Owner != "b" || l.Epoch != 2 {
+			t.Fatalf("lease after take: %+v", l)
+		}
+	})
+}

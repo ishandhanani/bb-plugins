@@ -21,6 +21,10 @@ type Lease struct {
 	TakeoverBy   string    `json:"takeover_by,omitempty"`
 	TakeoverAt   time.Time `json:"takeover_at,omitzero"`
 	ReleasedTo   string    `json:"released_to,omitempty"`
+
+	// age is how long ago the bucket says this lease object was written,
+	// as of the read that produced it; -1 when unknown. Not stored.
+	age time.Duration
 }
 
 const (
@@ -74,17 +78,44 @@ func decide(l *Lease, me string, loc Local) action {
 	return actOwn
 }
 
-// takeReady says whether `bbd take` may stop waiting for the owner.
-func takeReady(l *Lease, now time.Time, stale time.Duration, force bool) (bool, string) {
+// takeReady says whether `bbd take` may stop waiting for the owner. quiet is
+// how long the owner has gone without renewing, as ownerWatch measures it.
+func takeReady(l *Lease, quiet, stale time.Duration, force bool) (bool, string) {
 	switch {
 	case l.State == stateReleased:
 		return true, "released by " + l.Owner
-	case now.Sub(l.RenewedAt) > stale:
-		return true, fmt.Sprintf("owner %s silent for %s", l.Owner, now.Sub(l.RenewedAt).Round(time.Second))
+	case quiet > stale:
+		return true, fmt.Sprintf("owner %s silent for %s", l.Owner, quiet.Round(time.Second))
 	case force:
 		return true, "forced"
 	}
 	return false, ""
+}
+
+// ownerWatch measures how long the owner has gone without renewing, for a
+// `take` that is deciding whether the owner is dead. It never compares this
+// box's clock with the owner's: renewed_at is the owner's wall clock, and a
+// taker whose clock ran ahead of it would see every lease as silent and skip
+// the owner's final upload, while one that ran behind would never see a dead
+// owner go stale. The silence is instead the age the bucket gave the lease
+// object when the watch began, plus the time this box has watched since.
+// renewed_at only tells one renewal from the next; when it changes, the
+// owner is alive and the count starts again.
+type ownerWatch struct {
+	renewedAt time.Time     // the owner's stamp last seen
+	since     time.Time     // when this box first saw that stamp
+	before    time.Duration // how old the lease already was then
+}
+
+func watchOwner(l *Lease) *ownerWatch {
+	return &ownerWatch{renewedAt: l.RenewedAt, since: time.Now(), before: max(l.age, 0)}
+}
+
+func (w *ownerWatch) quiet(l *Lease) time.Duration {
+	if !l.RenewedAt.Equal(w.renewedAt) {
+		w.renewedAt, w.since, w.before = l.RenewedAt, time.Now(), 0
+	}
+	return w.before + time.Since(w.since)
 }
 
 // nextLease is the lease a successful take writes.

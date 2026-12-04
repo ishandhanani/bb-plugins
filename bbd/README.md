@@ -53,6 +53,8 @@ lease as it renews (re-read every `BBD_UPLOAD_EVERY`) and once more when it
 releases, so the lease follows an upgrade made during a tenure. `take` checks
 before it asks and again before it restores.
 
+Whether the owner has gone silent is judged from the age the bucket reports for `lease.json` and from how long `take` has watched it since. The two boxes' clocks are never compared, so they do not have to agree.
+
 ### Content-addressed packs, bb.db, and sessions
 
 Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>.pack`)

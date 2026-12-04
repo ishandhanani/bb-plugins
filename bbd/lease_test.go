@@ -36,21 +36,43 @@ func TestDecide(t *testing.T) {
 }
 
 func TestTakeReady(t *testing.T) {
-	now := time.Now()
-	fresh := &Lease{Owner: "a", State: stateHeld, RenewedAt: now.Add(-5 * time.Second)}
-	if ok, _ := takeReady(fresh, now, 2*time.Minute, false); ok {
+	held := &Lease{Owner: "a", State: stateHeld}
+	if ok, _ := takeReady(held, 5*time.Second, 2*time.Minute, false); ok {
 		t.Error("fresh held lease must make take wait")
 	}
-	if ok, _ := takeReady(fresh, now, 2*time.Minute, true); !ok {
+	if ok, _ := takeReady(held, 5*time.Second, 2*time.Minute, true); !ok {
 		t.Error("force must not wait")
 	}
-	stale := &Lease{Owner: "a", State: stateHeld, RenewedAt: now.Add(-3 * time.Minute)}
-	if ok, _ := takeReady(stale, now, 2*time.Minute, false); !ok {
+	if ok, _ := takeReady(held, 3*time.Minute, 2*time.Minute, false); !ok {
 		t.Error("stale owner must not block")
 	}
-	rel := &Lease{Owner: "a", State: stateReleased, RenewedAt: now}
-	if ok, _ := takeReady(rel, now, 2*time.Minute, false); !ok {
+	rel := &Lease{Owner: "a", State: stateReleased}
+	if ok, _ := takeReady(rel, 0, 2*time.Minute, false); !ok {
 		t.Error("released lease is ready")
+	}
+}
+
+func TestOwnerWatch(t *testing.T) {
+	// The owner's stamp is an hour in this box's future: only equality counts.
+	stamp := time.Now().Add(time.Hour)
+	l := &Lease{RenewedAt: stamp, age: 90 * time.Second}
+	w := watchOwner(l)
+	if q := w.quiet(l); q < 90*time.Second || q > 91*time.Second {
+		t.Errorf("quiet = %s, want the age the bucket gave", q)
+	}
+	// Our own takeover request rewrites the object; the owner's stamp is the same.
+	ours := *l
+	ours.TakeoverBy, ours.age = "b", 0
+	if q := w.quiet(&ours); q < 90*time.Second {
+		t.Errorf("quiet = %s after our own write, want it to keep counting", q)
+	}
+	renewed := ours
+	renewed.RenewedAt = stamp.Add(10 * time.Second)
+	if q := w.quiet(&renewed); q > time.Second {
+		t.Errorf("quiet = %s right after the owner renewed", q)
+	}
+	if q := watchOwner(&Lease{age: -1}).quiet(&Lease{}); q > time.Second {
+		t.Errorf("quiet = %s when the bucket gave no age", q)
 	}
 }
 

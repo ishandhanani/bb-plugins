@@ -131,6 +131,7 @@ func (m *memS3) serve(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		w.Header().Set("ETag", o.etag)
+		w.Header().Set("Last-Modified", o.mod.UTC().Format(http.TimeFormat))
 		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
 			parts := strings.SplitN(strings.TrimPrefix(rng, "bytes="), "-", 2)
 			s, _ := strconv.ParseInt(parts[0], 10, 64)

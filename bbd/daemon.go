@@ -54,10 +54,11 @@ func (d *Daemon) getLease(ctx context.Context) (*Lease, string, error) {
 	ctx, cancel := context.WithTimeout(ctx, leaseTimeout)
 	defer cancel()
 	var l Lease
-	etag, err := d.b.GetJSON(ctx, leaseKey, &l)
+	etag, age, err := d.b.GetJSONAge(ctx, leaseKey, &l)
 	if err != nil {
 		return nil, "", err
 	}
+	l.age = age
 	return &l, etag, nil
 }
 
@@ -434,6 +435,9 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 		return err
 	}
 	epoch := l.Epoch
+	// Start counting the owner's silence before we write anything: our own
+	// takeover request makes the lease object new again.
+	watch := watchOwner(l)
 
 	// Once we ask, the lease may carry our takeover request. However take
 	// ends without the lease (timeout, Ctrl-C, a failed read or restore),
@@ -475,7 +479,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	var nl *Lease
 	for attempt := 0; ; attempt++ {
 		for {
-			ok, why := takeReady(l, time.Now(), d.cfg.Stale, force || l.Owner == me)
+			ok, why := takeReady(l, watch.quiet(l), d.cfg.Stale, force || l.Owner == me)
 			if ok {
 				fmt.Println("taking:", why)
 				break
