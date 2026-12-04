@@ -985,17 +985,6 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		}
 	}
 
-	// Fetch all needed blobs/segments across packs in parallel.
-	blobs := make([][]byte, len(refs))
-	if len(refs) > 0 {
-		if err := FetchBlobs(ctx, s.b, refs, packWorkers, func(i int, raw []byte) error {
-			blobs[i] = raw
-			return nil
-		}); err != nil {
-			return fmt.Errorf("fetch blobs: %w", err)
-		}
-	}
-
 	// Remove ~/.bb files the owner no longer has. This comes before the
 	// writes: where the owner turned a file into a directory or the reverse,
 	// the old entry here is in the way of the new one.
@@ -1013,15 +1002,66 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		removed++
 	}
 
-	for _, pl := range plans {
-		if err := s.applyPlan(pl, blobs[pl.refStart:pl.refStart+pl.refCount]); err != nil {
+	// Fetch what is needed across the packs in parallel, and put each item
+	// in place from the fetch workers as soon as all of its blobs are here.
+	// Holding every blob until the last one had arrived kept the whole tree
+	// in memory at once, which is gigabytes on a first take.
+	var (
+		mu     sync.Mutex // the cache, the counters, parts, and left
+		devin  sync.Mutex // one Devin import at a time; each takes sessions.db's write lock
+		parts  = make([][]byte, len(refs))
+		left   = make([]int, len(plans))
+		planOf = make([]int, len(refs))
+	)
+	apply := func(pl restorePlan, data [][]byte) {
+		if pl.e.Kind == kindDevin {
+			devin.Lock()
+			defer devin.Unlock()
+		}
+		ce, err := s.applyPlan(pl, data)
+		mu.Lock()
+		defer mu.Unlock()
+		if err != nil {
 			s.log.Error("restore", "path", pl.rel, "err", err)
 			failed++
-			continue
+			return
+		}
+		if ce != nil {
+			s.cache[pl.rel] = *ce
 		}
 		n++
 	}
+	for pi, pl := range plans {
+		left[pi] = pl.refCount
+		for r := pl.refStart; r < pl.refStart+pl.refCount; r++ {
+			planOf[r] = pi
+		}
+		if pl.refCount == 0 { // a symlink: nothing to fetch
+			apply(pl, nil)
+		}
+	}
+	err := FetchBlobs(ctx, s.b, refs, packWorkers, func(i int, raw []byte) error {
+		pi := planOf[i]
+		pl := plans[pi]
+		mu.Lock()
+		parts[i] = raw
+		left[pi]--
+		ready := left[pi] == 0
+		mu.Unlock()
+		if !ready {
+			return nil
+		}
+		data := parts[pl.refStart : pl.refStart+pl.refCount]
+		apply(pl, data)
+		mu.Lock()
+		clear(data)
+		mu.Unlock()
+		return nil
+	})
 	s.saveCache()
+	if err != nil {
+		return fmt.Errorf("fetch blobs: %w", err)
+	}
 	s.log.Info("restored files", "changed", n, "removed", removed, "failed", failed)
 	if failed > 0 {
 		return fmt.Errorf("%d %w", failed, errPartialRestore)
@@ -1084,40 +1124,42 @@ func clearDir(abs string) error {
 	return nil
 }
 
-func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
+// applyPlan puts one item in place from its blobs and returns the cache
+// entry that now describes it (none for a symlink). It may run on several
+// goroutines at once, so it does not touch the syncer's own maps.
+func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) (*cacheEnt, error) {
 	e := pl.e
 	if e.Kind != kindDevin {
 		if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
-			return err
+			return nil, err
 		}
 		if err := clearDir(pl.abs); err != nil {
-			return err
+			return nil, err
 		}
 	}
 	switch e.Kind {
 	case kindLink:
 		if err := os.Remove(pl.abs); err != nil && !os.IsNotExist(err) {
-			return err
+			return nil, err
 		}
-		return os.Symlink(e.Link, pl.abs)
+		return nil, os.Symlink(e.Link, pl.abs)
 
 	case kindDevin:
 		id := strings.TrimSuffix(strings.TrimPrefix(pl.rel, "@devin/"), ".jsonl")
 		wm, err := s.importDevinSegments(id, data)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		applied := make([]string, len(e.Segments))
 		for i, seg := range e.Segments {
 			applied[i] = seg.SHA
 		}
-		s.cache[pl.rel] = cacheEnt{SHA: e.SHA, Applied: applied, DevinWM: wm}
-		return nil
+		return &cacheEnt{SHA: e.SHA, Applied: applied, DevinWM: wm}, nil
 
 	case kindAppend:
 		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		tmp := f.Name()
 		cleanup := true
@@ -1131,24 +1173,24 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 		if pl.matchedBytes > 0 {
 			src, err := os.Open(pl.abs)
 			if err != nil {
-				return err
+				return nil, err
 			}
 			_, cerr := io.CopyN(io.MultiWriter(f, h), src, pl.matchedBytes)
 			src.Close()
 			if cerr != nil {
-				return cerr
+				return nil, cerr
 			}
 		}
 		for _, seg := range data {
 			if _, err := io.MultiWriter(f, h).Write(seg); err != nil {
-				return err
+				return nil, err
 			}
 		}
 		if err := f.Close(); err != nil {
-			return err
+			return nil, err
 		}
 		if e.SHA != "" && hex.EncodeToString(h.Sum(nil)) != e.SHA {
-			return fmt.Errorf("reassembled hash mismatch for %s", pl.rel)
+			return nil, fmt.Errorf("reassembled hash mismatch for %s", pl.rel)
 		}
 		if e.Mode != 0 {
 			os.Chmod(tmp, fs.FileMode(e.Mode))
@@ -1158,26 +1200,25 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 			os.Chtimes(tmp, t, t)
 		}
 		if err := os.Rename(tmp, pl.abs); err != nil {
-			return err
+			return nil, err
 		}
 		cleanup = false
-		s.cache[pl.rel] = cacheEnt{FP: statFP(pl.abs), SHA: e.SHA}
-		return nil
+		return &cacheEnt{FP: statFP(pl.abs), SHA: e.SHA}, nil
 
 	default: // kindPlain, kindSQLite
 		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
 		if err != nil {
-			return err
+			return nil, err
 		}
 		tmp := f.Name()
 		if _, err := f.Write(data[0]); err != nil {
 			f.Close()
 			os.Remove(tmp)
-			return err
+			return nil, err
 		}
 		if err := f.Close(); err != nil {
 			os.Remove(tmp)
-			return err
+			return nil, err
 		}
 		if e.Mode != 0 {
 			os.Chmod(tmp, fs.FileMode(e.Mode))
@@ -1194,13 +1235,12 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) error {
 		}
 		if err := os.Rename(tmp, pl.abs); err != nil {
 			os.Remove(tmp)
-			return err
+			return nil, err
 		}
 		fp := statFP(pl.abs)
 		if e.Kind == kindSQLite {
 			fp += "|" + statFP(pl.abs+"-wal")
 		}
-		s.cache[pl.rel] = cacheEnt{FP: fp, SHA: e.SHA}
-		return nil
+		return &cacheEnt{FP: fp, SHA: e.SHA}, nil
 	}
 }
