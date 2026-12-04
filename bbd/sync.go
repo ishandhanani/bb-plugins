@@ -22,8 +22,6 @@ import (
 	"strings"
 	"sync"
 	"time"
-
-	"modernc.org/sqlite"
 )
 
 // Entry is one mirrored file or session in the manifest. Paths are relative
@@ -460,72 +458,6 @@ func (s *Syncer) collect() ([]item, []string, error) {
 
 // --- reading items -------------------------------------------------------
 
-func (s *Syncer) openSource(it item) (io.ReadCloser, error) {
-	switch it.kind {
-	case kindPlain, kindAppend:
-		return os.Open(it.abs)
-	case kindSQLite:
-		tmp := s.tmp()
-		if err := backupSQLite(it.abs, tmp); err != nil {
-			os.Remove(tmp)
-			return nil, err
-		}
-		return tempFile(tmp)
-	}
-	return nil, fmt.Errorf("no source for %s", it.kind)
-}
-
-type tmpReader struct{ *os.File }
-
-func (t tmpReader) Close() error { t.File.Close(); return os.Remove(t.Name()) }
-
-func tempFile(p string) (io.ReadCloser, error) {
-	f, err := os.Open(p)
-	if err != nil {
-		os.Remove(p)
-		return nil, err
-	}
-	return tmpReader{f}, nil
-}
-
-func (s *Syncer) tmp() string {
-	os.MkdirAll(filepath.Join(s.state, "tmp"), 0o700)
-	return filepath.Join(s.state, "tmp", fmt.Sprintf("%d.bbd-tmp", time.Now().UnixNano()))
-}
-
-// backupSQLite copies a live database with SQLite's online backup API, so
-// the copy is a consistent snapshot that includes the WAL.
-func backupSQLite(src, dst string) error {
-	db, err := openSQLite(src, true)
-	if err != nil {
-		return err
-	}
-	defer db.Close()
-	conn, err := db.Conn(context.Background())
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	return conn.Raw(func(dc any) error {
-		bk, err := dc.(interface {
-			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(dst)
-		if err != nil {
-			return err
-		}
-		for {
-			more, err := bk.Step(-1)
-			if err != nil {
-				bk.Finish()
-				return err
-			}
-			if !more {
-				return bk.Finish()
-			}
-		}
-	})
-}
-
 func hashFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -629,7 +561,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		e, changed, err := s.packItem(it, old, hasOld, ce, pw)
 		if err != nil {
 			// Files vanish under a live bb all the time, and a busy SQLite
-			// can refuse a backup. Retry next pass and keep the bucket's copy.
+			// can refuse a read. Retry next pass and keep the bucket's copy.
 			if errors.Is(err, errTooLarge) {
 				s.log.Warn("skip", "path", it.rel, "err", err) // this one will not go away
 			} else {
@@ -791,23 +723,25 @@ func entryHasContent(e Entry) bool {
 	switch e.Kind {
 	case kindLink:
 		return true
-	case kindAppend, kindDevin:
+	case kindAppend, kindDevin, kindSQLite:
 		return len(e.Segments) > 0
 	default:
 		return e.Blob != nil && e.Blob.Pack != ""
 	}
 }
 
-// maxItemBytes is the largest file bbd takes. A file is one blob, a blob
-// sits in one pack, and a pack is one PUT, which R2 and S3 cap at 5 GiB.
-// Past that the bucket refuses the pack, and with it every other change of
-// the pass, again on each retry.
+// maxItemBytes is the largest file bbd takes as one blob, which is how a
+// plain file and a session log are sent. A blob sits in one pack, and a
+// pack is one PUT, which R2 and S3 cap at 5 GiB. Past that the bucket
+// refuses the pack, and with it every other change of the pass, again on
+// each retry. SQLite databases (bb.db, a plugin's *.db) are sent as 64 KB
+// blocks and are not under this limit.
 var maxItemBytes int64 = 4 << 30
 
 var errTooLarge = errors.New("too large to sync")
 
 func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *PackWriter) (Entry, bool, error) {
-	if it.kind != kindLink && it.kind != kindDevin && it.size > maxItemBytes {
+	if (it.kind == kindPlain || it.kind == kindAppend) && it.size > maxItemBytes {
 		return Entry{}, false, fmt.Errorf("%w: %d bytes, and one file may be at most %d", errTooLarge, it.size, maxItemBytes)
 	}
 	switch it.kind {
@@ -825,8 +759,11 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 	case kindDevin:
 		return s.packDevin(it, old, hasOld, ce, pw)
 
-	default: // kindPlain, kindSQLite
-		r, err := s.openSource(it)
+	case kindSQLite:
+		return s.packSQLite(it, old, hasOld, pw)
+
+	default: // kindPlain
+		r, err := os.Open(it.abs)
 		if err != nil {
 			return Entry{}, false, err
 		}
@@ -840,6 +777,35 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 		changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind || old.Blob == nil
 		return e, changed, nil
 	}
+}
+
+// packSQLite sends a plugin's SQLite database the way bb.db is sent: read in
+// one snapshot through sqlite_dbpage and cut into 64 KB blocks, each a blob
+// of its own. A block the bucket already has costs its hash and nothing
+// more, so a pass uploads the blocks a write touched. The blocks are the
+// entry's segments, in file order.
+//
+// It replaces an online backup into a temp file that was then compressed
+// and uploaded whole: for a 16 MB database with one row changed, a 16 MB
+// disk write and 10 MB of upload on every pass in which the plugin wrote.
+func (s *Syncer) packSQLite(it item, old Entry, hasOld bool, pw *PackWriter) (Entry, bool, error) {
+	var segs []BlobRef
+	pw.Hold() // the scan runs inside a read transaction; see syncBBDB
+	size, _, _, err := readDBBlocks(it.abs, bbBlockSize, func(_ int, blk []byte) error {
+		ref, err := pw.AddBytes(blk)
+		segs = append(segs, ref)
+		return err
+	})
+	if rerr := pw.Release(); err == nil {
+		err = rerr
+	}
+	if err != nil {
+		return Entry{}, false, err
+	}
+	e := Entry{Size: size, MTime: it.mtime, SHA: chainSHA(segs), Mode: it.mode, Kind: kindSQLite, Segments: segs}
+	s.staged[it.rel] = cacheEnt{FP: it.fp, SHA: e.SHA}
+	changed := !hasOld || old.SHA != e.SHA || old.Mode != e.Mode || old.Kind != e.Kind
+	return e, changed, nil
 }
 
 // packAppend uploads only the trailing bytes of an append-only .jsonl file
@@ -1199,15 +1165,20 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 					continue
 				}
 			}
-			if e.Blob == nil {
-				s.log.Error("restore", "path", p, "err", "missing blob ref")
+			// A plain file is one blob; a database is its blocks in order.
+			parts := e.Segments
+			if e.Kind == kindPlain && e.Blob != nil {
+				parts = []BlobRef{*e.Blob}
+			}
+			if len(parts) == 0 {
+				s.log.Error("restore", "path", p, "err", "the entry names no blob")
 				failed++
 				continue
 			}
 			start := len(refs)
-			refs = append(refs, *e.Blob)
+			refs = append(refs, parts...)
 			plans = append(plans, restorePlan{
-				rel: p, abs: abs, e: e, refStart: start, refCount: 1,
+				rel: p, abs: abs, e: e, refStart: start, refCount: len(parts),
 			})
 		}
 	}
@@ -1461,10 +1432,12 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) (*cacheEnt, error) {
 			return nil, err
 		}
 		tmp := f.Name()
-		if _, err := f.Write(data[0]); err != nil {
-			f.Close()
-			os.Remove(tmp)
-			return nil, err
+		for _, part := range data {
+			if _, err := f.Write(part); err != nil {
+				f.Close()
+				os.Remove(tmp)
+				return nil, err
+			}
 		}
 		if err := f.Close(); err != nil {
 			os.Remove(tmp)

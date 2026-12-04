@@ -1244,3 +1244,95 @@ func TestOversizedFileIsLeftOutAndReported(t *testing.T) {
 		t.Errorf("failed = %v, want the oversized file named", sy.failed)
 	}
 }
+
+// A plugin's SQLite database is sent as blocks, like bb.db: after a small
+// write a pass uploads the blocks that changed, not the database, and the
+// other box gets a database that opens and has the row.
+func TestPluginDBSyncsByBlock(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	homeA, stateA, homeB := t.TempDir(), t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	rel := ".bb/plugins/p/data.db"
+	path := filepath.Join(homeA, filepath.FromSlash(rel))
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	db, err := openSQLite(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec(`PRAGMA journal_mode=WAL`)
+	exec(`CREATE TABLE cards(id INTEGER PRIMARY KEY, title TEXT, body BLOB)`)
+	for range 60 {
+		exec(`INSERT INTO cards(title, body) VALUES ('t', randomblob(12000))`) // about 12 blocks
+	}
+	sy := newSyncer(homeA, stateA, b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() Entry {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+		return m.Files[rel]
+	}
+	first := upload()
+	if first.Kind != kindSQLite || len(first.Segments) < 8 {
+		t.Fatalf("entry = kind %q with %d segments, want the database as blocks", first.Kind, len(first.Segments))
+	}
+	sent := func() (n int) {
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		for key, o := range ms.objs {
+			if strings.HasPrefix(key, "bbd/packs/") {
+				n += len(o.data)
+			}
+		}
+		return n
+	}
+	whole := sent()
+
+	exec(`UPDATE cards SET title = 'changed' WHERE id = 30`)
+	second := upload()
+	same := 0
+	for i := range first.Segments {
+		if i < len(second.Segments) && first.Segments[i] == second.Segments[i] {
+			same++
+		}
+	}
+	if same < len(first.Segments)-3 || second.SHA == first.SHA {
+		t.Fatalf("%d of %d blocks kept after one small write", same, len(first.Segments))
+	}
+	if more := sent() - whole; more > whole/4 {
+		t.Fatalf("one small write uploaded %d bytes; the first pass was %d", more, whole)
+	}
+	if left, _ := os.ReadDir(filepath.Join(stateA, "tmp")); len(left) > 0 {
+		t.Errorf("%d temp files left in the state dir", len(left))
+	}
+
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	got, err := openSQLite(filepath.Join(homeB, filepath.FromSlash(rel)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer got.Close()
+	var n int
+	var title, check string
+	if err := got.QueryRow(`SELECT count(*), (SELECT title FROM cards WHERE id = 30) FROM cards`).Scan(&n, &title); err != nil || n != 60 || title != "changed" {
+		t.Fatalf("restored database: %d rows, row 30 = %q (%v)", n, title, err)
+	}
+	if err := got.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("restored database integrity: %q (%v)", check, err)
+	}
+}

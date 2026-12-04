@@ -51,10 +51,7 @@ Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>-<
 `manifest.json` is only the root of a snapshot: the epoch, the live packs, the ref of the `bb.db` recipe, and the refs of 256 file-table chunks. The table itself (one entry per mirrored file or session) is stored as those chunks inside the packs. A file's chunk depends on its path alone, so a pass uploads the chunks whose entries changed and leaves the rest. With the 88,000 files of a real `~/.bb` the table is 40 MB as one JSON object; as chunks, a pass that changes one file uploads a 46 KB `manifest.json` and a 29 KB pack.
 
 - **`bb.db`:** Read in one read-only transaction through SQLite's `sqlite_dbpage` virtual table (so WAL frames are merged consistently, with no checkpointing by bbd and no extra tables added to `bb.db`). The transaction lasts as long as the scan, about 1 s for a 1.5 GB db; inside it bbd only reads and hashes pages and compresses the blocks that changed, and never waits on the network. The pages are split into 64 KB blocks, and stored as a compact binary block recipe in the pack, itself in chunks of 256 block refs so that a pass uploads only the recipe chunks with a changed block. On `take`, bbd hashes the box's existing `bb.db`, clones it (`FICLONE` where supported), downloads only the blocks that differ, runs `PRAGMA quick_check`, and swaps it into place. The new tenure reuses all unchanged blocks already in R2 without re-uploading a full snapshot.
-- **Files under `~/.bb`:** Paths are relative to `$HOME`. Plugin `*.db` files
-  are copied with SQLite's online backup API, never read off disk. Unchanged
-  files are skipped by `(size, mtime, mode)` cache, and deleted files are
-  removed on `take`.
+- **Files under `~/.bb`:** Paths are relative to `$HOME`. Plugin `*.db` files are read like `bb.db`, in one snapshot through `sqlite_dbpage` and in 64 KB blocks, so a pass uploads the blocks a write touched and makes no copy of the database. Unchanged files are skipped by `(size, mtime, mode)` cache, and deleted files are removed on `take`.
 - **Sessions:** Only the sessions referenced by live bb threads sync.
   - Claude Code (`~/.claude/projects/*/<id>.jsonl` and `<id>/`) and Codex
     (`~/.codex/{sessions,archived_sessions}/**/rollout-*-<id>.jsonl`):
@@ -139,7 +136,7 @@ the one in bb-app's own install, so the writer behaves like bb.
 ## Known limits
 
 - Crash RPO is the time since the last upload pass that succeeded: `BBD_UPLOAD_EVERY` (default 1 min) while passes succeed, longer while the bucket cannot be reached (`bbd status` shows the last upload). A clean `bbd take` flushes the final state after stopping bb (zero data loss), whereas a sudden hard power loss on the owner loses writes made since that pass. Lower `BBD_UPLOAD_EVERY` (e.g. `15s`) if you want a tighter window.
-- A file over 4 GiB is not synced (`bb.db` and Devin's sessions are not files in this sense). One file is one blob in one pack, a pack is one PUT, and R2 takes at most 5 GiB in a PUT. The owner's log names the file on every pass, the rest of the pass goes through, and a release waits, since it would hand over without the file: move the file out of `~/.bb` or take with `--force`.
+- A file over 4 GiB is not synced, unless it is `bb.db` or a plugin's `*.db`: those are sent as 64 KB blocks and have no such limit (Devin's sessions are not files in this sense). Any other file is one blob in one pack, a pack is one PUT, and R2 takes at most 5 GiB in a PUT. The owner's log names the file on every pass, the rest of the pass goes through, and a release waits, since it would hand over without the file: move the file out of `~/.bb` or take with `--force`.
 - Right after bb runs `VACUUM` on `bb.db`, pages shift across blocks, so the
   next upload pass ships a larger pack (blocks that stayed identical still
   deduplicate by hash).

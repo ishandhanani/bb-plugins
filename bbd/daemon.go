@@ -132,7 +132,7 @@ func (d *Daemon) heartbeat(ctx context.Context) error {
 }
 
 // keepLease runs fn and renews the lease every cfg.Renew until it returns,
-// so that one long step (a pack PUT, a plugin db backup, compaction, a slow
+// so that one long step (a pack PUT, a large file, compaction, a slow
 // bb-app stop) cannot make a live owner look silent to `take`. The moment the
 // lease is not ours, fn's context is cancelled and keepLease returns errStop,
 // so nothing more is written to the bucket.
@@ -423,8 +423,8 @@ func epochOf(l *Lease) int64 {
 
 func (d *Daemon) Run(ctx context.Context) error {
 	d.log.Info("bbd running", "host", d.cfg.Host, "home", d.cfg.Home)
-	// A bbd that was killed mid-pass leaves its pack and backup temp files
-	// behind, and a pack temp can be gigabytes. Nothing else of ours is
+	// A bbd that was killed mid-pass leaves its pack temp files behind,
+	// and a pack temp can be gigabytes. Nothing else of ours is
 	// kept there, and a writer that still has one open keeps its file.
 	os.RemoveAll(filepath.Join(d.cfg.State, "tmp"))
 	statePath := filepath.Join(d.cfg.State, "state.json")
