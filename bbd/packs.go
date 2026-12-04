@@ -230,7 +230,11 @@ func (pw *PackWriter) added(sha string, size, start, end int64) (BlobRef, error)
 // the pack.
 func (pw *PackWriter) AddBytes(raw []byte) (BlobRef, error) {
 	sum := sha256.Sum256(raw)
-	sha := hex.EncodeToString(sum[:])
+	return pw.AddHashed(hex.EncodeToString(sum[:]), raw)
+}
+
+// AddHashed is AddBytes for a caller that already has raw's SHA-256, in hex.
+func (pw *PackWriter) AddHashed(sha string, raw []byte) (BlobRef, error) {
 	if ref, ok := pw.lookup(sha, int64(len(raw))); ok {
 		return ref, nil
 	}

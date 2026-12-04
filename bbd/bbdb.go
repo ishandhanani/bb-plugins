@@ -470,7 +470,7 @@ func (s *Syncer) syncBBDB(ctx context.Context, prev *BBDBManifest, pw *PackWrite
 			blocks = append(blocks, prevRec.Blocks[idx])
 			return nil
 		}
-		ref, err := pw.AddBytes(blk)
+		ref, err := pw.AddHashed(sha, blk) // hashed once, above
 		if err != nil {
 			return err
 		}
