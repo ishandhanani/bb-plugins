@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -515,5 +516,29 @@ func TestSessionReferencedAfterRowidsRenumber(t *testing.T) {
 		('e8','t1','sess-stray','item/completed')`)
 	if got := rels(); !reflect.DeepEqual(got, []string{"sess-new.jsonl", "sess-old.jsonl"}) {
 		t.Fatalf("referenced sessions after the renumbering = %v", got)
+	}
+}
+
+// The fingerprint a walk gives a file must be the one statFP gives its path:
+// restore compares the two.
+func TestWalkFingerprintMatchesStatFP(t *testing.T) {
+	home := t.TempDir()
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "plain")
+	mustWrite(t, filepath.Join(home, ".bb", "run.sh"), "#!/bin/sh\n")
+	os.Chmod(filepath.Join(home, ".bb", "run.sh"), 0o755)
+	s := &Syncer{home: home}
+	items := s.walkPlain(filepath.Join(home, ".bb"))
+	if len(items) != 2 {
+		t.Fatalf("items = %+v", items)
+	}
+	for _, it := range items {
+		fi, err := os.Lstat(it.abs)
+		if err != nil {
+			t.Fatal(err)
+		}
+		want := fmt.Sprintf("%d:%d:%o", fi.Size(), fi.ModTime().UnixNano(), fi.Mode())
+		if it.fp != want || statFP(it.abs) != want {
+			t.Errorf("%s: walk fp %q, statFP %q, want %q", it.rel, it.fp, statFP(it.abs), want)
+		}
 	}
 }

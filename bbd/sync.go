@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -168,7 +169,18 @@ func statFP(path string) string {
 	if err != nil {
 		return "-"
 	}
-	return fmt.Sprintf("%d:%d:%o", fi.Size(), fi.ModTime().UnixNano(), fi.Mode())
+	return fpOf(fi)
+}
+
+// fpOf is the change fingerprint of a file: size, mtime, and mode.
+func fpOf(fi fs.FileInfo) string {
+	b := make([]byte, 0, 40)
+	b = strconv.AppendInt(b, fi.Size(), 10)
+	b = append(b, ':')
+	b = strconv.AppendInt(b, fi.ModTime().UnixNano(), 10)
+	b = append(b, ':')
+	b = strconv.AppendUint(b, uint64(fi.Mode()), 8)
+	return string(b)
 }
 
 // walkPlain lists files under root (or root itself) as items keyed by their
@@ -205,9 +217,10 @@ func (s *Syncer) walkPlain(root string) []item {
 			// The main file alone is not the database while a -wal is
 			// live, so the fingerprint covers both.
 			it.kind = kindSQLite
-			it.fp = statFP(p) + "|" + statFP(p+"-wal")
+			it.fp = fpOf(fi) + "|" + statFP(p+"-wal")
 		default:
-			it.fp = statFP(p)
+			// fi is the lstat the walk already did; no second one.
+			it.fp = fpOf(fi)
 		}
 		out = append(out, it)
 		return nil
