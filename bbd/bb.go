@@ -47,14 +47,20 @@ func (c *Config) bbVersion() (string, error) {
 }
 
 func versionFromUnit(unit string) (string, error) {
-	// The last non-empty ExecStart wins, as in systemd drop-ins.
+	// As in systemd drop-ins: an empty ExecStart= drops every command
+	// before it, and the last one that names bb-app.js is the one that runs.
 	var js string
 	for _, line := range strings.Split(unit, "\n") {
 		v, ok := strings.CutPrefix(strings.TrimSpace(line), "ExecStart=")
 		if !ok {
 			continue
 		}
+		if strings.TrimSpace(v) == "" {
+			js = ""
+			continue
+		}
 		for _, f := range strings.Fields(v) {
+			f = strings.Trim(f, `"'`) // systemd strips the quotes around an argument
 			if strings.HasSuffix(f, "bb-app.js") {
 				js = strings.TrimLeft(f, "-@:+!")
 			}

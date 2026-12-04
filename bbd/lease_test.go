@@ -100,6 +100,17 @@ func TestVersionFromUnit(t *testing.T) {
 	if _, err := versionFromUnit("[Service]\nExecStart=/bin/true\n"); err == nil {
 		t.Fatal("expected error without bb-app.js")
 	}
+	// systemd accepts a quoted argument and strips the quotes.
+	quoted := "[Service]\nExecStart=/usr/bin/node \"" + dir + "/node_modules/bb-app/dist/bb-app.js\" --x\n"
+	if v, err := versionFromUnit(quoted); err != nil || v != "0.46.1" {
+		t.Fatalf("quoted script path: got %q %v", v, err)
+	}
+	// A drop-in that resets ExecStart and runs a wrapper: the command it
+	// removed must not supply the version.
+	wrapped := "[Service]\nExecStart=/x/node " + dir + "/node_modules/bb-app/dist/bb-app.js\nExecStart=\nExecStart=/usr/local/bin/bb-wrapper\n"
+	if v, err := versionFromUnit(wrapped); err == nil {
+		t.Fatalf("version %q read from a command the unit no longer runs", v)
+	}
 }
 
 // The daemon and a `bbd take` on the same box both write state.json. With
