@@ -61,6 +61,8 @@ Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>.p
     segments).
   - Devin (`~/.local/share/devin/cli/sessions.db`): moves rows for referenced sessions as a chain of JSON-lines segments — an initial `full` snapshot followed by small `delta` segments carrying only new append-only rows (`rowid > watermark`), the session row, and the tool-call and other rewritten-in-place rows whose content changed since the last segment (plus the keys of rows that are gone). Import applies only unseen segments in a single transaction, updating `sessions` in place and inserting only new `message_nodes` so Devin's FTS5 triggers index only new messages and other sessions on the box are never touched.
 
+A take writes only under `~/.bb` (not the parts kept for one box: `bin`, `logs`, `runtime`, `worktrees`, `bb.db` itself), the Claude and Codex session directories, and Devin's `sessions.db`. A manifest that names any other path, or one entry below another, is refused before anything is written. On the way to a file bbd does not go through a directory that is a symlink on this box, and it replaces a symlink that sits where a file belongs without touching its target.
+
 ## Setup
 
 You need, before anything runs:

@@ -871,8 +871,10 @@ var syncRoots = []string{".bb/", ".claude/projects/", ".codex/sessions/", ".code
 //     and with a symlink as the upper entry the lower one would be written
 //     through it to wherever it points.
 //
-// This is about what the manifest names. It does not look at this box: a
-// directory that is already a symlink here is not seen by it.
+// This is about what the manifest names. What is already on this box is
+// ApplyFiles's part: it removes what the manifest dropped under ~/.bb before
+// it writes, and it refuses to go through a directory that is a symlink
+// here (linkedDir).
 func checkManifestPath(p string, files map[string]Entry) error {
 	if p != path.Clean(p) || !filepath.IsLocal(filepath.FromSlash(p)) {
 		return fmt.Errorf("manifest path %q escapes home", p)
@@ -937,9 +939,40 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			return err
 		}
 	}
+
+	// Remove ~/.bb files the owner no longer has. This comes before anything
+	// else looks at the tree: where the owner turned a file or a symlink
+	// into a directory, or the reverse, the old entry here is in the way of
+	// the new one.
+	var removed int
+	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb")) {
+		if _, ok := m.Files[it.rel]; ok {
+			continue
+		}
+		os.Remove(it.abs)
+		if it.kind == kindSQLite {
+			os.Remove(it.abs + "-wal")
+			os.Remove(it.abs + "-shm")
+		}
+		delete(s.cache, it.rel)
+		removed++
+	}
+
+	realDirs := map[string]bool{}
 	for _, p := range paths {
 		e := m.Files[p]
 		abs := filepath.Join(s.home, filepath.FromSlash(p))
+		// Nothing is read, changed, or written through a symlinked
+		// directory: it would land wherever the link points, outside the
+		// synced roots. Upload never walks into one, so the owner's tree has
+		// a real directory there. Under ~/.bb the removal above has already
+		// taken such a link away; this is for the session roots, where
+		// nothing is removed and an earlier manifest may have left one.
+		if dir := linkedDir(s.home, p, realDirs); dir != "" {
+			s.log.Error("restore", "path", p, "err", "the directory "+dir+" is a symlink on this box; not writing through it")
+			failed++
+			continue
+		}
 
 		switch e.Kind {
 		case kindLink:
@@ -993,7 +1026,9 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			if c, ok := s.cache[p]; ok && c.FP == fp && c.SHA == e.SHA {
 				continue
 			}
-			if e.Kind == kindPlain {
+			// A symlink here is replaced, never followed: its target is
+			// not ours to hash or chmod.
+			if e.Kind == kindPlain && isRegular(abs) {
 				if sha, _, err := hashFile(abs); err == nil && sha == e.SHA {
 					if e.Mode != 0 {
 						os.Chmod(abs, fs.FileMode(e.Mode))
@@ -1013,23 +1048,6 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 				rel: p, abs: abs, e: e, refStart: start, refCount: 1,
 			})
 		}
-	}
-
-	// Remove ~/.bb files the owner no longer has. This comes before the
-	// writes: where the owner turned a file into a directory or the reverse,
-	// the old entry here is in the way of the new one.
-	var removed int
-	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb")) {
-		if _, ok := m.Files[it.rel]; ok {
-			continue
-		}
-		os.Remove(it.abs)
-		if it.kind == kindSQLite {
-			os.Remove(it.abs + "-wal")
-			os.Remove(it.abs + "-shm")
-		}
-		delete(s.cache, it.rel)
-		removed++
 	}
 
 	// Fetch what is needed across the packs in parallel, and put each item
@@ -1099,9 +1117,47 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	return nil
 }
 
+// isRegular says abs is a regular file, not a symlink to one.
+func isRegular(abs string) bool {
+	fi, err := os.Lstat(abs)
+	return err == nil && fi.Mode().IsRegular()
+}
+
+// linkedDir returns the first directory on rel's way down from its sync
+// root that is a symlink on this box, or "" when there is none. The root
+// itself is not looked at: where ~/.bb or ~/.claude lives is the box's own
+// business. seen remembers the directories already found to be real ones.
+func linkedDir(home, rel string, seen map[string]bool) string {
+	start := 0
+	for _, root := range syncRoots {
+		if strings.HasPrefix(rel, root) {
+			start = len(root)
+			break
+		}
+	}
+	for i := start; i < len(rel); i++ {
+		if rel[i] != '/' || seen[rel[:i]] {
+			continue
+		}
+		fi, err := os.Lstat(filepath.Join(home, filepath.FromSlash(rel[:i])))
+		if err != nil {
+			return "" // nothing there yet; restore makes real directories
+		}
+		if fi.Mode()&fs.ModeSymlink != 0 {
+			return rel[:i]
+		}
+		seen[rel[:i]] = true
+	}
+	return ""
+}
+
 // matchAppendPrefix says how many of segs the file at abs already starts
-// with, how many bytes that is, and how long the file is.
+// with, how many bytes that is, and how long the file is. A symlink at abs
+// matches nothing: it is replaced, not read through.
 func matchAppendPrefix(abs string, segs []BlobRef) (matched int, matchedBytes, size int64) {
+	if !isRegular(abs) {
+		return 0, 0, 0
+	}
 	f, err := os.Open(abs)
 	if err != nil {
 		return 0, 0, 0

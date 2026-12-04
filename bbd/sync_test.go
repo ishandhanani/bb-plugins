@@ -968,3 +968,83 @@ func TestRestoreCutsBackLongerLocalLog(t *testing.T) {
 		t.Fatalf("log after restore = %q, want the owner's %q", got, owners)
 	}
 }
+
+// Restore must not reach outside the synced roots through a symlink that is
+// already on the taking box. A directory can be one because an earlier
+// manifest put a symlink there (under a session root nothing is ever
+// removed), and a file can be one where the manifest has a regular file.
+func TestRestoreDoesNotGoThroughSymlinks(t *testing.T) {
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, homeA)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'claude-code', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-1','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	inA := func(rel string) string { return filepath.Join(homeA, filepath.FromSlash(rel)) }
+	inB := func(rel string) string { return filepath.Join(homeB, filepath.FromSlash(rel)) }
+	link := func(target, rel string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(inB(rel)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, inB(rel)); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// The owner's tree: all real files and directories.
+	mustWrite(t, inA(".claude/projects/p/sess-1.jsonl"), "{\"n\":1}\n")
+	mustWrite(t, inA(".claude/projects/p/sess-1/evil/authorized_keys"), "a key")
+	mustWrite(t, inA(".bb/ts/f.txt"), "in a real directory")
+	mustWrite(t, inA(".bb/k.txt"), "same bytes")
+
+	// The taking box: a symlinked directory under a session root, one under
+	// ~/.bb, and two leaf symlinks to files that hold the manifest's bytes.
+	mustWrite(t, inB(".ssh/known_hosts"), "")
+	link("../../../../.ssh", ".claude/projects/p/sess-1/evil")
+	mustWrite(t, inB("outside/keep"), "")
+	link("../outside", ".bb/ts")
+	mustWrite(t, inB("victim"), "same bytes")
+	mustWrite(t, inB("victim.jsonl"), "{\"n\":1}\n")
+	for _, v := range []string{"victim", "victim.jsonl"} {
+		if err := os.Chmod(inB(v), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link("../victim", ".bb/k.txt")
+	link("../../../victim.jsonl", ".claude/projects/p/sess-1.jsonl")
+
+	syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := syA.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, m)
+	if !errors.Is(err, errPartialRestore) {
+		t.Fatalf("restore = %v, want the item behind the symlinked session directory refused", err)
+	}
+
+	for _, outside := range []string{".ssh/authorized_keys", "outside/f.txt"} {
+		if _, err := os.Lstat(inB(outside)); err == nil {
+			t.Errorf("%s was written through a symlinked directory", outside)
+		}
+	}
+	// Under ~/.bb the stale link is removed and a real directory takes its place.
+	if fi, err := os.Lstat(inB(".bb/ts")); err != nil || !fi.IsDir() {
+		t.Errorf(".bb/ts is not a real directory after restore (%v)", err)
+	}
+	if got, _ := os.ReadFile(inB(".bb/ts/f.txt")); string(got) != "in a real directory" {
+		t.Errorf(".bb/ts/f.txt = %q", got)
+	}
+	// A leaf symlink is replaced by the file; its target is left alone.
+	for rel, victim := range map[string]string{".bb/k.txt": "victim", ".claude/projects/p/sess-1.jsonl": "victim.jsonl"} {
+		if fi, err := os.Lstat(inB(rel)); err != nil || !fi.Mode().IsRegular() {
+			t.Errorf("%s is not a regular file after restore (%v)", rel, err)
+		}
+		if fi, err := os.Stat(inB(victim)); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s, outside the synced roots, had its mode changed to %v", victim, fi.Mode().Perm())
+		}
+	}
+}
