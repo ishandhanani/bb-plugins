@@ -200,8 +200,10 @@ type Syncer struct {
 	// bytes are in the bucket only once the pass's manifest is written, so
 	// Upload merges staged into cache after that PUT and drops it otherwise.
 	staged map[string]cacheEnt
-	// cacheDirty says the cache in memory differs from cache.json.
+	// cacheDirty says the cache in memory differs from cache.json, and
+	// cacheSaved when cache.json was last written.
 	cacheDirty bool
+	cacheSaved time.Time
 
 	// bb.db block recipe and dirty-check fingerprint of the last manifest
 	// this box wrote or restored. Never ahead of the bucket.
@@ -236,6 +238,23 @@ func (s *Syncer) saveCache() {
 	b, _ := json.Marshal(s.cache)
 	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, 0o600, false); err != nil {
 		s.log.Warn("save cache", "err", err)
+	}
+	s.cacheDirty, s.cacheSaved = false, time.Now()
+}
+
+// cacheSaveEvery bounds how often an upload pass writes cache.json for file
+// entries. The file is about 230 bytes per mirrored file, 20 MB for a real
+// ~/.bb, and a pass that changed one file would otherwise write all of it
+// again every minute. For a file, what a crash loses is its fingerprint: it
+// is read once more and found to be in the bucket already.
+//
+// A Devin entry is not covered by the interval; see commitStaged.
+var cacheSaveEvery = 10 * time.Minute
+
+// flushCache writes cache.json now if the cache has unsaved entries.
+func (s *Syncer) flushCache() {
+	if s.cacheDirty {
+		s.saveCache()
 	}
 }
 
@@ -619,15 +638,22 @@ func (s *Syncer) packNamer(epoch int64, seq *int64) func() string {
 // commitStaged makes the pass's cache entries real. Call it only when the
 // bucket holds the bytes they describe.
 func (s *Syncer) commitStaged() {
+	chain := false
 	for rel, ce := range s.staged {
 		s.cache[rel] = ce
 		s.cacheDirty = true
+		chain = chain || len(ce.Applied) > 0
 	}
 	s.staged = nil
-	// cache.json is about 230 bytes a file; an idle pass must not rewrite it.
-	if s.cacheDirty {
+	// An idle pass leaves nothing dirty and writes nothing. File entries
+	// wait for cacheSaveEvery. A Devin entry does not: it records which
+	// segments of the session's chain this box holds, and restore applies
+	// the rest. If the manifest had the longer chain and the disk the
+	// shorter one, an owner that died there would, on taking the session
+	// back, apply a delta to rows it wrote itself, and a table without a
+	// unique key (Devin's prompt_history) would get them twice.
+	if s.cacheDirty && (chain || time.Since(s.cacheSaved) >= cacheSaveEvery) {
 		s.saveCache()
-		s.cacheDirty = false
 	}
 }
 

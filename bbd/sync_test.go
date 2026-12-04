@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Apply makes this box match the manifest: bb.db first, then files and
@@ -545,6 +546,8 @@ func TestWalkFingerprintMatchesStatFP(t *testing.T) {
 // A pass that finds nothing changed must not rewrite cache.json (about 230
 // bytes a file, so 20 MB a minute for a real ~/.bb) or write to the bucket.
 func TestIdlePassWritesNothing(t *testing.T) {
+	defer func(d time.Duration) { cacheSaveEvery = d }(cacheSaveEvery)
+	cacheSaveEvery = 0
 	b, ms := newTestBucket(t)
 	ctx := context.Background()
 	home, state := t.TempDir(), t.TempDir()
@@ -587,8 +590,95 @@ func TestIdlePassWritesNothing(t *testing.T) {
 	if n := upload(); n != 1 {
 		t.Fatalf("changed pass reported %d changes", n)
 	}
-	if now, _ := os.Stat(cache); os.SameFile(before, now) {
+	saved, _ := os.Stat(cache)
+	if os.SameFile(before, saved) {
 		t.Error("changed pass did not save the cache")
+	}
+
+	// Within cacheSaveEvery of the last save, a changed pass keeps its new
+	// entries in memory; a flush (release, shutdown) writes them.
+	cacheSaveEvery = time.Hour
+	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a, changed again")
+	if n := upload(); n != 1 {
+		t.Fatalf("changed pass reported %d changes", n)
+	}
+	if now, _ := os.Stat(cache); !os.SameFile(saved, now) {
+		t.Error("cache.json rewritten again inside cacheSaveEvery")
+	}
+	if n := upload(); n != 0 {
+		t.Errorf("the unsaved entry was not used: next pass reported %d changes", n)
+	}
+	sy.flushCache()
+	if now, _ := os.Stat(cache); os.SameFile(saved, now) {
+		t.Error("flushCache did not write the cache")
+	}
+	if reread := newSyncer(home, state, b, slog.Default()); !reflect.DeepEqual(reread.cache[".bb/a.txt"], sy.cache[".bb/a.txt"]) {
+		t.Error("flushed cache.json lacks the latest entry")
+	}
+}
+
+// A Devin cache entry is more than a fingerprint: it records which segments
+// of the session's chain this box holds, and restore applies the rest. It
+// has to reach the disk with every delta and not at the next cacheSaveEvery.
+// An owner that published a delta and then died would otherwise, on taking
+// the session back, apply that delta again to rows it wrote itself, and a
+// table without a unique key (Devin's prompt_history) gets them twice.
+func TestDevinChainSavedWithEveryDelta(t *testing.T) {
+	defer func(d time.Duration) { cacheSaveEvery = d }(cacheSaveEvery)
+	cacheSaveEvery = time.Hour
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	home, state := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'acp-devin', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-d','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	dv, err := openSQLite(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dv.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := dv.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec(`PRAGMA journal_mode=WAL`)
+	exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`)
+	// As in Devin's schema: a rowid key and nothing else that is unique.
+	exec(`CREATE TABLE prompt_history (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, session_id TEXT NOT NULL)`)
+	exec(`INSERT INTO sessions VALUES ('sess-d', 't', 1)`)
+	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('first', 'sess-d')`)
+
+	sy := newSyncer(home, state, b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	upload()
+	// A second prompt goes out as a delta, well inside cacheSaveEvery.
+	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('second', 'sess-d')`)
+	exec(`UPDATE sessions SET last_activity_at = 2 WHERE id = 'sess-d'`)
+	upload()
+	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
+		t.Fatalf("session chain has %d segments, want a full one and a delta", n)
+	}
+
+	// The owner dies here. A later take on this box knows what is on disk.
+	back := newSyncer(home, state, b, slog.Default())
+	if err := back.ApplyFiles(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	var n int
+	if err := dv.QueryRow(`SELECT count(*) FROM prompt_history WHERE session_id = 'sess-d'`).Scan(&n); err != nil || n != 2 {
+		t.Fatalf("prompt_history has %d rows after the take-back (%v), want 2: a delta was applied twice", n, err)
 	}
 }
 

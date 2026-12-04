@@ -251,6 +251,7 @@ func (d *Daemon) release(ctx context.Context) error {
 	if f := d.sy.failed; len(f) > 0 {
 		return fmt.Errorf("final upload could not read %d items (%s)", len(f), strings.Join(f[:min(len(f), 3)], "; "))
 	}
+	d.sy.flushCache()
 	nl := *d.lease
 	nl.State, nl.ReleasedTo, nl.TakeoverBy, nl.TakeoverAt = stateReleased, to, "", time.Time{}
 	nl.RenewedAt = time.Now().UTC()
@@ -391,6 +392,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			select {
 			case <-ctx.Done():
 				d.log.Info("shutting down")
+				d.sy.flushCache()
 				// Leave bb alone: restarting bbd must not take bb down.
 				return nil
 			case <-time.After(step):
