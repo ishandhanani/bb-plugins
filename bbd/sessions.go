@@ -414,7 +414,9 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 	// dozen real ones, and Devin is idle on most passes: when neither the
 	// database nor its WAL has been written since the last pass, the last
 	// answer stands.
-	key := statFP(path) + "|" + statFP(path+"-wal") + "|" + strings.Join(ids, ",")
+	// The ids are quoted: joined bare, "a,b" and the pair "a", "b" would
+	// be one key.
+	key := statFP(path) + "|" + statFP(path+"-wal") + "|" + fmt.Sprintf("%q", ids)
 	if key == s.devinKey {
 		for _, it := range s.devinSeen {
 			found[it.abs] = true

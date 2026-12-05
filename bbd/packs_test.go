@@ -600,6 +600,15 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 		t.Fatal("the rewritten message did not reach B")
 	}
 
+	// The probe's answer is kept per list of ids, not per its spelling:
+	// one id with a comma in it is not the two ids around the comma.
+	if items, err := a.devinItems([]string{"s1,nobody"}, map[string]bool{}); err != nil || len(items) != 0 {
+		t.Fatalf("devinItems for an id no session has = %v, %v", items, err)
+	}
+	if items, err := a.devinItems([]string{"s1", "nobody"}, map[string]bool{}); err != nil || len(items) != 1 {
+		t.Fatalf("devinItems = %v, %v: two ids got the answer kept for one id with a comma in it", items, err)
+	}
+
 	// 2d. Two messages already sent trade a byte: the count and the plain
 	// sum of the lengths are where they were.
 	before = fp()
