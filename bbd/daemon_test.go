@@ -1037,18 +1037,16 @@ func TestReloadedManifestRebindsBlockState(t *testing.T) {
 	ms.onPut = nil
 	r2 := recipe()
 
-	// Pass 3 is refused (the bucket moved on); pass 4 re-reads the manifest.
+	// Whether that write landed is not known, so pass 3 reads the manifest
+	// again before it builds on it, and is not refused.
 	exec(`INSERT INTO blobs(body) VALUES (randomblob(30000))`)
-	if err := a.uploadPass(ctx); !errors.Is(err, errPrecondition) {
-		t.Fatalf("pass 3 = %v, want a refused manifest write", err)
-	}
 	if err := a.uploadPass(ctx); err != nil {
-		t.Fatal(err)
+		t.Fatalf("pass 3 = %v, want it to build on the manifest the bucket holds", err)
 	}
 	r4 := recipe()
 
 	// The blocks pass 2 changed are in the bucket under r2's refs. Unless a
-	// later write touched them too, pass 4 must keep those refs and not
+	// later write touched them too, pass 3 must keep those refs and not
 	// upload the blocks a second time.
 	changed, kept := 0, 0
 	for i := range r1 {
@@ -1060,7 +1058,7 @@ func TestReloadedManifestRebindsBlockState(t *testing.T) {
 		}
 	}
 	if changed == 0 || kept == 0 {
-		t.Fatalf("pass 2 changed %d blocks; pass 4 kept the bucket's ref for %d of them", changed, kept)
+		t.Fatalf("pass 2 changed %d blocks; pass 3 kept the bucket's ref for %d of them", changed, kept)
 	}
 }
 

@@ -262,8 +262,13 @@ func (d *Daemon) uploadPass(ctx context.Context) error {
 	if n > 0 {
 		d.uploadAt = time.Now().UTC()
 	}
-	if errors.Is(err, errPrecondition) {
-		// Someone else wrote the manifest; re-read before the next pass.
+	if errors.Is(err, errPrecondition) || errors.Is(err, errManifestWrite) {
+		// Someone else wrote the manifest, or our own write failed in a
+		// way that does not say whether it landed. Re-read before the next
+		// pass: a pass built on a manifest the bucket has moved past is
+		// refused, and by then it has written down, as the chain it is
+		// about to publish, a Devin delta that does not continue the one
+		// that did land. A crash there would replay that one on take-back.
 		d.manifest = nil
 	}
 	return err

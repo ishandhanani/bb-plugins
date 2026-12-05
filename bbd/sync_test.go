@@ -749,6 +749,95 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	}
 }
 
+// A manifest write lands and its answer is lost. The daemon re-reads the
+// manifest, and the next pass stops before its own manifest write. The
+// chain that landed is the one the bucket has, and this box wrote its rows
+// itself: that has to be on record, or the take back applies the delta to
+// them again.
+func TestDevinLostAnswerThenStop(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	home, state := t.TempDir(), t.TempDir()
+	w := seedBBDB(t, home)
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'acp-devin', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-d','thread/identity')`); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+	os.MkdirAll(filepath.Dir(path), 0o755)
+	dv, err := openSQLite(path, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dv.Close()
+	exec := func(q string) {
+		t.Helper()
+		if _, err := dv.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	exec(`PRAGMA journal_mode=WAL`)
+	exec(`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`)
+	exec(`CREATE TABLE prompt_history (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, session_id TEXT NOT NULL)`)
+	exec(`INSERT INTO sessions VALUES ('sess-d', 't', 1)`)
+	prompt := func(text string, at int) {
+		t.Helper()
+		exec(fmt.Sprintf(`INSERT INTO prompt_history (content, session_id) VALUES ('%s', 'sess-d')`, text))
+		exec(fmt.Sprintf(`UPDATE sessions SET last_activity_at = %d WHERE id = 'sess-d'`, at))
+	}
+	prompt("first", 1)
+
+	sy := newSyncer(home, state, b, slog.Default())
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	pass := func() error {
+		_, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil })
+		return err
+	}
+	manifestPut := func(lands bool) {
+		ms.onPut = func(key string) (int, bool) {
+			if key == "bbd/"+manifestKey {
+				return http.StatusForbidden, lands
+			}
+			return 0, true
+		}
+	}
+	if err := pass(); err != nil {
+		t.Fatal(err)
+	}
+	prompt("second", 2)
+	manifestPut(true)
+	if err := pass(); err == nil {
+		t.Fatal("the pass must see its manifest write fail")
+	}
+	// What the daemon does after a manifest write of unknown outcome.
+	if m, etag, err = loadManifest(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	sy.forgetBBDB()
+	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
+		t.Fatalf("the bucket's chain has %d segments, want the full one and the delta that landed", n)
+	}
+	prompt("third", 3)
+	manifestPut(false)
+	if err := pass(); err == nil {
+		t.Fatal("the next pass must stop at its manifest write")
+	}
+	ms.onPut = nil
+
+	// The box stops here, and later takes the session back.
+	stored, _, err := loadManifest(ctx, b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := newSyncer(home, state, b, slog.Default()).ApplyFiles(ctx, stored); err != nil {
+		t.Fatal(err)
+	}
+	var got string
+	if err := dv.QueryRow(`SELECT group_concat(content, ' ') FROM (SELECT content FROM prompt_history WHERE session_id = 'sess-d' ORDER BY id)`).Scan(&got); err != nil || got != "first second third" {
+		t.Fatalf("prompt_history after the take back: %q (%v), want each prompt once", got, err)
+	}
+}
+
 // The file table is stored as chunks in the packs; manifest.json only names
 // them. A pass must write the chunks whose entries changed and no others,
 // and what is in the bucket must read back as the table in memory.

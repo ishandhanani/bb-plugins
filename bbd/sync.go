@@ -527,6 +527,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	if remote.Files == nil {
 		remote.Files = map[string]Entry{}
 	}
+	// Before this pass writes down a chain of its own: see settlePending.
+	if err := s.settlePending(remote); err != nil {
+		return 0, fmt.Errorf("save devin.json: %w", err)
+	}
 	seq := max(remote.PackSeq, s.packSeq)
 	// The index of every live blob is built on the first Add, so a pass
 	// that finds nothing to pack does not build it. By then syncBBDB has
@@ -699,7 +703,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	}
 	ne, err := s.b.PutJSON(ctx, manifestKey, m, *etag, *etag == "")
 	if err != nil {
-		return 0, fmt.Errorf("write manifest: %w", err)
+		return 0, fmt.Errorf("%w: %w", errManifestWrite, err)
 	}
 	*remote, *etag = *m, ne
 	published = true
@@ -710,6 +714,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "packs", len(packs), "pack_bytes", uploaded)
 	return bbDirty + changedFiles + deleted, nil
 }
+
+// errManifestWrite wraps what the manifest PUT of a pass returned. Unless
+// that is errPrecondition, the write may have landed all the same.
+var errManifestWrite = errors.New("write manifest")
 
 // staleEpoch refuses to write over a manifest from a later tenure. A take
 // stamps manifest.json with its epoch as it fences it. A box that read the
@@ -754,6 +762,35 @@ func (s *Syncer) notePending() error {
 		}
 	}
 	if !noted {
+		return nil
+	}
+	return s.saveDevin()
+}
+
+// settlePending records as held a pending chain that did land. A manifest
+// write whose answer was lost leaves the chain it published on record only
+// as pending. The daemon then re-reads the manifest, and when the manifest
+// carries exactly that chain, the write landed and its rows are this box's
+// own. The pass about to run exports the session again and puts its own
+// chain in Pending; with the old one gone from there and never in Applied,
+// a stop before that pass's write would leave nothing to say that this box
+// has those rows, and the take back would apply them a second time.
+//
+// The watermark of the chain went with the pass that failed, so the entry
+// keeps none and the next segment is a full one.
+func (s *Syncer) settlePending(remote *Manifest) error {
+	settled := false
+	for rel, ce := range s.cache {
+		if len(ce.Pending) == 0 {
+			continue
+		}
+		if e, ok := remote.Files[rel]; !ok || !sameSegSHAs(e.Segments, ce.Pending) {
+			continue
+		}
+		ce.Applied, ce.Pending, ce.DevinWM = ce.Pending, nil, nil
+		s.cache[rel], settled = ce, true
+	}
+	if !settled {
 		return nil
 	}
 	return s.saveDevin()
