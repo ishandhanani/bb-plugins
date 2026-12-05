@@ -776,31 +776,43 @@ func TestTakeoverRequestDoesNotAbortPass(t *testing.T) {
 // so init takes the one after it. At epoch 1 its own upload was refused as
 // an old owner's.
 func TestInitOverManifestFromLaterEpoch(t *testing.T) {
-	b, _ := newTestBucket(t)
-	ctx := context.Background()
-	a := newTestBox(t, b, "a")
-	initOwner(t, a)
-	if err := newTestBox(t, b, "b").Take(ctx, true); err != nil { // the manifest is at epoch 2 now
-		t.Fatal(err)
-	}
-	if err := b.Delete(ctx, leaseKey); err != nil {
-		t.Fatal(err)
-	}
+	for _, changed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("local change %v", changed), func(t *testing.T) {
+			b, ms := newTestBucket(t)
+			ctx := context.Background()
+			a := newTestBox(t, b, "a")
+			initOwner(t, a)
+			if err := newTestBox(t, b, "b").Take(ctx, true); err != nil { // the manifest is at epoch 2 now
+				t.Fatal(err)
+			}
+			if err := b.Delete(ctx, leaseKey); err != nil {
+				t.Fatal(err)
+			}
+			old := manifestETag(t, ms)
 
-	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "since.txt"), "written after the first init")
-	if err := a.Init(ctx); err != nil {
-		t.Fatal("init over the manifest an earlier run left:", err)
-	}
-	l, _, err := a.getLease(ctx)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var m Manifest
-	if _, err := b.GetJSON(ctx, manifestKey, &m); err != nil {
-		t.Fatal(err)
-	}
-	if loc := loadLocal(a.cfg.State); l.Owner != "a" || l.Epoch != 3 || m.Epoch != 3 || !loc.Held || loc.Epoch != 3 {
-		t.Fatalf("after init: lease %s at epoch %d, manifest at epoch %d, state %+v; want a at epoch 3 everywhere", l.Owner, l.Epoch, m.Epoch, loc)
+			// With nothing to send, the pass writes no manifest; init has
+			// to stamp the one that is there.
+			if changed {
+				mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "since.txt"), "written after the first init")
+			}
+			if err := a.Init(ctx); err != nil {
+				t.Fatal("init over the manifest an earlier run left:", err)
+			}
+			l, _, err := a.getLease(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var m Manifest
+			if _, err := b.GetJSON(ctx, manifestKey, &m); err != nil {
+				t.Fatal(err)
+			}
+			if loc := loadLocal(a.cfg.State); l.Owner != "a" || l.Epoch != 3 || m.Epoch != 3 || !loc.Held || loc.Epoch != 3 {
+				t.Fatalf("after init: lease %s at epoch %d, manifest at epoch %d, state %+v; want a at epoch 3 everywhere", l.Owner, l.Epoch, m.Epoch, loc)
+			}
+			if manifestETag(t, ms) == old {
+				t.Fatal("the manifest's ETag is the one the last tenure may still hold")
+			}
+		})
 	}
 }
 

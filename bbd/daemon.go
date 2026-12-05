@@ -765,6 +765,19 @@ func (d *Daemon) Init(ctx context.Context) error {
 	if _, err := d.sy.Upload(ctx, d.manifest, &d.metag, l.Epoch, func() error { return nil }); err != nil {
 		return err
 	}
+	// A pass that finds nothing to send writes no manifest. The one an
+	// earlier run left must carry this tenure's epoch all the same, as
+	// after a take: until it does, a box that still runs under the old
+	// tenure holds a current ETag and an epoch that is not refused.
+	if d.manifest.Epoch != l.Epoch {
+		stamped := *d.manifest
+		stamped.Epoch = l.Epoch
+		metag, err := d.b.PutJSON(ctx, manifestKey, &stamped, d.metag, false)
+		if err != nil {
+			return fmt.Errorf("stamp manifest.json with epoch %d: %w; nothing initialized, run init again", l.Epoch, err)
+		}
+		d.manifest, d.metag = &stamped, metag
+	}
 	l.RenewedAt, l.LastUploadAt = time.Now().UTC(), time.Now().UTC()
 	if _, err := d.putLease(ctx, l, "", true); err != nil {
 		return fmt.Errorf("create lease: %w", err)
