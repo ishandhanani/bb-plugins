@@ -48,7 +48,9 @@ esac
 		TakeWait: 5 * time.Second, Stale: time.Minute,
 	}
 	takePoll = 10 * time.Millisecond
-	return newDaemon(cfg, b, slog.Default())
+	d := newDaemon(cfg, b, slog.Default())
+	t.Cleanup(d.disarmFence) // or it fires into a home that is gone
+	return d
 }
 
 // initOwner runs `init` on d and loads the lease it wrote, as the first owner
@@ -1212,86 +1214,191 @@ func TestPruneDropsPacksOnlyTheLastTenureNamed(t *testing.T) {
 	}
 }
 
-// cutOffBucket is a second way into ms that can be shut, for a box that
-// loses the bucket while the other box keeps it: to every request (down), or
-// to writes alone (noWrites).
-func cutOffBucket(t *testing.T, ms *memS3) (b *Bucket, down, noWrites *atomic.Bool) {
+// door is a second way into ms, for one box, that the test can shut, hold
+// up, or watch, while the other box keeps the bucket.
+type door struct {
+	down, noWrites atomic.Bool
+	// before sees each request first; a status other than 0 is the answer.
+	// after runs when ms has taken the request, before its answer goes out.
+	before atomic.Pointer[func(*http.Request) int]
+	after  atomic.Pointer[func(*http.Request)]
+}
+
+func newDoor(t *testing.T, ms *memS3) (*Bucket, *door) {
 	t.Helper()
-	down, noWrites = new(atomic.Bool), new(atomic.Bool)
+	dr := &door{}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if down.Load() || noWrites.Load() && r.Method != http.MethodGet {
+		if dr.down.Load() || dr.noWrites.Load() && r.Method != http.MethodGet {
 			w.WriteHeader(http.StatusForbidden) // an answer the client does not retry
 			return
 		}
+		if f := dr.before.Load(); f != nil {
+			if status := (*f)(r); status != 0 {
+				w.WriteHeader(status)
+				return
+			}
+		}
 		ms.serve(w, r)
+		if f := dr.after.Load(); f != nil {
+			(*f)(r)
+		}
 	}))
 	t.Cleanup(srv.Close)
 	cfg := &Config{Bucket: "test", Prefix: "bbd", Region: "auto"}
-	return newBucket(cfg, creds{keyID: "k", secret: "s", endpoint: srv.URL}), down, noWrites
+	return newBucket(cfg, creds{keyID: "k", secret: "s", endpoint: srv.URL}), dr
 }
 
 // Only one box runs bb at a time. A `take` goes ahead without --force when
 // the owner has not renewed for BBD_STALE, and an owner that is cut off from
 // the bucket cannot learn of it. It has to stop bb-app by itself before
-// that, and start it again when it can renew a lease that is still its own.
+// that, half of BBD_STALE after its last renewal, whatever a tick is doing
+// then, and start it again when it can renew a lease that is still its own.
 func TestOwnerStopsBBWhileItCannotRenew(t *testing.T) {
 	ctx := context.Background()
 
 	t.Run("the bucket comes back", func(t *testing.T) {
 		_, ms := newTestBucket(t)
-		door, down, noWrites := cutOffBucket(t, ms)
-		a := newTestBox(t, door, "a")
-		a.cfg.Stale = 300 * time.Millisecond
+		b, dr := newDoor(t, ms)
+		a := newTestBox(t, b, "a")
+		a.cfg.Stale = 600 * time.Millisecond
+		half := a.cfg.Stale / 2
+		starts := func() int {
+			f, _ := os.ReadFile(filepath.Join(a.cfg.Home, "bb.starts"))
+			return strings.Count(string(f), "\n")
+		}
 		initOwner(t, a)
 		a.tick(ctx)
 		if !a.cfg.bbActive() {
 			t.Fatal("the owner did not start bb-app")
 		}
 
-		down.Store(true)
-		a.tick(ctx)
+		// No tick runs from here: with BBD_RENEW longer than half of
+		// BBD_STALE the next one would come too late.
+		dr.down.Store(true)
+		time.Sleep(half / 3)
 		if !a.cfg.bbActive() {
-			t.Fatal("bb-app was stopped at the first renewal that failed")
+			t.Fatal("bb-app was stopped before half of BBD_STALE had passed")
 		}
-		time.Sleep(a.cfg.Stale/2 + 20*time.Millisecond)
-		a.tick(ctx)
+		time.Sleep(half)
 		if a.cfg.bbActive() {
 			t.Fatal("bb-app still runs after half of BBD_STALE without a renewal")
 		}
 		// A lease it can read and not write is still not renewed: bb-app
 		// is not started, not even to be stopped again in the same tick.
-		starts := func() int {
-			f, _ := os.ReadFile(filepath.Join(a.cfg.Home, "bb.starts"))
-			return strings.Count(string(f), "\n")
-		}
 		before := starts()
-		down.Store(false)
-		noWrites.Store(true)
+		dr.down.Store(false)
+		dr.noWrites.Store(true)
 		a.tick(ctx)
 		if a.cfg.bbActive() || starts() != before {
 			t.Fatal("bb-app was started under a lease the owner could read but not renew")
 		}
-		noWrites.Store(false)
+		dr.noWrites.Store(false)
 		a.tick(ctx)
 		if !a.cfg.bbActive() {
 			t.Fatal("bb-app stayed stopped after the lease was renewed again")
 		}
 
-		// The same inside one long step, where no tick runs.
-		down.Store(true)
-		a.keepLease(ctx, func(context.Context) error {
-			time.Sleep(a.cfg.Stale/2 + 100*time.Millisecond)
-			return nil
-		})
-		if a.cfg.bbActive() {
-			t.Fatal("bb-app still runs after a step that went half of BBD_STALE without a renewal")
+		// A renewal whose answer comes after the fence should have fired
+		// is too old to start bb-app on.
+		before = starts()
+		late := func(r *http.Request) {
+			if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, leaseKey) {
+				time.Sleep(half + half/3)
+			}
 		}
+		dr.after.Store(&late)
+		done := make(chan struct{})
+		go func() { defer close(done); a.tick(ctx) }()
+		time.Sleep(half + half/6)
+		if a.cfg.bbActive() {
+			t.Fatal("bb-app still runs while a renewal has been unanswered for half of BBD_STALE")
+		}
+		dr.after.Store(nil)
+		<-done
+		if starts() != before || a.cfg.bbActive() {
+			t.Fatal("bb-app was started on a renewal that was answered too late")
+		}
+		a.tick(ctx)
+		if !a.cfg.bbActive() {
+			t.Fatal("bb-app stayed stopped after the next renewal")
+		}
+
+		// A lease read that hangs keeps the tick busy; the fence does not wait for it.
+		release := make(chan struct{})
+		hang := func(r *http.Request) int {
+			if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, leaseKey) {
+				<-release
+			}
+			return 0
+		}
+		dr.before.Store(&hang)
+		done = make(chan struct{})
+		go func() { defer close(done); a.tick(ctx) }()
+		time.Sleep(half + half/3)
+		if a.cfg.bbActive() {
+			t.Fatal("bb-app still runs while a lease read has hung for half of BBD_STALE")
+		}
+		dr.before.Store(nil)
+		close(release)
+		<-done
+	})
+
+	// bbd was down for longer than half of BBD_STALE, or take's restores
+	// took that long after its lease write: the lease is that old when the
+	// first owner tick reads it. With the bucket in reach that tick renews
+	// it, and bb-app must not be stopped and started for it. If the renewal
+	// fails, the fence fires after the time one lease request may take.
+	t.Run("bbd comes back to an old lease", func(t *testing.T) {
+		_, ms := newTestBucket(t)
+		b, dr := newDoor(t, ms)
+		a := newTestBox(t, b, "a")
+		a.cfg.Stale = 800 * time.Millisecond
+		grace := a.cfg.Stale / 4
+		starts := func() int {
+			f, _ := os.ReadFile(filepath.Join(a.cfg.Home, "bb.starts"))
+			return strings.Count(string(f), "\n")
+		}
+		initOwner(t, a)
+		a.tick(ctx)
+		a.disarmFence() // that bbd is gone
+		age := func() {
+			ms.mu.Lock()
+			defer ms.mu.Unlock()
+			o := ms.objs["bbd/"+leaseKey]
+			o.mod = time.Now().Add(-time.Minute).UTC()
+			ms.objs["bbd/"+leaseKey] = o
+		}
+
+		age()
+		before := starts()
+		back := newDaemon(a.cfg, b, a.log)
+		back.tick(ctx)
+		time.Sleep(grace + grace/2) // a fence that fired has stopped bb-app by now
+		back.tick(ctx)              // and this tick would start it again
+		if !a.cfg.bbActive() || starts() != before {
+			t.Fatalf("bb-app was stopped and started %d times when bbd came back with the bucket in reach", starts()-before)
+		}
+		back.disarmFence()
+
+		// The same, and the lease cannot be renewed.
+		age()
+		dr.noWrites.Store(true)
+		back = newDaemon(a.cfg, b, a.log)
+		back.tick(ctx)
+		if !a.cfg.bbActive() {
+			t.Fatal("bb-app was stopped before the first renewal had its time")
+		}
+		time.Sleep(grace + grace/2)
+		if a.cfg.bbActive() {
+			t.Fatal("bb-app still runs on a lease that is old and could not be renewed")
+		}
+		back.disarmFence()
 	})
 
 	t.Run("another box takes the lease on the silence", func(t *testing.T) {
 		b, ms := newTestBucket(t)
-		door, down, _ := cutOffBucket(t, ms)
-		a, bx := newTestBox(t, door, "a"), newTestBox(t, b, "b")
+		ba, dr := newDoor(t, ms)
+		a, bx := newTestBox(t, ba, "a"), newTestBox(t, b, "b")
 		// The bucket dates the lease to the second, so the taker may read
 		// the silence as up to a second longer than it is.
 		a.cfg.Stale, bx.cfg.Stale = 3*time.Second, 3*time.Second
@@ -1300,7 +1407,7 @@ func TestOwnerStopsBBWhileItCannotRenew(t *testing.T) {
 		if !a.cfg.bbActive() {
 			t.Fatal("the owner did not start bb-app")
 		}
-		down.Store(true)
+		dr.down.Store(true)
 		tctx, stop := context.WithCancel(ctx)
 		done := make(chan struct{})
 		go func() { defer close(done); runTicks(tctx, a) }()
@@ -1316,7 +1423,7 @@ func TestOwnerStopsBBWhileItCannotRenew(t *testing.T) {
 			t.Fatal("take did not start bb-app")
 		}
 		// Back on the network, the old owner finds the lease gone and stays down.
-		down.Store(false)
+		dr.down.Store(false)
 		for deadline := time.Now().Add(5 * time.Second); !loadLocal(a.cfg.State).Lost; time.Sleep(10 * time.Millisecond) {
 			if time.Now().After(deadline) {
 				t.Fatal("the old owner did not record the loss")

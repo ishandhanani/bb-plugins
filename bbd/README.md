@@ -44,7 +44,7 @@ A take that fails or is interrupted undoes what it left in the lease: it clears 
 
 Whether the owner has gone silent is judged from the age the bucket reports for `lease.json` and from how long `take` has watched it since. The two boxes' clocks are never compared, so they do not have to agree. `BBD_TAKE_WAIT` is the patience for an owner that is renewing; one that has not renewed once since `take` began is watched until `BBD_STALE` has passed, also when that is longer.
 
-The owner does its part of that: when it has not been able to renew the lease for half of `BBD_STALE`, it stops bb-app, so that bb is down on that box before another may take the lease on its silence (the second half is for the stop to finish). It starts bb-app again with its next renewal, if the lease is still its own by then. For this to hold, `BBD_STALE` must be the same on both boxes. It does not cover a box whose bbd is not running, nor `take --force`, which does not wait for the silence.
+The owner does its part of that: when it has not been able to renew the lease for half of `BBD_STALE`, it stops bb-app, so that bb is down on that box before another may take the lease on its silence. The stop starts at that moment whatever else bbd is doing, and the second half is for it to finish, so half of `BBD_STALE` must be longer than bb-app takes to stop. It starts bb-app again with its next renewal, if the lease is still its own by then. For this to hold, `BBD_STALE` must be the same on both boxes. It does not cover a box whose bbd is not running, nor `take --force`, which does not wait for the silence.
 
 ### Content-addressed packs, bb.db, and sessions
 

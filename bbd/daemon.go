@@ -34,9 +34,11 @@ type Daemon struct {
 	owned bool
 	lease *Lease
 	etag  string
-	// renewedAt is when this box last wrote the lease, as far as this
-	// process knows, by this box's clock. See fenceIfSilent.
+	// renewedAt is when this box sent its last renewal that the bucket
+	// took, by this box's clock. fence stops bb-app when it fires; see
+	// armFence.
 	renewedAt time.Time
+	fence     *time.Timer
 
 	manifest *Manifest
 	metag    string
@@ -117,33 +119,51 @@ func (d *Daemon) renew(ctx context.Context) error {
 		return err
 	}
 	d.lease, d.etag, d.renewedAt = &nl, etag, sent
+	d.armFence(sent, 0)
 	return nil
 }
 
-// fenceIfSilent stops bb-app once this box has gone half of cfg.Stale
-// without a renewal. It is called wherever the owner fails to read or renew
-// its lease. A `take` on another box goes ahead, with no --force, when it
-// has seen no renewal for cfg.Stale; an owner that is cut off from the
-// bucket cannot know of it, and bb-app would run on both boxes. So it must
-// be down here before that, and the second half of cfg.Stale is for the stop
-// to finish. The tick that renews the lease again starts bb-app again; if
-// the lease was taken meanwhile, that tick finds it lost.
+// armFence starts, or starts again, the countdown to this owner's own
+// fence: bb-app is stopped half of cfg.Stale after from, the time its last
+// renewal was sent, unless a later renewal arms the fence again first.
 //
-// Time is counted from when the renewal was sent, which is no later than
-// the time the bucket gives the lease, which is what `take` counts from.
-func (d *Daemon) fenceIfSilent() {
-	if d.renewedAt.IsZero() {
-		// bbd started while cut off. When the lease was last renewed is
-		// not known; from here on it is.
-		d.renewedAt = time.Now()
+// A `take` on another box goes ahead, with no --force, when it has seen no
+// renewal for cfg.Stale. An owner that is cut off from the bucket cannot
+// learn of it, and bb-app would run on both boxes. So it must be down here
+// before that, and the second half of cfg.Stale is for the stop to finish.
+// The tick that renews the lease again starts bb-app again; if the lease was
+// taken meanwhile, that tick finds it lost.
+//
+// It is a timer and not a check where a lease read or renewal fails: a read
+// that hangs returns after leaseTimeout and the next one comes cfg.Renew
+// later, either of which may be longer than what is left. Time is counted
+// from when the renewal was sent, which is no later than the time the bucket
+// gives the lease, which is what `take` counts from.
+//
+// atLeast is the least time the fence leaves, for the one case in which the
+// count does not start at a renewal of this process; see tick.
+func (d *Daemon) armFence(from time.Time, atLeast time.Duration) {
+	wait := max(d.cfg.Stale/2-time.Since(from), atLeast)
+	if d.fence == nil {
+		d.fence = time.AfterFunc(wait, d.fenceNow)
 		return
 	}
-	quiet := time.Since(d.renewedAt)
-	if quiet < d.cfg.Stale/2 {
-		return
+	d.fence.Reset(wait)
+}
+
+// disarmFence is for a box that no longer holds the lease: bb-app is
+// stopped there by other means, and a `take` on it may start it again.
+func (d *Daemon) disarmFence() {
+	if d.fence != nil {
+		d.fence.Stop()
+		d.fence = nil
 	}
+}
+
+// fenceNow runs on the timer's goroutine and touches nothing a tick owns.
+func (d *Daemon) fenceNow() {
 	if d.cfg.bbActive() {
-		d.log.Error("lease not renewed; stopping bb-app until it is", "for", quiet.Round(time.Second))
+		d.log.Error("lease not renewed for half of BBD_STALE; stopping bb-app until it is", "stale", d.cfg.Stale)
 	}
 	if err := d.cfg.stopBB(); err != nil {
 		d.log.Error("stop bb", "err", err)
@@ -158,8 +178,7 @@ func (d *Daemon) fenceIfSilent() {
 func (d *Daemon) heartbeat(ctx context.Context) error {
 	l, etag, err := d.getLease(ctx)
 	if err != nil {
-		d.fenceIfSilent()
-		return nil // a blip; keep going
+		return nil // a blip; keep going (the fence timer is counting)
 	}
 	if a := decide(l, d.cfg.Host, loadLocal(d.cfg.State)); a != actOwn && a != actRelease {
 		return fmt.Errorf("%w (%s)", errStop, a)
@@ -167,7 +186,6 @@ func (d *Daemon) heartbeat(ctx context.Context) error {
 	d.lease, d.etag = l, etag
 	if err := d.renew(ctx); err != nil && !errors.Is(err, errPrecondition) && ctx.Err() == nil {
 		d.log.Warn("renew", "err", err)
-		d.fenceIfSilent()
 	}
 	return nil
 }
@@ -340,8 +358,12 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	if err != nil && !errors.Is(err, errNotFound) {
 		d.log.Warn("read lease", "err", err)
 		if d.owned || loc.Held {
-			// bb-app runs here, or did when bbd last saw the lease.
-			d.fenceIfSilent()
+			// bb-app runs here, or did when bbd last saw the lease. A bbd
+			// that started while cut off does not know when the lease was
+			// last renewed; it counts from here.
+			if d.fence == nil {
+				d.armFence(time.Now(), 0)
+			}
 			return d.cfg.Renew
 		}
 		return d.cfg.Poll
@@ -349,7 +371,11 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	if errors.Is(err, errNotFound) {
 		l = nil
 	}
-	switch a := decide(l, d.cfg.Host, loc); a {
+	a := decide(l, d.cfg.Host, loc)
+	if a != actOwn && a != actRelease {
+		d.disarmFence()
+	}
+	switch a {
 	case actIdle:
 		d.owned = false
 		if loadLocal(d.cfg.State) != loc {
@@ -420,19 +446,29 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		d.owned = true
 		d.lastGC = time.Now()
 		// The lease was last written by `take` on this box or by an
-		// earlier bbd, as long ago as the bucket says.
-		d.renewedAt = time.Now().Add(-max(l.age, 0))
+		// earlier bbd, as long ago as the bucket says. That can be past
+		// half of BBD_STALE already: bbd was down for a minute, or take's
+		// restores after its lease write took one. The bucket is in reach,
+		// the lease is still ours, and the renewal below is about to say
+		// so; it gets the time one lease request may take before the fence
+		// fires, so that bbd coming back does not take bb-app down and up.
+		d.armFence(time.Now().Add(-max(l.age, 0)), min(leaseTimeout, d.cfg.Stale/4))
 	}
 	if err := d.renew(ctx); err != nil {
 		if errors.Is(err, errPrecondition) {
 			return 0 // someone wrote the lease (a takeover?); re-read now
 		}
 		d.log.Warn("renew", "err", err)
-		d.fenceIfSilent()
 		return d.cfg.Renew
 	}
-	// Only under a lease just renewed: fenceIfSilent may have stopped
-	// bb-app, and the lease may have been taken since.
+	if time.Since(d.renewedAt) >= d.cfg.Stale/2 {
+		// The answer took so long that the fence has fired, and the other
+		// box counts from when the bucket took the write. Renew again
+		// before anything is started or sent.
+		return 0
+	}
+	// Only under a lease just renewed: the fence may have stopped bb-app,
+	// and the lease may have been taken since.
 	if !d.cfg.bbActive() {
 		d.log.Info("owner; starting bb-app", "epoch", l.Epoch)
 		if err := d.cfg.startBB(); err != nil {
