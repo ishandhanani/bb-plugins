@@ -1165,8 +1165,17 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	// else looks at the tree: where the owner turned a file or a symlink
 	// into a directory, or the reverse, the old entry here is in the way of
 	// the new one.
+	// A directory that cannot be listed may hold such files, and the walk
+	// brings back none of them.
 	var removed int
-	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), len(m.Files), nil) {
+	unlisted := func(rel string, err error) {
+		if errors.Is(err, fs.ErrNotExist) {
+			return
+		}
+		s.log.Error("restore", "path", rel, "err", fmt.Errorf("not listed, so what is stale in it stays: %w", err))
+		failed++
+	}
+	for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), len(m.Files), unlisted) {
 		if _, ok := m.Files[it.rel]; ok {
 			continue
 		}

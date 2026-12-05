@@ -1238,6 +1238,35 @@ func TestRestoreReportsFileItCannotRemove(t *testing.T) {
 	}
 }
 
+// Restore removes what the owner no longer has. A directory it cannot list
+// may hold such files; the take must not go ahead as if it held none.
+func TestRestoreReportsDirectoryItCannotList(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root lists unreadable directories")
+	}
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	mustWrite(t, filepath.Join(homeA, ".bb", "kept.txt"), "kept")
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	if _, err := newSyncer(homeA, t.TempDir(), b, slog.Default()).Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	stale := filepath.Join(homeB, ".bb", "old", "stale.txt")
+	mustWrite(t, stale, "deleted on the owner")
+	os.Chmod(filepath.Dir(stale), 0o000)
+	t.Cleanup(func() { os.Chmod(filepath.Dir(stale), 0o755) })
+
+	err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, m)
+	if !errors.Is(err, errPartialRestore) {
+		t.Fatalf("restore = %v with a directory it could not look into", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(homeB, ".bb", "kept.txt")); string(got) != "kept" {
+		t.Errorf("the rest of the restore did not happen: kept.txt = %q", got)
+	}
+}
+
 // A directory the pass cannot list tells it nothing about what is inside.
 // The entries the manifest has below it must stay, and the pass must not
 // count as a clean one: a release after it would hand over older copies, and
