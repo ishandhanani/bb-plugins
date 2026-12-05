@@ -371,8 +371,11 @@ func bbSkip(rel string) bool {
 		}
 	}
 	base := filepath.Base(rel)
+	// The last three are a restore's staging copy and what SQLite puts
+	// beside it while it is checked: a take that is killed leaves them.
 	return strings.HasSuffix(base, ".db-wal") || strings.HasSuffix(base, ".db-shm") ||
-		strings.HasSuffix(base, ".db-journal") || strings.HasSuffix(base, ".bbd-tmp")
+		strings.HasSuffix(base, ".db-journal") || strings.HasSuffix(base, ".bbd-tmp") ||
+		strings.HasSuffix(base, ".bbd-tmp-wal") || strings.HasSuffix(base, ".bbd-tmp-shm")
 }
 
 func isSQLite(path string) bool {
@@ -1314,20 +1317,39 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 					continue
 				}
 			}
-			// A plain file is one blob; a database is its blocks in order.
-			parts := e.Segments
-			if e.Kind == kindPlain && e.Blob != nil {
-				parts = []BlobRef{*e.Blob}
+			if e.Kind == kindSQLite {
+				// A database is its blocks in order, and is put in place
+				// block by block, like bb.db.
+				if len(e.Segments) == 0 {
+					s.log.Error("restore", "path", p, "err", "the entry names no block")
+					failed++
+					continue
+				}
+				if err := s.restoreSQLite(ctx, restorePlan{rel: p, abs: abs, e: e}); err != nil {
+					// Blocks that could not be fetched are no partial
+					// restore, which --force accepts: the box would keep
+					// its old copy and the next upload publish it. As
+					// with every other item, that ends the restore.
+					if errors.Is(err, errFetch) {
+						s.saveCache()
+						return fmt.Errorf("fetch blobs: %w", err)
+					}
+					s.log.Error("restore", "path", p, "err", err)
+					failed++
+					continue
+				}
+				n++
+				continue
 			}
-			if len(parts) == 0 {
+			if e.Blob == nil {
 				s.log.Error("restore", "path", p, "err", "the entry names no blob")
 				failed++
 				continue
 			}
 			start := len(refs)
-			refs = append(refs, parts...)
+			refs = append(refs, *e.Blob)
 			plans = append(plans, restorePlan{
-				rel: p, abs: abs, e: e, refStart: start, refCount: len(parts),
+				rel: p, abs: abs, e: e, refStart: start, refCount: 1,
 			})
 		}
 	}
@@ -1405,6 +1427,43 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 	if failed > 0 {
 		return fmt.Errorf("%d %w", failed, errPartialRestore)
 	}
+	return nil
+}
+
+// restoreSQLite puts a plugin's database in place from the blocks its entry
+// names. Held whole until its last block had arrived, a database took its
+// size in memory, and one changed row fetched all of it again.
+func (s *Syncer) restoreSQLite(ctx context.Context, pl restorePlan) error {
+	e := pl.e
+	if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
+		return err
+	}
+	if err := clearDir(pl.abs); err != nil {
+		return err
+	}
+	// A symlink here is replaced, never followed: its target is not ours
+	// to hash or to copy.
+	if _, err := os.Lstat(pl.abs); err == nil && !isRegular(pl.abs) {
+		if err := os.Remove(pl.abs); err != nil {
+			return err
+		}
+	}
+	var size int64
+	for _, seg := range e.Segments {
+		size += seg.Size
+	}
+	dir, base := filepath.Split(pl.abs)
+	if _, _, err := s.restoreBlocks(ctx, pl.abs, filepath.Join(dir, "."+base+".bbd-tmp"), e.Segments, bbBlockSize, size, ""); err != nil {
+		return err
+	}
+	if e.Mode != 0 {
+		os.Chmod(pl.abs, fs.FileMode(e.Mode))
+	}
+	if e.MTime != 0 {
+		t := time.Unix(0, e.MTime)
+		os.Chtimes(pl.abs, t, t)
+	}
+	s.cache[pl.rel] = cacheEnt{FP: statFP(pl.abs) + "|" + statFP(pl.abs+"-wal"), SHA: e.SHA}
 	return nil
 }
 
@@ -1584,7 +1643,7 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) (*cacheEnt, error) {
 		cleanup = false
 		return &cacheEnt{FP: statFP(pl.abs), SHA: e.SHA}, nil
 
-	default: // kindPlain, kindSQLite
+	default: // kindPlain; a database goes through restoreSQLite
 		f, err := os.CreateTemp(filepath.Dir(pl.abs), ".*.bbd-tmp")
 		if err != nil {
 			return nil, err
@@ -1608,20 +1667,10 @@ func (s *Syncer) applyPlan(pl restorePlan, data [][]byte) (*cacheEnt, error) {
 			t := time.Unix(0, e.MTime)
 			os.Chtimes(tmp, t, t)
 		}
-		if e.Kind == kindSQLite {
-			// A leftover WAL from this box's older copy would be replayed
-			// into the new file and corrupt it.
-			os.Remove(pl.abs + "-wal")
-			os.Remove(pl.abs + "-shm")
-		}
 		if err := os.Rename(tmp, pl.abs); err != nil {
 			os.Remove(tmp)
 			return nil, err
 		}
-		fp := statFP(pl.abs)
-		if e.Kind == kindSQLite {
-			fp += "|" + statFP(pl.abs+"-wal")
-		}
-		return &cacheEnt{FP: fp, SHA: e.SHA}, nil
+		return &cacheEnt{FP: statFP(pl.abs), SHA: e.SHA}, nil
 	}
 }

@@ -104,7 +104,8 @@ func TestBBSkip(t *testing.T) {
 	skip := []string{"bb.db", "bb.db-wal", "bb.db-shm", "logs", "runtime", "worktrees", "bin",
 		"daemon.lock", "daemon.lock.lock", ".config.json.lock", "config.json", "bb-app-runtime.json",
 		"bb-app-update-shim.json", "desktop-browser-broker.json", "plugins/review-desk/data.db-wal",
-		"plugins/review-desk/data.db-shm", ".bb.db-litestream"}
+		"plugins/review-desk/data.db-shm", ".bb.db-litestream", "plugins/p/.data.db.bbd-tmp",
+		"plugins/p/.data.db.bbd-tmp-wal", "plugins/p/.data.db.bbd-tmp-shm"}
 	keep := []string{"auth.json", "host-id", "thread-storage/x/a.md", "plugins/review-desk/data.db",
 		"plugins/x/logs", "plugins/review-desk/data.db.bak-pre-evals", "attachments/config.json"}
 	for _, p := range skip {
@@ -1542,6 +1543,48 @@ func TestPluginDBSyncsByBlock(t *testing.T) {
 	}
 	if err := got.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
 		t.Fatalf("restored database integrity: %q (%v)", check, err)
+	}
+
+	// The other box now has every block but the ones the next write
+	// changes. A take must fetch those and no others, and must not hold the
+	// database in memory to put it together. The first pack, where the
+	// blocks that did not change live, is taken out of the bucket to show
+	// that nothing is read from it.
+	got.Close()
+	exec(`UPDATE cards SET title = 'again' WHERE id = 31`)
+	upload()
+	if stored, _, err = loadManifest(ctx, b); err != nil {
+		t.Fatal(err)
+	}
+	ms.mu.Lock()
+	delete(ms.objs, "bbd/"+first.Segments[0].Pack)
+	ms.mu.Unlock()
+	if err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, stored); err != nil {
+		t.Fatal("take after one more small write:", err)
+	}
+	again, err := openSQLite(filepath.Join(homeB, filepath.FromSlash(rel)), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer again.Close()
+	if err := again.QueryRow(`SELECT count(*), (SELECT title FROM cards WHERE id = 31) FROM cards`).Scan(&n, &title); err != nil || n != 60 || title != "again" {
+		t.Fatalf("database after the second take: %d rows, row 31 = %q (%v)", n, title, err)
+	}
+	if err := again.QueryRow(`PRAGMA integrity_check`).Scan(&check); err != nil || check != "ok" {
+		t.Fatalf("database after the second take, integrity: %q (%v)", check, err)
+	}
+	// Nothing of the staging copy is left, the -wal and -shm that checking
+	// it made included: the next pass would publish them as files.
+	if left, _ := filepath.Glob(filepath.Join(filepath.Dir(filepath.Join(homeB, filepath.FromSlash(rel))), ".*.bbd-tmp*")); len(left) > 0 {
+		t.Errorf("staging files left beside the database: %v", left)
+	}
+
+	// A box with no copy needs every block, and the first pack is gone. That
+	// is a restore that could not fetch, not one --force may accept with
+	// some items left as they were.
+	err = newSyncer(t.TempDir(), t.TempDir(), b, slog.Default()).ApplyFiles(ctx, stored)
+	if err == nil || errors.Is(err, errPartialRestore) || !strings.Contains(err.Error(), "fetch blobs") {
+		t.Fatalf("restore with a pack missing = %v, want a fetch error", err)
 	}
 }
 

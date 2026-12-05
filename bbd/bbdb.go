@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync/atomic"
 )
 
 const (
@@ -759,23 +760,48 @@ func (s *Syncer) restoreBBDB(ctx context.Context, bm *BBDBManifest) (downloaded,
 	if err != nil {
 		return 0, 0, err
 	}
-
 	dst := filepath.Join(s.home, ".bb", "bb.db")
 	cachePath := filepath.Join(s.state, "bb-blocks.bin")
-	localHashes, localSize, exists, err := hashRawFileBlocks(dst, rec.BlockSize, cachePath)
+	total = len(rec.Blocks)
+	downloaded, hashes, err := s.restoreBlocks(ctx, dst, dst+".bbd-restore", rec.Blocks, rec.BlockSize, rec.FileSize, cachePath)
 	if err != nil {
-		return 0, 0, err
+		return 0, total, err
+	}
+	s.bbRecipe, s.bbFast = rec, nil
+	s.bbFP = statFP(dst) + "|" + statFP(dst+"-wal")
+	_ = saveBlockHashCache(cachePath, &blockHashCache{
+		fp: statFP(dst), blockSize: rec.BlockSize, fileSize: rec.FileSize, hashes: hashes,
+	})
+	return downloaded, total, nil
+}
+
+// errFetch marks a restore that failed because a block could not be fetched
+// from the bucket, as opposed to one that could not be put in place here.
+var errFetch = errors.New("fetch")
+
+// restoreBlocks makes the SQLite database at dst the one blocks describe:
+// fileSize bytes, cut every blockSize. It hashes the file that is there,
+// fetches only the blocks that differ, writes each at its offset into a
+// copy at out as it arrives, checks that copy and renames it into place. So
+// a database that changed a little costs the blocks that changed, and no
+// more of it is in memory at a time than the blocks in flight. It returns
+// how many blocks it fetched and the hash of every block. cachePath, if
+// given, is where the block hashes of dst were kept after the last restore.
+func (s *Syncer) restoreBlocks(ctx context.Context, dst, out string, blocks []BlobRef, blockSize, fileSize int64, cachePath string) (downloaded int, hashes [][32]byte, err error) {
+	name := filepath.Base(dst)
+	localHashes, localSize, exists, err := hashRawFileBlocks(dst, blockSize, cachePath)
+	if err != nil {
+		return 0, nil, err
 	}
 
-	total = len(rec.Blocks)
 	var need []int
 	var wantRefs []BlobRef
-	newHashes := make([][32]byte, total)
-	for i, blk := range rec.Blocks {
+	hashes = make([][32]byte, len(blocks))
+	for i, blk := range blocks {
 		var wantSHA [32]byte
 		hex.Decode(wantSHA[:], []byte(blk.SHA))
-		newHashes[i] = wantSHA
-		blkEnd := int64(i)*rec.BlockSize + blk.Size
+		hashes[i] = wantSHA
+		blkEnd := int64(i)*blockSize + blk.Size
 		if exists && i < len(localHashes) && blkEnd <= localSize && localHashes[i] == wantSHA {
 			continue
 		}
@@ -783,43 +809,46 @@ func (s *Syncer) restoreBBDB(ctx context.Context, bm *BBDBManifest) (downloaded,
 		wantRefs = append(wantRefs, blk)
 	}
 
-	if len(need) == 0 && exists && localSize == rec.FileSize {
+	if len(need) == 0 && exists && localSize == fileSize {
 		os.Remove(dst + "-wal")
 		os.Remove(dst + "-shm")
-		s.bbRecipe, s.bbFast = rec, nil
-		s.bbFP = statFP(dst) + "|" + statFP(dst+"-wal")
-		_ = saveBlockHashCache(cachePath, &blockHashCache{
-			fp: statFP(dst), blockSize: rec.BlockSize, fileSize: rec.FileSize, hashes: newHashes,
-		})
-		return 0, total, nil
+		return 0, hashes, nil
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return 0, total, err
+		return 0, nil, err
 	}
-	out := dst + ".bbd-restore"
 	for _, p := range []string{out, out + "-wal", out + "-shm"} {
 		os.Remove(p)
 	}
-	if exists && len(need) < total {
+	if exists && len(need) < len(blocks) {
 		if err := cloneOrCopy(dst, out); err != nil {
-			return 0, total, fmt.Errorf("stage bb.db copy: %w", err)
+			return 0, nil, fmt.Errorf("stage %s copy: %w", name, err)
 		}
 	}
 	f, err := os.OpenFile(out, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
-		return 0, total, err
+		return 0, nil, err
 	}
-	if err := f.Truncate(rec.FileSize); err != nil {
+	if err := f.Truncate(fileSize); err != nil {
 		f.Close()
 		os.Remove(out)
-		return 0, total, err
+		return 0, nil, err
 	}
+	// A block that could not be written here is this box's trouble. One
+	// that could not be fetched is not: see errFetch.
+	var wrote atomic.Pointer[error]
 	err = FetchBlobs(ctx, s.b, wantRefs, packWorkers, func(i int, data []byte) error {
-		off := int64(need[i]) * rec.BlockSize
+		off := int64(need[i]) * blockSize
 		_, werr := f.WriteAt(data, off)
+		if werr != nil {
+			wrote.CompareAndSwap(nil, &werr)
+		}
 		return werr
 	})
+	if err != nil && wrote.Load() == nil {
+		err = fmt.Errorf("%w: %w", errFetch, err)
+	}
 	if err == nil {
 		err = f.Sync()
 	}
@@ -828,28 +857,30 @@ func (s *Syncer) restoreBBDB(ctx context.Context, bm *BBDBManifest) (downloaded,
 	}
 	if err != nil {
 		os.Remove(out)
-		return 0, total, fmt.Errorf("restore bb.db blocks: %w", err)
+		return 0, nil, fmt.Errorf("restore %s blocks: %w", name, err)
 	}
 
-	// Quick integrity check before swapping into place.
-	if err := quickCheckSQLite(out); err != nil {
+	// Quick integrity check before swapping into place. SQLite opens the
+	// copy for it and, for a database in WAL mode, makes a -wal and a -shm
+	// beside it. They are not part of the database and would stay behind
+	// under names the next upload pass takes for files of its own.
+	err = quickCheckSQLite(out)
+	os.Remove(out + "-wal")
+	os.Remove(out + "-shm")
+	if err != nil {
 		os.Remove(out)
-		return 0, total, fmt.Errorf("restored bb.db failed quick_check: %w", err)
+		return 0, nil, fmt.Errorf("restored %s failed quick_check: %w", name, err)
 	}
 
-	// Remove any stale WAL/SHM from this box's older tenure before swapping.
+	// A WAL left from this box's older copy would be replayed into the new
+	// file and corrupt it.
 	os.Remove(dst + "-wal")
 	os.Remove(dst + "-shm")
 	if err := os.Rename(out, dst); err != nil {
 		os.Remove(out)
-		return 0, total, err
+		return 0, nil, err
 	}
-	s.bbRecipe, s.bbFast = rec, nil
-	s.bbFP = statFP(dst) + "|" + statFP(dst+"-wal")
-	_ = saveBlockHashCache(cachePath, &blockHashCache{
-		fp: statFP(dst), blockSize: rec.BlockSize, fileSize: rec.FileSize, hashes: newHashes,
-	})
-	return len(need), total, nil
+	return len(need), hashes, nil
 }
 
 func quickCheckSQLite(path string) error {
