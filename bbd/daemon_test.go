@@ -1533,3 +1533,36 @@ func TestOneTakeAtATimePerBox(t *testing.T) {
 		t.Fatal("take after the first one ended:", err)
 	}
 }
+
+// The undo of a failed take needs the bucket. When it cannot reach it, it
+// has to say so: the lease may still carry the request, or be released to
+// this box, and the owner waits.
+func TestWithdrawReportsWhatItCouldNotUndo(t *testing.T) {
+	b, ms := newTestBucket(t)
+	bb, dr := newDoor(t, ms)
+	a, bx := newTestBox(t, b, "a"), newTestBox(t, bb, "b")
+	initOwner(t, a)
+	mutateLease(t, a, func(l *Lease) { l.State, l.ReleasedTo = stateReleased, "b" })
+	defer func(d time.Duration) { leaseTimeout = d }(leaseTimeout)
+	leaseTimeout = time.Second
+
+	dr.down.Store(true)
+	if err := bx.withdraw(1); err == nil {
+		t.Fatal("withdraw said nothing though it could not read the lease")
+	}
+	dr.down.Store(false)
+	dr.noWrites.Store(true)
+	if err := bx.withdraw(1); err == nil {
+		t.Fatal("withdraw said nothing though it could not write the lease")
+	}
+	if l, _, _ := a.getLease(context.Background()); l.State != stateReleased {
+		t.Fatalf("lease is %s, want it still released", l.State)
+	}
+	dr.noWrites.Store(false)
+	if err := bx.withdraw(1); err != nil {
+		t.Fatal(err)
+	}
+	if l, _, _ := a.getLease(context.Background()); l.State != stateHeld || l.ReturnedBy != "b" {
+		t.Fatalf("lease after the undo: %+v", l)
+	}
+}

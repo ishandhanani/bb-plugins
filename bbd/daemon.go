@@ -607,8 +607,11 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	// longer taking, and bb would be down on both.
 	took := false
 	defer func() {
-		if !took {
-			d.withdraw(epoch)
+		if took {
+			return
+		}
+		if err := d.withdraw(epoch); err != nil {
+			fmt.Fprintf(os.Stderr, "bbd: could not undo this take in the lease: %v\nbbd: the owner may still be waiting on it, or the lease may be released to this box, with bb-app down on both. Check `bbd status` and run `bbd take` again when the bucket can be reached\n", err)
 		}
 	}()
 
@@ -792,30 +795,43 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 // goes back to normal instead of waiting on us. A request the owner has not
 // answered is cleared. A lease the owner has already released to us is given
 // back to it, held, and its daemon resumes. It runs on its own context: the
-// usual way here is Ctrl-C, which cancelled the one take ran on.
-func (d *Daemon) withdraw(epoch int64) {
+// usual way here is Ctrl-C, which cancelled the one take ran on. It needs
+// the bucket, and returns an error when the lease may still be as take left
+// it.
+func (d *Daemon) withdraw(epoch int64) error {
 	ctx, cancel := context.WithTimeout(context.Background(), leaseTimeout)
 	defer cancel()
 	me := d.cfg.Host
 	// The owner renews every few seconds, so the swap can lose a race or two.
 	for range 3 {
 		l, etag, err := d.getLease(ctx)
-		if err != nil || l.Epoch != epoch {
-			return
+		if err != nil {
+			return err
 		}
+		if l.Epoch != epoch {
+			return nil
+		}
+		back := false
 		switch {
 		case l.State == stateHeld && l.TakeoverBy == me:
 			l.TakeoverBy, l.TakeoverAt = "", time.Time{}
 		case l.State == stateReleased && l.ReleasedTo == me && l.Owner != me:
-			l.State, l.ReleasedTo, l.ReturnedBy = stateHeld, "", me
-			fmt.Printf("gave the lease back to %s\n", l.Owner)
+			l.State, l.ReleasedTo, l.ReturnedBy, back = stateHeld, "", me, true
 		default:
-			return
+			return nil
 		}
-		if _, err := d.putLease(ctx, l, etag, false); !errors.Is(err, errPrecondition) {
-			return
+		_, err = d.putLease(ctx, l, etag, false)
+		if err == nil {
+			if back {
+				fmt.Printf("gave the lease back to %s\n", l.Owner)
+			}
+			return nil
+		}
+		if !errors.Is(err, errPrecondition) {
+			return err
 		}
 	}
+	return errors.New("the lease kept changing")
 }
 
 func (d *Daemon) Init(ctx context.Context) error {
