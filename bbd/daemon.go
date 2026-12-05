@@ -435,6 +435,12 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	d.lease, d.etag = l, etag
 	if loc.Boot != bootID() {
 		// The first time since a reboot that the lease is seen to be ours.
+		// Unless the lease read took so long that a `bbd take` on this box
+		// finished meanwhile: its record is newer than the one this tick
+		// decided on, and must stay.
+		if loadLocal(d.cfg.State) != loc {
+			return 0
+		}
 		if err := saveLocal(d.cfg.State, heldLocal(loc.Epoch)); err != nil {
 			d.log.Warn("save local state", "err", err)
 		}

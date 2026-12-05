@@ -1434,3 +1434,32 @@ func TestOwnerStopsBBWhileItCannotRenew(t *testing.T) {
 		}
 	})
 }
+
+// After a reboot the owner's first tick writes this boot's id into its
+// record. The lease read before that can take seconds, and a `bbd take` on
+// the same box can finish in them. Its record is the newer one: written
+// over, the next tick stopped the bb-app that take had started.
+func TestBootRefreshDoesNotReplaceANewerTake(t *testing.T) {
+	_, ms := newTestBucket(t)
+	b, dr := newDoor(t, ms)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	ctx := context.Background()
+	if err := saveLocal(a.cfg.State, Local{Epoch: 1, Held: true, Boot: "the boot before this one"}); err != nil {
+		t.Fatal(err)
+	}
+	newer := heldLocal(3)
+	during := func(r *http.Request) int {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, leaseKey) {
+			if err := saveLocal(a.cfg.State, newer); err != nil {
+				t.Error(err)
+			}
+		}
+		return 0
+	}
+	dr.before.Store(&during)
+	a.tick(ctx)
+	if got := loadLocal(a.cfg.State); got != newer {
+		t.Fatalf("state.json is %+v after the tick, want the newer take's %+v", got, newer)
+	}
+}
