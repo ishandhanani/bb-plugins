@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -729,6 +730,35 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 		t.Fatal("no devin.json was on disk while the manifest PUT was in flight:", err)
 	}
 	takeBack(crashed, "between the manifest write and the cache write")
+
+	// A take can be killed too, after it has imported a session and before
+	// the rest of the tree is in place. The chain it imported is on disk
+	// by then. Here another file's pack stops arriving after the import.
+	mustWrite(t, filepath.Join(home, ".bb", "late.txt"), "in a pack of its own")
+	upload()
+	if err := os.Remove(filepath.Join(home, ".bb", "late.txt")); err != nil {
+		t.Fatal(err)
+	}
+	killed := t.TempDir()
+	ms.stallGet = "bbd/" + m.Files[".bb/late.txt"].Blob.Pack
+	tctx, kill := context.WithCancel(ctx)
+	restored := make(chan error, 1)
+	go func() { restored <- newSyncer(home, killed, b, slog.Default()).ApplyFiles(tctx, m) }()
+	saved := func() bool {
+		var onDisk map[string]cacheEnt
+		data, _ := os.ReadFile(filepath.Join(killed, "devin.json"))
+		return json.Unmarshal(data, &onDisk) == nil && len(onDisk["@devin/sess-d.jsonl"].Applied) == 2
+	}
+	for deadline := time.Now().Add(3 * time.Second); !saved() && time.Now().Before(deadline); {
+		time.Sleep(10 * time.Millisecond)
+	}
+	held := saved()
+	kill()
+	<-restored
+	ms.stallGet = ""
+	if !held {
+		t.Fatal("the chain a take imported was not on disk while the rest of the restore was still running")
+	}
 
 	// When the chain cannot be written down first, the manifest does not
 	// go out: published without it, a crash would replay the delta.

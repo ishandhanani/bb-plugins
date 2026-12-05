@@ -1318,6 +1318,15 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		}
 		if ce != nil {
 			s.cache[pl.rel] = *ce
+			// The import is committed in sessions.db. The chain this box
+			// now holds goes to disk with it and does not wait for the end
+			// of the restore, which can be minutes away: a take killed in
+			// between would apply the same delta again next time.
+			if pl.e.Kind == kindDevin {
+				if err := s.saveDevin(); err != nil {
+					s.log.Warn("save devin cache", "err", err)
+				}
+			}
 		}
 		n++
 	}
