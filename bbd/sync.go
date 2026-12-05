@@ -298,7 +298,9 @@ func (s *Syncer) saveCache() {
 	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, 0o600, false); err != nil {
 		s.log.Warn("save cache", "err", err)
 	}
-	s.saveDevin()
+	if err := s.saveDevin(); err != nil {
+		s.log.Warn("save devin cache", "err", err)
+	}
 	s.cacheDirty, s.cacheSaved = false, time.Now()
 }
 
@@ -309,7 +311,7 @@ func (s *Syncer) saveCache() {
 // rest. With the manifest ahead of the disk, an owner that died and later
 // took the session back would apply a delta to rows it wrote itself, and a
 // table without a unique key (Devin's prompt_history) would get them twice.
-func (s *Syncer) saveDevin() {
+func (s *Syncer) saveDevin() error {
 	devin := map[string]cacheEnt{}
 	for rel, ce := range s.cache {
 		if isDevinRel(rel) {
@@ -317,9 +319,7 @@ func (s *Syncer) saveDevin() {
 		}
 	}
 	b, _ := json.Marshal(devin)
-	if err := writeFileAtomic(filepath.Join(s.state, "devin.json"), b, 0o600, false); err != nil {
-		s.log.Warn("save devin cache", "err", err)
-	}
+	return writeFileAtomic(filepath.Join(s.state, "devin.json"), b, 0o600, false)
 }
 
 // cacheSaveEvery bounds how often an upload pass writes cache.json for file
@@ -693,7 +693,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		uploaded += p.Size
 	}
 
-	s.notePending()
+	// Without the intent on disk the manifest must not go out: see notePending.
+	if err := s.notePending(); err != nil {
+		return 0, fmt.Errorf("save devin.json before the manifest write: %w", err)
+	}
 	ne, err := s.b.PutJSON(ctx, manifestKey, m, *etag, *etag == "")
 	if err != nil {
 		return 0, fmt.Errorf("write manifest: %w", err)
@@ -739,8 +742,9 @@ func (s *Syncer) packNamer(epoch int64, seq *int64) func() string {
 // rows this box wrote itself. With the intent on disk first, restore counts
 // a chain the manifest carries as held when it is either the saved one or
 // the pending one; if the PUT never landed, the pending chain matches
-// nothing and is ignored.
-func (s *Syncer) notePending() {
+// nothing and is ignored. An intent that cannot be written is an error, and
+// the pass ends there.
+func (s *Syncer) notePending() error {
 	noted := false
 	for rel, st := range s.staged {
 		if len(st.Applied) > 0 {
@@ -749,9 +753,10 @@ func (s *Syncer) notePending() {
 			s.cache[rel], noted = ce, true
 		}
 	}
-	if noted {
-		s.saveDevin()
+	if !noted {
+		return nil
 	}
+	return s.saveDevin()
 }
 
 // commitStaged makes the pass's cache entries real. Call it only when the
@@ -768,7 +773,11 @@ func (s *Syncer) commitStaged() {
 	if s.cacheDirty && time.Since(s.cacheSaved) >= cacheSaveEvery {
 		s.saveCache()
 	} else if s.devinDirty {
-		s.saveDevin()
+		// If this fails, the pending chain notePending wrote still names
+		// what the bucket holds.
+		if err := s.saveDevin(); err != nil {
+			s.log.Warn("save devin cache", "err", err)
+		}
 	}
 	s.devinDirty = false
 }

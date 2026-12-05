@@ -725,7 +725,28 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	takeBack(state, "after the pass")
 	// Or it died earlier, with the manifest written and the cache not yet:
 	// what the disk held while that PUT was in flight.
+	if _, err := os.Stat(filepath.Join(crashed, "devin.json")); err != nil {
+		t.Fatal("no devin.json was on disk while the manifest PUT was in flight:", err)
+	}
 	takeBack(crashed, "between the manifest write and the cache write")
+
+	// When the chain cannot be written down first, the manifest does not
+	// go out: published without it, a crash would replay the delta.
+	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('third', 'sess-d')`)
+	exec(`UPDATE sessions SET last_activity_at = 3 WHERE id = 'sess-d'`)
+	if err := os.Remove(filepath.Join(state, "devin.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(state, "devin.json"), 0o700); err != nil { // nothing can be renamed onto it
+		t.Fatal(err)
+	}
+	before := manifestETag(t, ms)
+	if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err == nil {
+		t.Fatal("the pass published a Devin delta whose chain it could not save first")
+	}
+	if manifestETag(t, ms) != before || len(m.Files["@devin/sess-d.jsonl"].Segments) != 2 {
+		t.Fatal("the manifest changed in a pass that failed before its write")
+	}
 }
 
 // The file table is stored as chunks in the packs; manifest.json only names
