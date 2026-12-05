@@ -1463,3 +1463,37 @@ func TestBootRefreshDoesNotReplaceANewerTake(t *testing.T) {
 		t.Fatalf("state.json is %+v after the tick, want the newer take's %+v", got, newer)
 	}
 }
+
+// Once take has written its lease and fenced the manifest, the old owner is
+// down and nothing is undone. One failed read of the lease at that point
+// must not end the take: bb would be down on both boxes until someone ran
+// take again.
+func TestTakeRetriesItsLastLeaseRead(t *testing.T) {
+	b, ms := newTestBucket(t)
+	bb, dr := newDoor(t, ms)
+	a, bx := newTestBox(t, b, "a"), newTestBox(t, bb, "b")
+	initOwner(t, a)
+	var fenced, failed atomic.Bool
+	sawFence := func(r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, manifestKey) {
+			fenced.Store(true)
+		}
+	}
+	failOnce := func(r *http.Request) int {
+		if r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, leaseKey) && fenced.Load() && failed.CompareAndSwap(false, true) {
+			return http.StatusForbidden
+		}
+		return 0
+	}
+	dr.after.Store(&sawFence)
+	dr.before.Store(&failOnce)
+	if err := bx.Take(context.Background(), true); err != nil {
+		t.Fatal(err)
+	}
+	if !failed.Load() {
+		t.Fatal("the lease read after the fence did not fail; the test proved nothing")
+	}
+	if loc := loadLocal(bx.cfg.State); !loc.Held || !bx.cfg.bbActive() {
+		t.Fatalf("after the take: state %+v, bb-app active %v", loc, bx.cfg.bbActive())
+	}
+}

@@ -736,8 +736,20 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	}
 	// The restores above took time. Start bb-app only if the lease is still
 	// the one this take wrote; after this, the daemon's renewals watch it.
-	if cur, _, err := d.getLease(ctx); err != nil {
-		return fmt.Errorf("re-read lease before starting bb-app: %w", err)
+	// The lease is ours by now and the old owner has stopped, so a read
+	// that fails is tried again: giving up here leaves bb down on both.
+	var cur *Lease
+	for attempt := 0; ; attempt++ {
+		if cur, _, err = d.getLease(ctx); err == nil || attempt >= 4 {
+			break
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(takePoll):
+		}
+	}
+	if err != nil {
+		return fmt.Errorf("re-read lease before starting bb-app: %w; the lease is taken but bb-app is not started, run take again", err)
 	} else if cur.Owner != me || cur.Epoch != nl.Epoch {
 		return fmt.Errorf("the lease was taken again during this take (now %s epoch %d); bb-app is not started", cur.Owner, cur.Epoch)
 	}
