@@ -255,6 +255,12 @@ type Syncer struct {
 	bbItems int
 	present map[string]struct{}
 
+	// pending says some cache entry may carry a pending chain. Only a Devin
+	// entry ever does, and only after a manifest write whose answer was
+	// lost, so settlePending looks through the cache, one entry per
+	// mirrored file, only when this is set.
+	pending bool
+
 	// tooLarge is the files a pass has warned it leaves out, with the size
 	// each had then.
 	tooLarge map[string]int64
@@ -307,6 +313,12 @@ func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
 			maps.Copy(s.cache, devin)
 		}
 	}
+	for _, ce := range s.cache {
+		if len(ce.Pending) > 0 {
+			s.pending = true
+			break
+		}
+	}
 	return s
 }
 
@@ -332,12 +344,22 @@ func (s *Syncer) saveCache() {
 // took the session back would apply a delta to rows it wrote itself, and a
 // table without a unique key (Devin's prompt_history) would get them twice.
 func (s *Syncer) saveDevin() error {
+	return s.writeDevin(s.devinEntries())
+}
+
+// devinEntries picks the Devin entries out of the cache, which is one walk
+// over an entry per mirrored file.
+func (s *Syncer) devinEntries() map[string]cacheEnt {
 	devin := map[string]cacheEnt{}
 	for rel, ce := range s.cache {
 		if isDevinRel(rel) {
 			devin[rel] = ce
 		}
 	}
+	return devin
+}
+
+func (s *Syncer) writeDevin(devin map[string]cacheEnt) error {
 	b, _ := json.Marshal(devin)
 	return writeFileAtomic(filepath.Join(s.state, "devin.json"), b, 0o600, false)
 }
@@ -554,6 +576,9 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	if err := s.settlePending(remote); err != nil {
 		return 0, fmt.Errorf("save devin.json: %w", err)
 	}
+	// What is pending after that. The chains this pass notes itself are
+	// pending only until its manifest write is answered.
+	unsettled := s.pending
 	seq := max(remote.PackSeq, s.packSeq)
 	// The index of every live blob is built on the first Add, so a pass
 	// that finds nothing to pack does not build it. By then syncBBDB has
@@ -746,6 +771,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		s.bbRecipe, s.bbFP, s.bbFast = bbNext.recipe, bbNext.fp, bbNext.fast
 	}
 	s.commitStaged()
+	s.pending = unsettled // the chains noted above are held now
 	s.log.Info("uploaded", "bb_blocks", bbDirty, "files", changedFiles, "deleted", deleted, "packs", len(packs), "pack_bytes", uploaded)
 	return bbDirty + changedFiles + deleted, nil
 }
@@ -799,6 +825,7 @@ func (s *Syncer) notePending() error {
 	if !noted {
 		return nil
 	}
+	s.pending = true
 	return s.saveDevin()
 }
 
@@ -814,17 +841,22 @@ func (s *Syncer) notePending() error {
 // The watermark of the chain went with the pass that failed, so the entry
 // keeps none and the next segment is a full one.
 func (s *Syncer) settlePending(remote *Manifest) error {
-	settled := false
+	if !s.pending {
+		return nil
+	}
+	settled, left := false, false
 	for rel, ce := range s.cache {
 		if len(ce.Pending) == 0 {
 			continue
 		}
 		if e, ok := remote.Files[rel]; !ok || !sameSegSHAs(e.Segments, ce.Pending) {
+			left = true
 			continue
 		}
 		ce.Applied, ce.Pending, ce.DevinWM = ce.Pending, nil, nil
 		s.cache[rel], settled = ce, true
 	}
+	s.pending = left
 	if !settled {
 		return nil
 	}
@@ -1386,6 +1418,10 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		left   = make([]int, len(plans))
 		planOf = make([]int, len(refs))
 	)
+	// devinEnts is the Devin entries of the cache, picked out once for the
+	// whole restore: devin.json is written after every session imported, and
+	// walking the cache for each made a take of n sessions walk it n times.
+	var devinEnts map[string]cacheEnt
 	apply := func(pl restorePlan, data [][]byte) {
 		if pl.e.Kind == kindDevin {
 			devin.Lock()
@@ -1406,7 +1442,11 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			// of the restore, which can be minutes away: a take killed in
 			// between would apply the same delta again next time.
 			if pl.e.Kind == kindDevin {
-				if err := s.saveDevin(); err != nil {
+				if devinEnts == nil {
+					devinEnts = s.devinEntries()
+				}
+				devinEnts[pl.rel] = *ce
+				if err := s.writeDevin(devinEnts); err != nil {
 					s.log.Warn("save devin cache", "err", err)
 				}
 			}

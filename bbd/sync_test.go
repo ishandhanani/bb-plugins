@@ -650,8 +650,8 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	ctx := context.Background()
 	home, state := t.TempDir(), t.TempDir()
 	w := seedBBDB(t, home)
-	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'acp-devin', NULL);
-		INSERT INTO events VALUES ('e1','t1','sess-d','thread/identity')`); err != nil {
+	if _, err := w.Exec(`INSERT INTO threads VALUES ('t1', 'acp-devin', NULL), ('t2', 'acp-devin', NULL);
+		INSERT INTO events VALUES ('e1','t1','sess-d','thread/identity'), ('e2','t2','sess-e','thread/identity')`); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(home, ".local/share/devin/cli/sessions.db")
@@ -673,6 +673,9 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	exec(`CREATE TABLE prompt_history (id INTEGER PRIMARY KEY AUTOINCREMENT, content TEXT NOT NULL, session_id TEXT NOT NULL)`)
 	exec(`INSERT INTO sessions VALUES ('sess-d', 't', 1)`)
 	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('first', 'sess-d')`)
+	// A second session, which stays as it is.
+	exec(`INSERT INTO sessions VALUES ('sess-e', 'u', 1)`)
+	exec(`INSERT INTO prompt_history (content, session_id) VALUES ('other', 'sess-e')`)
 
 	sy := newSyncer(home, state, b, slog.Default())
 	m, etag := &Manifest{Files: map[string]Entry{}}, ""
@@ -706,6 +709,11 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	ms.onPut = nil
 	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
 		t.Fatalf("session chain has %d segments, want a full one and a delta", n)
+	}
+	// The chain the pass noted before its manifest write is held now. No
+	// entry is pending, and the next pass need not look for one.
+	if sy.pending {
+		t.Error("a pass that published its Devin delta still has a chain marked as pending")
 	}
 	// The chain went to devin.json; the file entries' cache.json, which is
 	// megabytes for a real tree, was not written again for it.
@@ -745,10 +753,13 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	tctx, kill := context.WithCancel(ctx)
 	restored := make(chan error, 1)
 	go func() { restored <- newSyncer(home, killed, b, slog.Default()).ApplyFiles(tctx, m) }()
+	// Both sessions are imported, and each chain is in the file as soon as
+	// its session is.
 	saved := func() bool {
 		var onDisk map[string]cacheEnt
 		data, _ := os.ReadFile(filepath.Join(killed, "devin.json"))
-		return json.Unmarshal(data, &onDisk) == nil && len(onDisk["@devin/sess-d.jsonl"].Applied) == 2
+		return json.Unmarshal(data, &onDisk) == nil &&
+			len(onDisk["@devin/sess-d.jsonl"].Applied) == 2 && len(onDisk["@devin/sess-e.jsonl"].Applied) == 1
 	}
 	for deadline := time.Now().Add(3 * time.Second); !saved() && time.Now().Before(deadline); {
 		time.Sleep(10 * time.Millisecond)
@@ -758,7 +769,7 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 	<-restored
 	ms.stallGet = ""
 	if !held {
-		t.Fatal("the chain a take imported was not on disk while the rest of the restore was still running")
+		t.Fatal("the chains of the two sessions a take imported were not both on disk while the rest of the restore was still running")
 	}
 
 	// When the chain cannot be written down first, the manifest does not
@@ -786,6 +797,16 @@ func TestDevinChainSavedWithEveryDelta(t *testing.T) {
 // itself: that has to be on record, or the take back applies the delta to
 // them again.
 func TestDevinLostAnswerThenStop(t *testing.T) {
+	// With the same bbd running on, and with one that was restarted in
+	// between and knows only what is on disk.
+	for _, restarted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("bbd restarted %v", restarted), func(t *testing.T) {
+			devinLostAnswerThenStop(t, restarted)
+		})
+	}
+}
+
+func devinLostAnswerThenStop(t *testing.T, restarted bool) {
 	b, ms := newTestBucket(t)
 	ctx := context.Background()
 	home, state := t.TempDir(), t.TempDir()
@@ -845,6 +866,9 @@ func TestDevinLostAnswerThenStop(t *testing.T) {
 		t.Fatal(err)
 	}
 	sy.forgetBBDB()
+	if restarted {
+		sy = newSyncer(home, state, b, slog.Default())
+	}
 	if n := len(m.Files["@devin/sess-d.jsonl"].Segments); n != 2 {
 		t.Fatalf("the bucket's chain has %d segments, want the full one and the delta that landed", n)
 	}
