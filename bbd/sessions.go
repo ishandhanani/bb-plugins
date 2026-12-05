@@ -232,7 +232,7 @@ type tableWM struct {
 	// an append-only table are not sent twice, so one that Devin rewrites
 	// in place would never reach the other box. A rewrite that changes a
 	// value's length changes this sum, and the next segment is then a full
-	// one. A rewrite of the same length is not seen.
+	// one. A rewrite that keeps the row's length is not seen.
 	Bytes int64             `json:"bytes"`
 	Rows  map[string]string `json:"rows"`
 }
@@ -244,7 +244,11 @@ func lenExpr(t devinTable) string {
 	for i, c := range t.cols {
 		parts[i] = `ifnull(octet_length(` + qident(c) + `),0)`
 	}
-	return `(` + strings.Join(parts, `+`) + `)`
+	// Weighted by the row, so that two rows which trade a byte (one grows
+	// by what the other shrinks) do not leave the sum where it was. The
+	// weight is small enough for the sum of a table of any real size to
+	// stay inside an integer.
+	return `((` + strings.Join(parts, `+`) + `)*(rowid%8191+1))`
 }
 
 type devinTable struct {

@@ -600,6 +600,29 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 		t.Fatal("the rewritten message did not reach B")
 	}
 
+	// 2d. Two messages already sent trade a byte: the count and the plain
+	// sum of the lengths are where they were.
+	before = fp()
+	sum := func() int {
+		return queryInt(a, `SELECT sum(octet_length(chat_message)) FROM message_nodes WHERE session_id='s1'`)
+	}
+	plain := sum()
+	exec(a, `UPDATE message_nodes SET chat_message = json_set(chat_message, '$.content', json_extract(chat_message, '$.content') || 'x') WHERE rowid = (SELECT min(rowid) FROM message_nodes WHERE session_id='s1')`)
+	exec(a, `UPDATE message_nodes SET chat_message = json_set(chat_message, '$.content', substr(json_extract(chat_message, '$.content'), 2)) WHERE rowid = (SELECT max(rowid) FROM message_nodes WHERE session_id='s1')`)
+	if sum() != plain {
+		t.Fatalf("the two rewrites changed the summed length from %d to %d; the case is not the one meant", plain, sum())
+	}
+	if fp() == before {
+		t.Fatal("fingerprint unchanged after two messages traded a byte")
+	}
+	var traded bytes.Buffer
+	if wmA2, mode, err = a.exportDevinDelta("s1", wmA2, &traded); err != nil || mode != "full" {
+		t.Fatalf("segment after two messages traded a byte: mode=%s err=%v, want full", mode, err)
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{traded.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+
 	// 3. Delete a prior message_node on A -> exporter must detect deletion and fall back to "full".
 	exec(a, `DELETE FROM message_nodes WHERE session_id='s1' AND node_id=2`)
 	var resetBuf bytes.Buffer
