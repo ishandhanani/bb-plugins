@@ -235,6 +235,10 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 	}
 	defer db.Close()
 
+	// How far the checkpoints have got, read before the snapshot begins:
+	// walOnly says why it has to be before.
+	done := walBackfilled(dbPath, &files)
+
 	tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 	if err != nil {
 		return 0, 0, 0, err
@@ -242,13 +246,16 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 	defer tx.Rollback()
 
 	sh, err := shapeOf(tx, blockSize)
+	if err == nil && underSnapshot != nil {
+		underSnapshot() // the snapshot is a moment old; see the variable
+	}
 	if err != nil || sh.fileSize == 0 {
 		return 0, sh.pageSize, sh.blockSize, err
 	}
 	// The snapshot is fixed by now (shapeOf read from the database), which
 	// scanFile relies on. With many pages in the WAL, one query per page
 	// is slower than the scan of all of them: after a VACUUM, say.
-	inWAL, ok := walOnly(dbPath, sh.pageSize, &files)
+	inWAL, ok := walOnly(dbPath, sh.pageSize, done)
 	if ok = ok && int64(len(inWAL)) <= sh.pageCount/16; ok {
 		// The file SQLite opened, or none: a database can be replaced
 		// by a rename between the two opens.
@@ -268,6 +275,11 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 	}
 	return sh.fileSize, sh.pageSize, sh.blockSize, nil
 }
+
+// underSnapshot is for tests: readDBBlocks calls it, when it is set, as soon
+// as its snapshot is fixed and before it does anything else, which is where
+// another connection's commits and checkpoints do the most harm.
+var underSnapshot func()
 
 // held is the descriptors a scan opens itself on the files SQLite holds
 // locks on: the database file and the wal-index. They are closed together,
@@ -371,25 +383,46 @@ func scanPages(tx *sql.Tx, sh dbShape, fn func(idx int, block []byte) error) err
 }
 
 // walOnly returns the pages scanFile must not take from the database file:
-// those with a frame in the WAL that no checkpoint has copied into the file
-// yet. It is false when the WAL cannot be made sense of. Call it after the
-// snapshot has begun.
+// those with a frame in the WAL that no checkpoint had copied into the file
+// before the snapshot began. It is false when the WAL cannot be made sense
+// of. Call it after the snapshot has begun, with what walBackfilled read
+// before that.
 //
 // The WAL keeps every frame since the log last restarted, copied or not, and
 // on a busy bb.db that is tens of megabytes of pages that are in the file
-// as well. The wal-index says how far the copying has got: nBackfill frames
-// are in the database file. A page whose last frame is at or below that is
-// in the file as the snapshot sees it, and a checkpoint that runs under the
-// snapshot can write another version of a page only from a frame above it,
-// which keeps the page in the set.
-func walOnly(dbPath string, pageSize int64, files *held) (map[int64]uint32, bool) {
+// as well. The wal-index says how far the copying has got (nBackfill), and
+// a page whose last frame in the log is at or below that is left to the
+// file.
+//
+// nBackfill does not say that every frame up to it is in the file. A
+// checkpoint copies each page once, from the page's last frame in the log,
+// and skips the page when that frame is past the point it may copy up to,
+// or when the page is past the end of the database as it is by then; then
+// it moves nBackfill over the frames it skipped. A reading taken while the
+// snapshot is open is therefore no use: a commit that rewrites a page, or
+// shrinks the database, followed by a checkpoint, moves nBackfill over a
+// frame the snapshot still needs and the file does not have.
+//
+// A reading taken before the snapshot began is of checkpoints that had
+// finished by then. If such a checkpoint skipped a page for a later frame,
+// that frame is in the log, and the page's last frame as read here is above
+// nBackfill. If it skipped a page past the end of the database, the
+// snapshot, which is later, either does not have the page or sees a
+// database that grew again, and growing writes the page: a later frame
+// again. So a page whose last frame is at or below that reading is in the
+// file as the snapshot sees it. A checkpoint that runs under the snapshot
+// can write the page again only from a frame at or below the snapshot,
+// which is the same frame.
+func walOnly(dbPath string, pageSize int64, done backfill) (map[int64]uint32, bool) {
 	last, salts, ok := walPages(dbPath+"-wal", pageSize)
 	if !ok {
 		return nil, false
 	}
-	if done := walBackfilled(dbPath+"-shm", salts, files); done > 0 {
+	// The same log as the one the reading was of: a log that restarted in
+	// between numbers its frames from 1 again.
+	if done.frames > 0 && done.salts == salts {
 		for pgno, frame := range last {
-			if frame <= done {
+			if frame <= done.frames {
 				delete(last, pgno)
 			}
 		}
@@ -446,27 +479,50 @@ func walPages(walPath string, pageSize int64) (last map[int64]uint32, salts [8]b
 	}
 }
 
-// walBackfilled returns nBackfill from the wal-index at shmPath: how many
-// frames of the log with these salts are in the database file. It is 0,
-// which is always safe, when the file is not there, is not this log's
-// index, or cannot be read.
+// backfill is nBackfill of the wal-index, with the salts of the log it
+// belongs to.
+type backfill struct {
+	salts  [8]byte
+	frames uint32
+}
+
+// walBackfilled reads nBackfill for the database at dbPath: how far the
+// checkpoints of the current log have got. Call it before the snapshot
+// begins; see walOnly. It is zero, which leaves every page of the log to
+// SQLite and is always safe, when there is no log or no index, when the two
+// are not of one log, or when either cannot be read.
 //
-// The wal-index is in the byte order of the machine that wrote it, this
+// The WAL's header is read first, for its salts, and the wal-index after
+// it. The index is in the byte order of the machine that wrote it, this
 // one. Its header is two copies of 48 bytes, with the log's salts, as the
 // WAL file has them, at byte 32; nBackfill is the four bytes after the
-// second copy. SQLite writes it only when a checkpoint has finished
-// copying. The descriptor goes to files and stays open: SQLite's locks are
-// on this file.
-func walBackfilled(shmPath string, salts [8]byte, files *held) uint32 {
-	f, err := files.open(shmPath)
+// second copy. A log that restarts gets its new salts in the index first,
+// then nBackfill is set to 0, and only the next commit writes the salts to
+// the WAL file: with the file read first, salts that agree mean nBackfill
+// is of that log. The index's descriptor goes to files and stays open:
+// SQLite's locks are on that file.
+func walBackfilled(dbPath string, files *held) (done backfill) {
+	wal, err := os.Open(dbPath + "-wal")
 	if err != nil {
-		return 0
+		return backfill{}
+	}
+	var hdr [32]byte
+	n, _ := wal.ReadAt(hdr[:], 0)
+	wal.Close() // SQLite takes no locks on the WAL file; see held
+	if n < len(hdr) {
+		return backfill{}
+	}
+	f, err := files.open(dbPath + "-shm")
+	if err != nil {
+		return backfill{}
 	}
 	var idx [100]byte
-	if n, _ := f.ReadAt(idx[:], 0); n < len(idx) || !bytes.Equal(idx[32:40], salts[:]) {
-		return 0
+	if n, _ := f.ReadAt(idx[:], 0); n < len(idx) || !bytes.Equal(idx[32:40], hdr[16:24]) {
+		return backfill{}
 	}
-	return binary.NativeEndian.Uint32(idx[96:])
+	copy(done.salts[:], hdr[16:24])
+	done.frames = binary.NativeEndian.Uint32(idx[96:])
+	return done
 }
 
 // scanFile reads the database file itself, one block per read into one
@@ -480,7 +536,7 @@ func walBackfilled(shmPath string, salts [8]byte, files *held) uint32 {
 // snapshot sees. A page with such a frame may be written, or not yet; it is
 // in inWAL, because every frame the snapshot includes was in the log before
 // the snapshot began, and inWAL was read after. (Unless a checkpoint had
-// already finished copying the page's last frame by then: the file has it,
+// copied the page's last frame before the snapshot began: the file has it,
 // and walOnly leaves the page out.) The log cannot be restarted
 // under a snapshot that uses it, and if the snapshot uses none of it,
 // checkpoints are shut out of the file for as long as tx is open. A

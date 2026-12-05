@@ -942,6 +942,7 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 						t.Fatal(err)
 					}
 					defer db.Close()
+					done := walBackfilled(p, &files) // before the snapshot
 					tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 					if err != nil {
 						t.Fatal(err)
@@ -951,15 +952,14 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					inWAL, ok := walOnly(p, sh.pageSize, &files)
+					inWAL, ok := walOnly(p, sh.pageSize, done)
 					if !ok {
 						t.Fatalf("round %d: WAL not readable", round)
 					}
-					if all, salts, _ := walPages(p+"-wal", sh.pageSize); len(inWAL) < len(all) {
+					if all, _, _ := walPages(p+"-wal", sh.pageSize); len(inWAL) < len(all) {
 						copied++ // some of the log's pages are in the file already
-						done := walBackfilled(p+"-shm", salts, &files)
 						for _, frame := range all {
-							if frame == done+1 {
+							if frame == done.frames+1 {
 								edge++ // and the first frame that is not has a page to itself
 								break
 							}
@@ -1056,6 +1056,7 @@ func TestScanWriterProcess(t *testing.T) {
 		`UPDATE t SET body = randomblob(5000) WHERE id = abs(random()) % 600 + 1`,
 		`PRAGMA wal_checkpoint(PASSIVE)`,
 		`DELETE FROM t WHERE id = (SELECT max(id) FROM t WHERE id > 600)`,
+		`PRAGMA incremental_vacuum(50)`, // the database shrinks, with no VACUUM
 		`UPDATE t SET body = randomblob(700) WHERE id = abs(random()) % 600 + 1`,
 		`PRAGMA wal_checkpoint(TRUNCATE)`,
 	}
@@ -1086,6 +1087,7 @@ func TestFileScanAgainstAnotherProcess(t *testing.T) {
 	}
 	for _, q := range []string{
 		`PRAGMA page_size=1024`,
+		`PRAGMA auto_vacuum=INCREMENTAL`,
 		`PRAGMA journal_mode=WAL`,
 		`CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`,
 		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 600) INSERT INTO t SELECT i, randomblob(700) FROM n`,
@@ -1123,6 +1125,7 @@ func TestFileScanAgainstAnotherProcess(t *testing.T) {
 				t.Fatal(err)
 			}
 			defer db.Close()
+			done := walBackfilled(p, &files) // before the snapshot
 			tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
 			if err != nil {
 				t.Fatal(err)
@@ -1132,7 +1135,7 @@ func TestFileScanAgainstAnotherProcess(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			inWAL, ok := walOnly(p, sh.pageSize, &files)
+			inWAL, ok := walOnly(p, sh.pageSize, done)
 			if !ok {
 				return // the child is writing the log's header; readDBBlocks falls back here
 			}
@@ -1165,4 +1168,252 @@ func TestFileScanAgainstAnotherProcess(t *testing.T) {
 	if fromFile == 0 || fromSQLite == 0 {
 		t.Errorf("%d pages came from the file and %d through SQLite; want some of each", fromFile, fromSQLite)
 	}
+}
+
+// A checkpoint copies each page once, from its last frame in the log, and
+// skips the page when that frame is past what it may copy, or when the page
+// is past the end of the database as it is by then. nBackfill moves over
+// the skipped frames all the same. Read while the snapshot is open, it can
+// therefore cover a frame the snapshot needs and the file lacks; that is
+// why readDBBlocks reads it before the snapshot begins.
+//
+// Each case runs twice. Once through readDBBlocks, with the other
+// connection's work done once the snapshot is fixed, against an image taken
+// just before. And once step by step inside one transaction, which also
+// shows that the reading taken under the snapshot does go wrong, so that
+// the test cannot pass on a case that never arose.
+func TestFileScanWhenACheckpointSkipsAPage(t *testing.T) {
+	// setup makes a database whose log has been copied in part: nBackfill
+	// is above 0, the log has not restarted, and what prepare writes is in
+	// frames that are not copied.
+	setup := func(t *testing.T, prepare []string) (p string, exec func(string)) {
+		p = filepath.Join(t.TempDir(), "x.db")
+		open := func() *sql.DB {
+			db, err := openSQLite(p, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { db.Close() })
+			return db
+		}
+		w := open()
+		exec = func(q string) {
+			t.Helper()
+			if _, err := w.Exec(q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+		for _, q := range []string{
+			`PRAGMA page_size=1024`,
+			`PRAGMA auto_vacuum=INCREMENTAL`,
+			`PRAGMA journal_mode=WAL`,
+			`PRAGMA wal_autocheckpoint=0`,
+			`PRAGMA synchronous=OFF`,
+			`CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`,
+			// Large enough for the pages below to stay under the 1 in 16 of
+			// the database past which readDBBlocks reads all through SQLite.
+			`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000) INSERT INTO t SELECT i, randomblob(700) FROM n`,
+			`CREATE TABLE big (id INTEGER PRIMARY KEY, body BLOB)`, // at the end of the file
+			`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 40) INSERT INTO big SELECT i, randomblob(700) FROM n`,
+			`PRAGMA wal_checkpoint(TRUNCATE)`,
+			`UPDATE t SET body = randomblob(700) WHERE id = 1`,
+		} {
+			exec(q)
+		}
+		// A checkpoint copies what is in the log so far, under a reader
+		// that keeps the log from restarting, and the frames the snapshot
+		// will need from the log come after it.
+		hold := open()
+		htx, err := hold.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var n int
+		if err := htx.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+		for _, q := range prepare {
+			exec(q)
+		}
+		htx.Rollback()
+		hold.Close()
+		return p, exec
+	}
+	// reader opens the scan's connection and reads nBackfill, in the order
+	// of readDBBlocks; begin then takes the snapshot.
+	type reader struct {
+		files held
+		db    *sql.DB
+		done  backfill
+		tx    *sql.Tx
+		sh    dbShape
+		f     *os.File
+	}
+	open := func(t *testing.T, p string) *reader {
+		r := &reader{}
+		t.Cleanup(r.files.close) // registered first, so it runs after the connection is closed
+		var err error
+		if r.db, err = openSQLite(p, true); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.db.Close() })
+		r.done = walBackfilled(p, &r.files)
+		return r
+	}
+	begin := func(t *testing.T, p string, r *reader) {
+		var err error
+		if r.tx, err = r.db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true}); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { r.tx.Rollback() })
+		if r.sh, err = shapeOf(r.tx, 4096); err != nil {
+			t.Fatal(err)
+		}
+		if r.f, err = r.files.open(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pages := func(t *testing.T, r *reader) (img [][]byte) {
+		if err := scanPages(r.tx, r.sh, func(_ int, blk []byte) error {
+			img = append(img, bytes.Clone(blk))
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return img
+	}
+	wrong := func(t *testing.T, r *reader, want [][]byte, inWAL map[int64]uint32) (n int) {
+		if err := scanFile(r.tx, r.f, r.sh, inWAL, func(idx int, blk []byte) error {
+			if !bytes.Equal(want[idx], blk) {
+				n++
+			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+
+	for _, c := range []struct {
+		name           string
+		prepare, under []string
+	}{
+		// The snapshot sees page Q in a frame not yet copied. A commit
+		// writes Q again and a checkpoint follows: Q's last frame is past
+		// the snapshot, so Q is skipped.
+		{"the page has a later frame",
+			[]string{`UPDATE t SET body = randomblob(700) WHERE id = 7`},
+			[]string{`UPDATE t SET body = randomblob(700) WHERE id = 7`, `PRAGMA wal_checkpoint(PASSIVE)`}},
+		// The snapshot sees the pages of big in frames not yet copied. The
+		// table goes, the database shrinks, and a checkpoint follows: those
+		// pages are past the new end, so they are skipped.
+		{"the page is past the new end",
+			[]string{`UPDATE big SET body = randomblob(700)`},
+			[]string{`DROP TABLE big`, `PRAGMA incremental_vacuum`, `PRAGMA wal_checkpoint(PASSIVE)`}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			p, exec := setup(t, c.prepare)
+			before := open(t, p)
+			begin(t, p, before)
+			want := pages(t, before) // nothing is written until readDBBlocks has its snapshot
+			before.tx.Rollback()
+			before.db.Close()
+			before.files.close()
+
+			underSnapshot = func() {
+				for _, q := range c.under {
+					exec(q)
+				}
+			}
+			defer func() { underSnapshot = nil }()
+			differ, n := 0, 0
+			if _, _, _, err := readDBBlocks(p, 4096, func(idx int, blk []byte) error {
+				if idx >= len(want) || !bytes.Equal(want[idx], blk) {
+					differ++
+				}
+				n++
+				return nil
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if differ != 0 || n != len(want) {
+				t.Fatalf("readDBBlocks gave %d blocks, %d of them not as its snapshot has them (of %d)", n, differ, len(want))
+			}
+		})
+
+		t.Run(c.name+", step by step", func(t *testing.T) {
+			p, exec := setup(t, c.prepare)
+			r := open(t, p)
+			begin(t, p, r)
+			if r.done.frames == 0 {
+				t.Fatal("nothing had been copied before the snapshot; the reading is not put to use")
+			}
+			// The log as it is before and after the other connection's work.
+			early, okEarly := walOnly(p, r.sh.pageSize, r.done)
+			allEarly, _, _ := walPages(p+"-wal", r.sh.pageSize)
+			for _, q := range c.under {
+				exec(q)
+			}
+			after, okAfter := walOnly(p, r.sh.pageSize, r.done)
+			allAfter, _, _ := walPages(p+"-wal", r.sh.pageSize)
+			if !okEarly || !okAfter {
+				t.Fatal("WAL not readable")
+			}
+			if len(after) == len(allAfter) {
+				t.Fatal("no page of the log was left to the file; the reading is not put to use")
+			}
+			if int64(len(after)) > r.sh.pageCount/16 {
+				t.Fatalf("%d of %d pages are left to SQLite: readDBBlocks would not scan the file for this", len(after), r.sh.pageCount)
+			}
+			late := walBackfilled(p, &r.files) // what a reading under the snapshot says
+			if late.frames <= r.done.frames {
+				t.Fatalf("the checkpoint under the snapshot did not move nBackfill (%d, then %d)", r.done.frames, late.frames)
+			}
+			want := pages(t, r)
+			if n := wrong(t, r, want, early); n != 0 {
+				t.Errorf("%d blocks differ from the snapshot, with the log read before the other connection's work", n)
+			}
+			if n := wrong(t, r, want, after); n != 0 {
+				t.Errorf("%d blocks differ from the snapshot, with the log read after the other connection's work", n)
+			}
+			// With the late reading, one of the two readings of the log
+			// leaves to the file a page the file does not have.
+			drop := func(all map[int64]uint32) map[int64]uint32 {
+				out := map[int64]uint32{}
+				for pgno, frame := range all {
+					if frame > late.frames {
+						out[pgno] = frame
+					}
+				}
+				return out
+			}
+			if wrong(t, r, want, drop(allEarly))+wrong(t, r, want, drop(allAfter)) == 0 {
+				t.Error("a reading of nBackfill under the snapshot gave the right image too: the case did not arise")
+			}
+		})
+	}
+
+	// nBackfill counts frames of one log. Everything is copied, the reading
+	// is taken, and the next commit starts the log again from frame 1:
+	// that frame is below the reading and not in the file. The salts tell
+	// the two logs apart.
+	t.Run("the log restarted after the reading", func(t *testing.T) {
+		p, exec := setup(t, nil)
+		exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+		r := open(t, p)
+		if r.done.frames == 0 {
+			t.Fatal("nothing had been copied; the reading is not put to use")
+		}
+		exec(`UPDATE t SET body = randomblob(700) WHERE id = 9`)
+		begin(t, p, r)
+		all, salts, ok := walPages(p+"-wal", r.sh.pageSize)
+		if !ok || salts == r.done.salts || len(all) == 0 {
+			t.Fatalf("the log did not restart with a frame in it (%d pages, readable %v)", len(all), ok)
+		}
+		inWAL, _ := walOnly(p, r.sh.pageSize, r.done)
+		if n := wrong(t, r, pages(t, r), inWAL); n != 0 || len(inWAL) != len(all) {
+			t.Fatalf("%d blocks differ from the snapshot; %d of the new log's %d pages were left to SQLite", n, len(inWAL), len(all))
+		}
+	})
 }
