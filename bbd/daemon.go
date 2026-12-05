@@ -629,11 +629,7 @@ func (d *Daemon) Take(ctx context.Context, force bool) error {
 	// is newer than what we restored, so restore again and retry.
 	for attempt := 0; ; attempt++ {
 		fenced := *d.manifest
-		if fenced.Epoch != nl.Epoch {
-			// As on the first upload of a tenure: keep the last tenure's packs.
-			fenced.PrevPacks = directLivePacks(d.manifest)
-			fenced.Epoch = nl.Epoch
-		}
+		fenced.Epoch = nl.Epoch
 		metag, err := d.b.PutJSON(ctx, manifestKey, &fenced, d.metag, false)
 		if err == nil {
 			d.manifest, d.metag = &fenced, metag

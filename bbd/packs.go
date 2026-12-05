@@ -469,8 +469,8 @@ func fetchFrames(ctx context.Context, b *Bucket, refs []BlobRef, workers int, on
 	return firstErr
 }
 
-// directLivePacks returns the sorted pack keys directly referenced by m's
-// current bb.db and files/sessions (excluding PrevPacks).
+// directLivePacks returns the sorted pack keys referenced by m's bb.db and
+// files/sessions.
 func directLivePacks(m *Manifest) []string {
 	if m == nil {
 		return nil
@@ -508,8 +508,9 @@ func directLivePacks(m *Manifest) []string {
 	return out
 }
 
-// collectLivePacks returns every pack key referenced by m (including PrevPacks
-// kept as a fallback from the previous tenure).
+// collectLivePacks returns every pack key referenced by m. A pack that only
+// an earlier manifest named is not among them: manifest.json is replaced in
+// place, so nothing can read such a pack again.
 func collectLivePacks(m *Manifest, extra []string) map[string]bool {
 	live := map[string]bool{}
 	if m == nil {
@@ -517,11 +518,6 @@ func collectLivePacks(m *Manifest, extra []string) map[string]bool {
 	}
 	for _, p := range directLivePacks(m) {
 		live[p] = true
-	}
-	for _, p := range m.PrevPacks {
-		if p != "" {
-			live[p] = true
-		}
 	}
 	for _, p := range extra {
 		if p != "" {

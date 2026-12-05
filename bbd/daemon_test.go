@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -571,9 +572,10 @@ func TestPruneNeedsTheCurrentManifest(t *testing.T) {
 	o.mod = time.Now().Add(-time.Hour).UTC()
 	ms.objs["bbd/"+extra] = o
 	ms.mu.Unlock()
-	theirs := *a.manifest
+	theirs, bb := *a.manifest, *a.manifest.BBDB
+	bb.Packs = append(slices.Clone(bb.Packs), extra)
+	theirs.BBDB = &bb
 	theirs.PackSizes = map[string]int64{extra: 4}
-	theirs.PrevPacks = []string{extra}
 	if _, err := b.PutJSON(ctx, manifestKey, &theirs, a.metag, false); err != nil {
 		t.Fatal(err)
 	}
@@ -1127,5 +1129,71 @@ func TestTakeChecksManifestBeforeBBDB(t *testing.T) {
 	}
 	if after, _ := os.ReadFile(dbPath); !bytes.Equal(before, after) {
 		t.Fatal("bb.db was replaced from a manifest that was then refused")
+	}
+}
+
+// manifest.json is replaced in place, so a pack that only the last tenure's
+// manifest named has no reader left. The new tenure used to list those packs
+// in its own manifest and keep them until the next takeover.
+func TestPruneDropsPacksOnlyTheLastTenureNamed(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	packs := func() map[string]bool {
+		ms.mu.Lock()
+		defer ms.mu.Unlock()
+		out := map[string]bool{}
+		for key := range ms.objs {
+			if rel := strings.TrimPrefix(key, "bbd/"); strings.HasPrefix(rel, "packs/") {
+				out[rel] = true
+			}
+		}
+		return out
+	}
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	before := packs()
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "note.txt"), "as the last tenure left it")
+	if err := a.uploadPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	var last string // the pack with that file and the table chunk that names it
+	for k := range packs() {
+		if !before[k] {
+			last = k
+		}
+	}
+	if last == "" {
+		t.Fatal("the pass wrote no pack")
+	}
+
+	bx := newTestBox(t, b, "b")
+	if err := bx.Take(ctx, true); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	if bx.lease, bx.etag, err = bx.getLease(ctx); err != nil {
+		t.Fatal(err)
+	}
+	bx.owned = true
+	mustWrite(t, filepath.Join(bx.cfg.Home, ".bb", "note.txt"), "as this tenure rewrote it")
+	if err := bx.uploadPass(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := prunePacks(ctx, b, bx.manifest, bx.lease.Epoch, 0); err != nil {
+		t.Fatal(err)
+	}
+	if packs()[last] {
+		t.Fatalf("%s is named by no manifest and was kept", last)
+	}
+	if orphans := packsNotInManifest(t, bx, ms); len(orphans) > 0 {
+		t.Fatalf("packs the manifest does not name were kept: %v", orphans)
+	}
+	// What is left restores.
+	c := newTestBox(t, b, "c")
+	if err := c.Take(ctx, true); err != nil {
+		t.Fatal("take after the prune:", err)
+	}
+	if got, _ := os.ReadFile(filepath.Join(c.cfg.Home, ".bb", "note.txt")); string(got) != "as this tenure rewrote it" {
+		t.Fatalf("restored note.txt = %q", got)
 	}
 }

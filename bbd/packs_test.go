@@ -616,7 +616,11 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 	}
 }
 
-func TestPackGCAndPrevPacksProtection(t *testing.T) {
+// Prune deletes the packs the manifest does not name, whichever tenure wrote
+// them: manifest.json is replaced in place, so a pack that only an earlier
+// manifest named can never be read again. It leaves the packs of a later
+// epoch alone.
+func TestPackGC(t *testing.T) {
 	b, ms := newTestBucket(t)
 	ctx := context.Background()
 
@@ -625,15 +629,16 @@ func TestPackGCAndPrevPacksProtection(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	putPack("packs/e1-000001.pack")
+	putPack("packs/e1-000001.pack") // from the last tenure, still named
+	putPack("packs/e1-000002.pack") // from the last tenure, no longer named
 	putPack("packs/e2-000002.pack")
 	putPack("packs/e0-orphan.pack")
 
 	m := &Manifest{
-		Epoch:     2,
-		PrevPacks: []string{"packs/e1-000001.pack"},
+		Epoch: 2,
 		Files: map[string]Entry{
 			".bb/a": {Blob: &BlobRef{Pack: "packs/e2-000002.pack"}},
+			".bb/b": {Blob: &BlobRef{Pack: "packs/e1-000001.pack"}},
 		},
 	}
 	putPack("packs/e3-000001.pack") // from an owner that took over after us
@@ -641,20 +646,18 @@ func TestPackGCAndPrevPacksProtection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if deleted != 1 {
-		t.Fatalf("expected 1 orphan deleted, got %d", deleted)
+	if deleted != 2 {
+		t.Fatalf("expected 2 packs deleted, got %d", deleted)
 	}
-	if _, ok := ms.objs["bbd/packs/e3-000001.pack"]; !ok {
-		t.Errorf("a pack from a later epoch must be left alone")
+	for _, k := range []string{"packs/e3-000001.pack", "packs/e1-000001.pack", "packs/e2-000002.pack"} {
+		if _, ok := ms.objs["bbd/"+k]; !ok {
+			t.Errorf("%s is named by the manifest or from a later epoch, and was deleted", k)
+		}
 	}
-	if _, ok := ms.objs["bbd/packs/e1-000001.pack"]; !ok {
-		t.Errorf("PrevPacks entry must be protected")
-	}
-	if _, ok := ms.objs["bbd/packs/e2-000002.pack"]; !ok {
-		t.Errorf("live pack must be protected")
-	}
-	if _, ok := ms.objs["bbd/packs/e0-orphan.pack"]; ok {
-		t.Errorf("orphan pack must be deleted")
+	for _, k := range []string{"packs/e1-000002.pack", "packs/e0-orphan.pack"} {
+		if _, ok := ms.objs["bbd/"+k]; ok {
+			t.Errorf("%s is named by nothing, and was kept", k)
+		}
 	}
 }
 

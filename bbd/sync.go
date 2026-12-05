@@ -75,7 +75,6 @@ type Manifest struct {
 	// (a JSON object, path -> Entry). A chunk with no entries has no ref.
 	FileChunks map[int]BlobRef  `json:"file_chunks,omitempty"`
 	PackSizes  map[string]int64 `json:"pack_sizes,omitempty"`
-	PrevPacks  []string         `json:"prev_packs,omitempty"`
 
 	// Files is the file table in memory: loadFiles fills it from
 	// FileChunks, and Upload and compaction keep the two in step.
@@ -680,13 +679,6 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		BBDB:       bbManifest,
 		FileChunks: fileChunks,
 		Files:      remote.Files,
-		PrevPacks:  remote.PrevPacks,
-	}
-	// On the first upload of a new epoch, rotate PrevPacks to the prior
-	// tenure's directly referenced packs so one full fallback tenure stays
-	// protected until the next takeover.
-	if remote.Epoch > 0 && remote.Epoch != epoch {
-		m.PrevPacks = directLivePacks(remote)
 	}
 	live := collectLivePacks(m, nil)
 	m.PackSizes = make(map[string]int64, len(remote.PackSizes)+1)
