@@ -210,6 +210,7 @@ type cacheEnt struct {
 // referenced agent sessions to immutable packfiles in the bucket.
 type Syncer struct {
 	home  string
+	cut   int // see homeCut
 	state string
 	b     *Bucket
 	log   *slog.Logger
@@ -266,8 +267,23 @@ type Syncer struct {
 	packTag string
 }
 
+// homeCut is how much a walk cuts off the front of a path under home to get
+// the path relative to home: home and the separator after it. The root
+// directory already ends in its separator, and "." (what an empty home
+// cleans to) is no part of the paths under it.
+func homeCut(home string) int {
+	switch {
+	case home == ".":
+		return 0
+	case strings.HasSuffix(home, string(filepath.Separator)):
+		return len(home)
+	}
+	return len(home) + 1
+}
+
 func newSyncer(home, state string, b *Bucket, log *slog.Logger) *Syncer {
 	s := &Syncer{home: filepath.Clean(home), state: state, b: b, log: log, cache: map[string]cacheEnt{}, bbSeed: maphash.MakeSeed()}
+	s.cut = homeCut(s.home)
 	var tag [4]byte
 	rand.Read(tag[:])
 	s.packTag = hex.EncodeToString(tag[:])
@@ -417,10 +433,10 @@ func (s *Syncer) underUnread(p string) bool {
 func (s *Syncer) walkPlain(root string, hint int, onErr func(rel string, err error)) []item {
 	out := make([]item, 0, hint)
 	_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
-		// Every path the walk hands over starts with s.home and a
-		// separator, both in clean form, so the relative path is what
-		// follows. filepath.Rel cleans both paths again for every file.
-		rel := filepath.ToSlash(p[len(s.home)+1:])
+		// Every path the walk hands over starts with s.home in clean form,
+		// so the relative path is what follows; see homeCut. filepath.Rel
+		// cleans both paths again for every file.
+		rel := filepath.ToSlash(p[s.cut:])
 		if err != nil {
 			// root itself, or a directory that could not be listed.
 			if onErr != nil {

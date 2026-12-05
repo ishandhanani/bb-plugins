@@ -1551,7 +1551,9 @@ func TestWalkRelativePaths(t *testing.T) {
 	home := t.TempDir()
 	mustWrite(t, filepath.Join(home, ".bb", "a.txt"), "a")
 	mustWrite(t, filepath.Join(home, ".bb", "sub", "b.txt"), "b")
-	for _, given := range []string{home, home + "/"} {
+	t.Chdir(home)
+	// "." and "" are a home given as the current directory, or not at all.
+	for _, given := range []string{home, home + "/", ".", "", "../" + filepath.Base(home)} {
 		s := newSyncer(given, t.TempDir(), nil, slog.Default())
 		var rels []string
 		for _, it := range s.walkPlain(filepath.Join(s.home, ".bb"), 0, nil) {
@@ -1560,6 +1562,10 @@ func TestWalkRelativePaths(t *testing.T) {
 		if want := []string{".bb/a.txt", ".bb/sub/b.txt"}; !reflect.DeepEqual(rels, want) {
 			t.Errorf("home %q: walked %v, want %v", given, rels, want)
 		}
+	}
+	// The root directory cannot be written to here; its paths are "/.bb/a.txt".
+	if cut := homeCut("/"); "/.bb/a.txt"[cut:] != ".bb/a.txt" {
+		t.Errorf("home /: a path is cut to %q", "/.bb/a.txt"[cut:])
 	}
 }
 
