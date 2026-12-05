@@ -799,7 +799,11 @@ func TestStalledRangeReadFails(t *testing.T) {
 	defer func(d time.Duration) { stallTimeout = d }(stallTimeout)
 	stallTimeout = 100 * time.Millisecond
 	b, ms := newTestBucket(t)
-	ctx := context.Background()
+	// Cancelled when the test ends, before the server is closed: if the
+	// watchdog ever stops firing, the stalled GET must not keep the server,
+	// and with it the test, from going down.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
 	pw := newPackWriter(ctx, b, func() string { return taggedPackKey(1, 1, "t") }, t.TempDir(), nil)
 	ref, err := pw.AddBytes(bytes.Repeat([]byte("a blob that is long enough to be cut in half "), 50))
 	if err != nil {
