@@ -216,6 +216,54 @@ describe("author_loop workflow", () => {
     assert.ok(rReleased.effects.some((e) => e.type === "start_node" && e.nodeRun.nodeId === "review"));
   });
 
+  it("pushes a checked fix without another AI round once review settled, and answers bots past the round cap", () => {
+    const t = 2_500_000;
+    const cfg = { ...CONFIG, botSettleMs: 0 };
+    const pushed = (kind: FixPublishOutput["kind"]): FixPublishOutput => ({ run: 7, kind, trigger: "threads", headBefore: "head_1111111", headAfter: "head_fix0001", moved: true, summary: "fixed", asks: 0, itemLines: [] });
+    const prAfter = makePr({ headSha: "head_fix0001", postedRounds: 6, hasDeslopRun: true, fullRoundCount: 1, lastFullRoundHead: "head_fix0001", lastRound: { round: 6, headSha: "head_1111111", status: "posted", kind: "delta", highValue: 1 } });
+    const publishAt = (loops: number, wasReady: boolean, settleRuns = 0) => {
+      const s = createRunState(WORKFLOWS, "author_loop", prAfter, cfg, t, { entry: "fix_publish", params: { run: 7, kind: "fix", trigger: "threads" } });
+      s.state.counters.review_loop = loops;
+      s.state.counters.settle_runs = settleRuns;
+      s.state.flags.wasReady = wasReady;
+      return { state: s.state, run: Object.values(s.state.active)[0] };
+    };
+    const started = (r: { effects: FactoryEffect[] }) => r.effects.filter((e) => e.type === "start_node").map((e) => (e as Extract<FactoryEffect, { type: "start_node" }>).nodeRun.nodeId);
+
+    // Round cap spent: the fix is pushed and the card moves on without a round.
+    const capped = publishAt(6, false);
+    const r1 = dispatch(WORKFLOWS, capped.state, { type: "node_completed", nodeRunId: capped.run.id, output: pushed("fix") }, prAfter, cfg, t + 100);
+    assert.ok(!started(r1).includes("review"), `no AI round after a settled fix, started ${started(r1)}`);
+    assert.equal(r1.state.reviewedHead, "head_fix0001");
+    assert.equal(r1.state.counters.settle_runs, 1);
+    assert.notEqual(r1.state.currentNode, "needs_you");
+
+    // After the PR was ready, the same.
+    const ready = publishAt(0, true);
+    const r2 = dispatch(WORKFLOWS, ready.state, { type: "node_completed", nodeRunId: ready.run.id, output: pushed("fix") }, prAfter, cfg, t + 100);
+    assert.ok(!started(r2).includes("review"));
+    assert.equal(r2.state.currentNode, "babysit");
+
+    // Before it settles, a fix still gets its round; a deslop always does.
+    const early = publishAt(2, false);
+    const r3 = dispatch(WORKFLOWS, early.state, { type: "node_completed", nodeRunId: early.run.id, output: pushed("fix") }, prAfter, cfg, t + 100);
+    assert.ok(started(r3).includes("review"));
+    const deslop = publishAt(6, false);
+    const r4 = dispatch(WORKFLOWS, deslop.state, { type: "node_completed", nodeRunId: deslop.run.id, output: pushed("deslop") }, prAfter, cfg, t + 100);
+    assert.ok(started(r4).includes("review"));
+
+    // Past the round cap, open bot threads go to the agent, not to you; a bot that answers every fix push stops it.
+    const prBots = makePr({ ...prAfter, openBotThreads: 3, triedThreadsAtHead: false });
+    const more = publishAt(6, false);
+    const r5 = dispatch(WORKFLOWS, more.state, { type: "node_completed", nodeRunId: more.run.id, output: pushed("fix") }, prBots, cfg, t + 100);
+    assert.ok(started(r5).includes("fix_work") || r5.state.currentNode === "sync_gate" || started(r5).includes("loop_sync"), `bots past the cap go to the agent, got ${r5.state.currentNode} ${started(r5)}`);
+    assert.notEqual(r5.state.currentNode, "needs_you");
+    const pingPong = publishAt(6, false, cfg.maxRounds - 1);
+    const r6 = dispatch(WORKFLOWS, pingPong.state, { type: "node_completed", nodeRunId: pingPong.run.id, output: pushed("fix") }, prBots, cfg, t + 100);
+    assert.equal(r6.state.currentNode, "needs_you");
+    assert.match(r6.state.needsYou ?? "", new RegExp(`still open after ${cfg.maxRounds} fix pushes without an AI round`));
+  });
+
   it("restarts interrupted fix_work on release when head did not move", () => {
     const t = 3_000_000;
     const pr = makePr();

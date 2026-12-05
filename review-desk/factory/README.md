@@ -89,12 +89,13 @@ flowchart TD
     FC -- "repeated objection,<br/>or MAX_CHECKS" --> NY
     FC -- "pass" --> FP["fix_publish<br/>(push & reply)"]
     FP -- "head moved" --> RG
+    FP -- "head moved, settled<br/>(was ready or round cap spent)" --> CG
     FP -- "no push + ASK" --> NY
     FP -- "no push" --> CG
 
     AR -- "converged / capped" --> CG["convergence_gate"]
     CG -- "bots still running" --> BW["bot_settle_wait"] --> CG
-    CG -- "open bot/NIT threads" --> FW
+    CG -- "open bot/NIT threads<br/>(below settle_runs cap)" --> FW
     CG -- "bot stuck open" --> NY
     CG -- "1st ready: deslop" --> FW
     CG -- "1st ready: commits since full" --> RG
@@ -228,6 +229,7 @@ flowchart TD
     NY -- "factory start / drag into Review or Fix and check / factory fix" --> START
 ```
 
+- **Settled loops push without a round**: once the PR was ready or the round cap is spent (`isSettled()`), a fix the commit check passed goes from `fix_done` to `convergence_gate` with `reviewedHead` at the pushed head, not to `review_gate`; a deslop still gets its round. Spent rounds no longer stop the agent answering bot threads; `settle_runs` (fix pushes without a round, reset when a round starts) bounds a bot that comments on every push. The fix agent decides choices that are cheap to undo (FIX, reason "Decided: ...", reply "Reply here to change it") and asks only for public API, wire or storage formats, security, data loss, or a person reviewer who disagrees.
 - **The check converges instead of starting over**: the first `fix_check` is a fresh adversarial review. After `fix_revise` (which may fix, drop, or dispute a rejection with evidence in its summary), the same checker thread gets the `check@recheck` prompt: `git range-diff` against the head it read, its own rejections, and the agent's answer, so it settles what it raised and reads only changed commits. The card stops only on an objection the checker marks `repeat` (a real disagreement) or after `MAX_CHECKS`. The PR description is out of the check's scope because `fix_publish` corrects it after the push.
 - **One hook for the record**: a start failure emits the same `stop_node` effect as any stopped node, so `onAbort` closes what the executor opened (`review`: the `ai_rounds` row; `perf`: the round's perf state; `fix_work`, `fix_revise`, `fix_publish`, `fix_check`, `ci_sync`: the `fix_runs` row; `ci_babysit` opens none), the thread slot is freed, and the review queue moves on. Nothing shows as running with no thread behind it.
 - **Where the card goes** (`startFailed()` in `workflows.ts`, through `WorkflowDef.onStartFailed`): the needs-you node of the workflow, `needs_you` in `author_loop` and `babysit_only`, `human_review` in `review_loop`. A job that started and then failed keeps its node's own `onFail`.

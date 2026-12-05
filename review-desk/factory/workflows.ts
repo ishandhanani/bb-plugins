@@ -10,6 +10,7 @@ import {
   type AgentNodeDef,
   type EdgeResult,
   type EvalContext,
+  type FactoryConfig,
   type FactoryRunState,
   type NodeDef,
   type NodeSideEffect,
@@ -110,6 +111,16 @@ export function isBabysitOnly(state: Pick<FactoryRunState, "workflowId">): boole
 const BOT_RUNS = "bot_runs";
 const LOOP_SYNCS = "loop_sync";
 const MAX_LOOP_SYNCS = 2;
+/** Counter: fixes pushed without an AI round since the last round started; bounds a bot that answers every push. */
+const SETTLE_RUNS = "settle_runs";
+
+/**
+ * The review loop is settled once the PR was ready or the round cap is spent. From then on a fix the commit check passed
+ * is pushed without another AI round: the check reviewed it, and a round would only re-read it or hit the cap.
+ */
+export function isSettled(state: Pick<FactoryRunState, "flags" | "counters">, config: Pick<FactoryConfig, "maxRounds">): boolean {
+  return state.flags.wasReady === true || (state.counters.review_loop ?? 0) >= config.maxRounds;
+}
 
 /**
  * Why a fix or deslop asked for by hand is refused, or null when it may start. The author's agent runs on your own PRs
@@ -425,7 +436,7 @@ function reviewNodes(opts: { conflictGate?: boolean } = {}): Record<string, Node
           return { to: "sync_gate", mutations, params: { returnTo: "review_gate", returnForce: force } };
         }
         const kind: "full" | "delta" = pr.postedRounds === 0 || state.flags.wantFull === true ? "full" : "delta";
-        mutations.push(m.setFlag("wantFull", false));
+        mutations.push(m.setFlag("wantFull", false), m.setCounter(SETTLE_RUNS, 0));
         // The whole-PR fresh pass runs at most once after round 1 and gets its own round budget.
         if (kind === "full" && pr.postedRounds > 0) mutations.push(m.setCounter("review_loop", 0));
         return {
@@ -632,6 +643,14 @@ function fixSubgraphNodes(opts: { prefix: string; background: boolean; column: B
         if (out.moved) {
           if (out.kind === "deslop" && needsFullLook({ ...ctx.pr, headSha: out.headAfter })) {
             mutations.push(m.setFlag("wantFull", true));
+          }
+          if (out.kind !== "deslop" && isSettled(ctx.state, ctx.config)) {
+            const runs = (ctx.state.counters[SETTLE_RUNS] ?? 0) + 1;
+            return {
+              to: "convergence_gate",
+              mutations: [...mutations, m.reviewedHead(out.headAfter), m.setCounter(SETTLE_RUNS, runs)],
+              params: { why: "the author's agent pushed checked fixes after AI review settled" },
+            };
           }
           return { to: "review_gate", force: true, mutations };
         }
@@ -1032,14 +1051,15 @@ export const authorLoopWorkflow: WorkflowDef = {
         const openBots = ctx.pr.openBotThreads;
         const openNits = ctx.pr.openNitThreads;
         if (openBots + openNits > 0) {
-          const loops = ctx.state.counters.review_loop ?? 0;
-          if (!ctx.pr.triedThreadsAtHead && loops < ctx.config.maxRounds) {
+          // Spent rounds do not stop the agent answering threads; only a bot that answers every fix push does.
+          const settleRuns = ctx.state.counters[SETTLE_RUNS] ?? 0;
+          if (!ctx.pr.triedThreadsAtHead && settleRuns < ctx.config.maxRounds) {
             return { to: "sync_gate", params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: "threads" } } };
           }
           if (openBots > 0) {
             const stuck = ctx.pr.triedThreadsAtHead
               ? `${openBots} bot review thread${openBots === 1 ? " is" : "s are"} still open after the author's agent answered them`
-              : `${why}; ${openBots} bot review thread${openBots === 1 ? "" : "s"} not answered`;
+              : `${why}; ${openBots} bot review thread${openBots === 1 ? "" : "s"} still open after ${settleRuns} fix pushes without an AI round`;
             return {
               to: "needs_you",
               mutations: [m.needsYou(stuck)],
