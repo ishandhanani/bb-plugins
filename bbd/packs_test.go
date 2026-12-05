@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strconv"
@@ -994,5 +995,138 @@ func TestUnreadableWALIsNotEmpty(t *testing.T) {
 	}
 	if _, _, ok := walPages(filepath.Join(dir, "none"), 4096); !ok {
 		t.Fatal("a database with no WAL file was taken for one whose WAL cannot be read")
+	}
+}
+
+// TestScanWriterProcess is not a test. Started by
+// TestFileScanAgainstAnotherProcess with a database path in the
+// environment, it is the other process: it writes, checkpoints and vacuums
+// until its stdin is closed.
+func TestScanWriterProcess(t *testing.T) {
+	p := os.Getenv("BBD_TEST_SCAN_WRITER")
+	if p == "" {
+		t.Skip("only as the child of TestFileScanAgainstAnotherProcess")
+	}
+	db, err := openSQLite(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	stop := make(chan struct{})
+	go func() { io.Copy(io.Discard, os.Stdin); close(stop) }()
+	steps := []string{
+		`UPDATE t SET body = randomblob(700) WHERE id = abs(random()) % 600 + 1`,
+		`INSERT INTO t(body) VALUES (randomblob(3000))`,
+		`UPDATE t SET body = randomblob(5000) WHERE id = abs(random()) % 600 + 1`,
+		`PRAGMA wal_checkpoint(PASSIVE)`,
+		`DELETE FROM t WHERE id = (SELECT max(id) FROM t WHERE id > 600)`,
+		`UPDATE t SET body = randomblob(700) WHERE id = abs(random()) % 600 + 1`,
+		`PRAGMA wal_checkpoint(TRUNCATE)`,
+	}
+	for i := 0; ; i++ {
+		select {
+		case <-stop:
+			return
+		case <-time.After(200 * time.Microsecond):
+		}
+		q := steps[i%len(steps)]
+		if i%500 == 499 {
+			q = `VACUUM`
+		}
+		db.Exec(q) // busy is a normal answer while a scan holds its snapshot
+	}
+}
+
+// The same comparison as TestFileScanMatchesPageScan, with the writer in
+// another process. There the three connections are in one process, where
+// SQLite keeps them apart itself; what scanFile rests on is what the locks
+// between two processes let a checkpoint do under a snapshot, and on this
+// process keeping its own locks while it reads the file by itself.
+func TestFileScanAgainstAnotherProcess(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "x.db")
+	w, err := openSQLite(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		`PRAGMA page_size=1024`,
+		`PRAGMA journal_mode=WAL`,
+		`CREATE TABLE t (id INTEGER PRIMARY KEY, body BLOB)`,
+		`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 600) INSERT INTO t SELECT i, randomblob(700) FROM n`,
+	} {
+		if _, err := w.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	// No other connection of this process stays open on the database: the
+	// scan's own descriptors would take its locks with them.
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	child := exec.Command(os.Args[0], "-test.run=^TestScanWriterProcess$")
+	child.Env = append(os.Environ(), "BBD_TEST_SCAN_WRITER="+p)
+	child.Stderr = os.Stderr
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := child.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { stdin.Close(); child.Wait() }()
+
+	var fromFile, fromSQLite int
+	for round := range 60 {
+		time.Sleep(3 * time.Millisecond) // the log restarts only while no scan holds it
+		func() {
+			var files held // closed after the connection, as in readDBBlocks
+			defer files.close()
+			db, err := openSQLite(p, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			tx, err := db.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer tx.Rollback()
+			sh, err := shapeOf(tx, 4096)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inWAL, ok := walOnly(p, sh.pageSize, &files)
+			if !ok {
+				return // the child is writing the log's header; readDBBlocks falls back here
+			}
+			f, err := files.open(p)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fromSQLite += len(inWAL)
+			fromFile += max(int(sh.pageCount)-len(inWAL), 0)
+			var direct [][]byte
+			if err := scanFile(tx, f, sh, inWAL, func(_ int, blk []byte) error {
+				direct = append(direct, bytes.Clone(blk))
+				if len(direct)%32 == 0 {
+					time.Sleep(200 * time.Microsecond) // room for the child's checkpoints
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+			if err := scanPages(tx, sh, func(idx int, blk []byte) error {
+				if idx >= len(direct) || !bytes.Equal(direct[idx], blk) {
+					t.Fatalf("round %d: block %d of %d differs (%d pages left to SQLite)", round, idx, sh.numBlocks, len(inWAL))
+				}
+				return nil
+			}); err != nil {
+				t.Fatalf("round %d: %v", round, err)
+			}
+		}()
+	}
+	if fromFile == 0 || fromSQLite == 0 {
+		t.Errorf("%d pages came from the file and %d through SQLite; want some of each", fromFile, fromSQLite)
 	}
 }
