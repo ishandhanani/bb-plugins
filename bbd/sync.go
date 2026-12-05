@@ -876,14 +876,14 @@ func entryHasContent(e Entry) bool {
 // see keptHere for the other half.
 var maxItemBytes int64 = 4 << 30
 
-// keptHere says the file at abs is one upload leaves out for its size. It
+// keptHere says the file fi is of, if there is one, is one upload leaves
+// out for its size. It
 // was never in the bucket, so what the manifest says of its path, nothing
 // or an older copy from before it grew, is not about this file: restore
 // neither removes it nor writes over it. Removing it was how a hand-over
 // and the take back lost the file.
-func keptHere(abs string) bool {
-	fi, err := os.Lstat(abs)
-	return err == nil && fi.Mode().IsRegular() && fi.Size() > maxItemBytes
+func keptHere(fi fs.FileInfo) bool {
+	return fi != nil && fi.Mode().IsRegular() && fi.Size() > maxItemBytes
 }
 
 var errTooLarge = errors.New("too large to sync")
@@ -1263,7 +1263,16 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			continue
 		}
 
-		if e.Kind != kindDevin && e.Kind != kindSQLite && keptHere(abs) {
+		// One lstat of what is at the path now, for the size check here
+		// and the fingerprint and file type the cases below go by.
+		var fi fs.FileInfo
+		fp := "-" // as statFP has it for a path with nothing there
+		if e.Kind != kindDevin {
+			if st, err := os.Lstat(abs); err == nil {
+				fi, fp = st, fpOf(st)
+			}
+		}
+		if e.Kind != kindSQLite && keptHere(fi) {
 			s.log.Warn("restore", "path", p, "note", "the file here is too large to have been synced; left as it is")
 			continue
 		}
@@ -1289,7 +1298,6 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			})
 
 		case kindAppend:
-			fp := statFP(abs)
 			if c, ok := s.cache[p]; ok && c.FP == fp && c.SHA == e.SHA {
 				continue
 			}
@@ -1313,7 +1321,6 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			})
 
 		default: // kindPlain, kindSQLite
-			fp := statFP(abs)
 			if e.Kind == kindSQLite {
 				fp += "|" + statFP(abs+"-wal")
 			}
@@ -1322,7 +1329,7 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 			}
 			// A symlink here is replaced, never followed: its target is
 			// not ours to hash or chmod.
-			if e.Kind == kindPlain && isRegular(abs) {
+			if e.Kind == kindPlain && fi != nil && fi.Mode().IsRegular() {
 				if sha, _, err := hashFile(abs); err == nil && sha == e.SHA {
 					if e.Mode != 0 {
 						os.Chmod(abs, fs.FileMode(e.Mode))
