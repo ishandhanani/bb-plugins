@@ -175,7 +175,9 @@ func fenceStandby(cfg *Config, log *slog.Logger) {
 	// reboot that memory proves nothing: the other box may have taken over
 	// while this one was off, so bb-app stays stopped until a tick has read
 	// the lease and starts it again.
-	if loc := loadLocal(cfg.State); loc.Held && loc.Boot == bootID() {
+	// A boot id that cannot be read is the same empty string in every boot,
+	// and proves nothing either.
+	if loc := loadLocal(cfg.State); loc.Held && loc.Boot != "" && loc.Boot == bootID() {
 		return
 	}
 	if err := cfg.stopBB(); err != nil {

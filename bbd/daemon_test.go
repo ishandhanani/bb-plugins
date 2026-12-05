@@ -487,6 +487,17 @@ func TestStandbyStopsBBApp(t *testing.T) {
 	if got := bbState(a); got != "active" {
 		t.Errorf("restarting bbd made bb-app %s on the owner", got)
 	}
+
+	// Where the boot id cannot be read, every boot looks like the last.
+	bootID = func() string { return "" }
+	a.tick(context.Background())
+	if loc := loadLocal(a.cfg.State); !loc.Held || loc.Boot != "" {
+		t.Fatalf("state %+v, want it held with no boot id", loc)
+	}
+	fenceStandby(a.cfg, a.log)
+	if got := bbState(a); got != "inactive" {
+		t.Errorf("daemon start left bb-app %s on a box that cannot tell this boot from the last", got)
+	}
 }
 
 // Whether the owner is dead is decided without comparing the two boxes'
