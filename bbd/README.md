@@ -44,6 +44,8 @@ A take that fails or is interrupted undoes what it left in the lease: it clears 
 
 Whether the owner has gone silent is judged from the age the bucket reports for `lease.json` and from how long `take` has watched it since. The two boxes' clocks are never compared, so they do not have to agree. `BBD_TAKE_WAIT` is the patience for an owner that is renewing; one that has not renewed once since `take` began is watched until `BBD_STALE` has passed, also when that is longer.
 
+The owner does its part of that: when it has not been able to renew the lease for half of `BBD_STALE`, it stops bb-app, so that bb is down on that box before another may take the lease on its silence (the second half is for the stop to finish). It starts bb-app again with its next renewal, if the lease is still its own by then. For this to hold, `BBD_STALE` must be the same on both boxes. It does not cover a box whose bbd is not running, nor `take --force`, which does not wait for the silence.
+
 ### Content-addressed packs, bb.db, and sessions
 
 Everything lives in immutable zstd-compressed packfiles (`packs/e<epoch>-<seq>-<tag>.pack`, the tag being random per bbd process so that no two ever write the same key) deduplicated by SHA-256 across all live blobs. Each upload pass writes one pack object plus `manifest.json` (two R2 PUTs). A pack is closed at 256 MB, so a pass with more than that to send, such as the first one, writes several packs, each its own PUT. Restores coalesce nearby blobs per pack and fetch them in parallel with HTTP `Range` requests.
@@ -136,6 +138,7 @@ the one in bb-app's own install, so the writer behaves like bb.
 ## Known limits
 
 - Crash RPO is the time since the last upload pass that succeeded: `BBD_UPLOAD_EVERY` (default 1 min) while passes succeed, longer while the bucket cannot be reached (`bbd status` shows the last upload). A clean `bbd take` flushes the final state after stopping bb (zero data loss), whereas a sudden hard power loss on the owner loses writes made since that pass. Lower `BBD_UPLOAD_EVERY` (e.g. `15s`) if you want a tighter window.
+- bb-app stops on the owner while that box cannot reach the bucket: after half of `BBD_STALE` without a renewal (1 min by default), until the next renewal. That is what keeps bb from running on two boxes when the other one takes the lease on the silence. If the owner's connection drops for longer than that as a matter of course, raise `BBD_STALE` on both boxes; a `take` from a box that is really gone then waits as much longer.
 - A file over 4 GiB is not synced, unless it is `bb.db` or a plugin's `*.db`: those are sent as 64 KB blocks and have no such limit (Devin's sessions are not files in this sense). Any other file is one blob in one pack, a pack is one PUT, and R2 takes at most 5 GiB in a PUT. The owner's log names the file on every pass, the rest of the pass goes through, and a release waits, since it would hand over without the file: move the file out of `~/.bb` or take with `--force`.
 - Right after bb runs `VACUUM` on `bb.db`, pages shift across blocks, so the
   next upload pass ships a larger pack (blocks that stayed identical still

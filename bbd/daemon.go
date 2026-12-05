@@ -34,6 +34,9 @@ type Daemon struct {
 	owned bool
 	lease *Lease
 	etag  string
+	// renewedAt is when this box last wrote the lease, as far as this
+	// process knows, by this box's clock. See fenceIfSilent.
+	renewedAt time.Time
 
 	manifest *Manifest
 	metag    string
@@ -108,12 +111,43 @@ func (d *Daemon) renew(ctx context.Context) error {
 	if d.uploadAt.After(nl.LastUploadAt) {
 		nl.LastUploadAt = d.uploadAt
 	}
+	sent := time.Now()
 	etag, err := d.putLease(ctx, &nl, d.etag, false)
 	if err != nil {
 		return err
 	}
-	d.lease, d.etag = &nl, etag
+	d.lease, d.etag, d.renewedAt = &nl, etag, sent
 	return nil
+}
+
+// fenceIfSilent stops bb-app once this box has gone half of cfg.Stale
+// without a renewal. It is called wherever the owner fails to read or renew
+// its lease. A `take` on another box goes ahead, with no --force, when it
+// has seen no renewal for cfg.Stale; an owner that is cut off from the
+// bucket cannot know of it, and bb-app would run on both boxes. So it must
+// be down here before that, and the second half of cfg.Stale is for the stop
+// to finish. The tick that renews the lease again starts bb-app again; if
+// the lease was taken meanwhile, that tick finds it lost.
+//
+// Time is counted from when the renewal was sent, which is no later than
+// the time the bucket gives the lease, which is what `take` counts from.
+func (d *Daemon) fenceIfSilent() {
+	if d.renewedAt.IsZero() {
+		// bbd started while cut off. When the lease was last renewed is
+		// not known; from here on it is.
+		d.renewedAt = time.Now()
+		return
+	}
+	quiet := time.Since(d.renewedAt)
+	if quiet < d.cfg.Stale/2 {
+		return
+	}
+	if d.cfg.bbActive() {
+		d.log.Error("lease not renewed; stopping bb-app until it is", "for", quiet.Round(time.Second))
+	}
+	if err := d.cfg.stopBB(); err != nil {
+		d.log.Error("stop bb", "err", err)
+	}
 }
 
 // heartbeat is one renewal while a long step runs. It re-reads the lease and
@@ -124,6 +158,7 @@ func (d *Daemon) renew(ctx context.Context) error {
 func (d *Daemon) heartbeat(ctx context.Context) error {
 	l, etag, err := d.getLease(ctx)
 	if err != nil {
+		d.fenceIfSilent()
 		return nil // a blip; keep going
 	}
 	if a := decide(l, d.cfg.Host, loadLocal(d.cfg.State)); a != actOwn && a != actRelease {
@@ -132,6 +167,7 @@ func (d *Daemon) heartbeat(ctx context.Context) error {
 	d.lease, d.etag = l, etag
 	if err := d.renew(ctx); err != nil && !errors.Is(err, errPrecondition) && ctx.Err() == nil {
 		d.log.Warn("renew", "err", err)
+		d.fenceIfSilent()
 	}
 	return nil
 }
@@ -303,7 +339,9 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	l, etag, err := d.getLease(ctx)
 	if err != nil && !errors.Is(err, errNotFound) {
 		d.log.Warn("read lease", "err", err)
-		if d.owned {
+		if d.owned || loc.Held {
+			// bb-app runs here, or did when bbd last saw the lease.
+			d.fenceIfSilent()
 			return d.cfg.Renew
 		}
 		return d.cfg.Poll
@@ -381,19 +419,25 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		d.sy, d.manifest = newSyncer(d.cfg.Home, d.cfg.State, d.b, d.log), nil
 		d.owned = true
 		d.lastGC = time.Now()
-	}
-	if !d.cfg.bbActive() {
-		d.log.Info("owner; starting bb-app", "epoch", l.Epoch)
-		if err := d.cfg.startBB(); err != nil {
-			d.log.Error("start bb", "err", err)
-		}
+		// The lease was last written by `take` on this box or by an
+		// earlier bbd, as long ago as the bucket says.
+		d.renewedAt = time.Now().Add(-max(l.age, 0))
 	}
 	if err := d.renew(ctx); err != nil {
 		if errors.Is(err, errPrecondition) {
 			return 0 // someone wrote the lease (a takeover?); re-read now
 		}
 		d.log.Warn("renew", "err", err)
+		d.fenceIfSilent()
 		return d.cfg.Renew
+	}
+	// Only under a lease just renewed: fenceIfSilent may have stopped
+	// bb-app, and the lease may have been taken since.
+	if !d.cfg.bbActive() {
+		d.log.Info("owner; starting bb-app", "epoch", l.Epoch)
+		if err := d.cfg.startBB(); err != nil {
+			d.log.Error("start bb", "err", err)
+		}
 	}
 	if time.Since(d.lastPass) >= d.cfg.UploadEvery {
 		if err := d.uploadPass(ctx); err != nil {
