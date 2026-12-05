@@ -12,7 +12,8 @@ Job: triage and fix the feedback on {{pr}} after {{source}}{{reviewUrl}}. The PR
    - SKIP: it is wrong, already handled, or out of scope. Say why in one sentence. "Not worth the churn" is not a reason to skip a cost on a request path.
 
    A bot's comment gets the same judgment as anyone's: read the code it points at, decide whether it is right and relevant, and fix it when it is. The PR is not ready while a bot's thread is open, so every one needs a verdict.
-   - ASK: only the author can decide (design intent, product behavior, a trade-off). Say what they need to decide.
+   - A choice the comment leaves open (design detail, product behavior, a trade-off) is yours to make when it is cheap to undo. Take the option you would recommend, mark it FIX, and start its reason with "Decided:", naming the choice and why. A thread you marked ASK earlier that is still open gets the same judgment now.
+   - ASK: only when the choice is expensive to undo: a public API, a wire or storage format, security, data loss, or a person reviewer who disagrees with the change. Say what the author needs to decide and what you recommend.
 3. Fix every FIX item with the smallest change that resolves it, one commit per item (or per group of items that are one change). Before you apply a suggestion from a bot, check that it is right: do not add tests that cannot fail, API with no caller, or work on a request path to satisfy a comment.
 4. After each fix, sweep what describes the changed behavior: docs, doc comments, AGENTS.md, test names. A test you add must fail with your fix reverted; check it.
 5. Run the narrowest checks that prove each fix: the touched crate's or package's tests, the type checker, the linter. Use the repository's own skills and guidance for how to build and test. Do not run GPU or load tests.
@@ -40,7 +41,7 @@ The check reads your summary and rechecks what you changed, so answer every reje
 {{checkLine}}
 
 1. Push once: {{push}}.
-2. Reply on each thread you judged: "Fixed in <short sha>: <what changed>" for FIX, the reason for SKIP, and the question for ASK.
+2. Reply on each thread you judged: "Fixed in <short sha>: <what changed>" for FIX, the reason for SKIP, and the question for ASK. For a FIX that is a decision: "Decided in <short sha>: <the choice>, because <why>. Reply here to change it." List those decisions under "Decisions" in your summary, so the author can find them in one place.
 3. Resolve threads so the PR shows what is still open:
    - a bot's thread, and an AI review NIT: resolve it once you have replied, whether you fixed it or said why not;
    - any other AI review thread: resolve it only when you fixed it; a skipped one stays open for the next round to judge;
