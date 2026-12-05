@@ -846,7 +846,7 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 			}
 			wal := mode == "WAL"
 
-			var mixed, short, clean int
+			var mixed, short, clean, copied, edge int
 			for round := range 16 {
 				// What the scan finds: a log just truncated, a log with a
 				// few frames, a log partly copied into the file, a log
@@ -867,6 +867,24 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 				case round%4 == 2:
 					exec(`PRAGMA wal_checkpoint(PASSIVE)`)
 					exec(writes[round%len(writes)])
+				default:
+					// The line between what the file has and what it has not:
+					// under a reader that keeps the log from restarting, a
+					// checkpoint copies every frame so far, and one more
+					// frame follows, of a page nothing else writes.
+					hold := open()
+					tx, err := hold.BeginTx(context.Background(), &sql.TxOptions{ReadOnly: true})
+					if err != nil {
+						t.Fatal(err)
+					}
+					var n int
+					if err := tx.QueryRow(`SELECT count(*) FROM t`).Scan(&n); err != nil {
+						t.Fatal(err)
+					}
+					exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+					exec(`UPDATE t SET body = randomblob(700) WHERE id = 5`)
+					tx.Rollback()
+					hold.Close()
 				}
 				// What readDBBlocks itself gives, whichever scan it picks,
 				// while nothing else is writing.
@@ -880,8 +898,8 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 				func() {
 					// The raw descriptor is closed after the connection, as
 					// in readDBBlocks.
-					var f *os.File
-					defer func() { f.Close() }()
+					var files held
+					defer files.close()
 					db, err := openSQLite(p, true)
 					if err != nil {
 						t.Fatal(err)
@@ -896,11 +914,22 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 					if err != nil {
 						t.Fatal(err)
 					}
-					inWAL, ok := walPages(p+"-wal", sh.pageSize)
+					inWAL, ok := walOnly(p, sh.pageSize, &files)
 					if !ok {
 						t.Fatalf("round %d: WAL not readable", round)
 					}
-					if f, err = os.Open(p); err != nil {
+					if all, salts, _ := walPages(p+"-wal", sh.pageSize); len(inWAL) < len(all) {
+						copied++ // some of the log's pages are in the file already
+						done := walBackfilled(p+"-shm", salts, &files)
+						for _, frame := range all {
+							if frame == done+1 {
+								edge++ // and the first frame that is not has a page to itself
+								break
+							}
+						}
+					}
+					f, err := files.open(p)
+					if err != nil {
 						t.Fatal(err)
 					}
 					if st, _ := f.Stat(); st.Size() < sh.fileSize {
@@ -945,8 +974,8 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 				}()
 			}
 			// Without these the comparison proved less than it says.
-			if wal && (mixed == 0 || short == 0 || clean == 0) {
-				t.Errorf("scans: %d with part of the database in the WAL, %d of a file shorter than the database, %d with an empty WAL; want some of each", mixed, short, clean)
+			if wal && (mixed == 0 || short == 0 || clean == 0 || copied == 0 || edge == 0) {
+				t.Errorf("scans: %d with part of the database in the WAL, %d of a file shorter than the database, %d with an empty WAL, %d with pages of the WAL left to the file, %d of those with a page in the first frame not copied; want some of each", mixed, short, clean, copied, edge)
 			}
 			if !wal && clean == 0 {
 				t.Error("no scan read the whole database from the file")
@@ -960,10 +989,10 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 // the log.
 func TestUnreadableWALIsNotEmpty(t *testing.T) {
 	dir := t.TempDir() // opens, and every read of it fails
-	if _, ok := walPages(dir, 4096); ok {
+	if _, _, ok := walPages(dir, 4096); ok {
 		t.Fatal("a WAL whose header cannot be read was taken for an empty one")
 	}
-	if _, ok := walPages(filepath.Join(dir, "none"), 4096); !ok {
+	if _, _, ok := walPages(filepath.Join(dir, "none"), 4096); !ok {
 		t.Fatal("a database with no WAL file was taken for one whose WAL cannot be read")
 	}
 }

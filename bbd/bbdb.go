@@ -220,18 +220,13 @@ func decodeRecipe(data []byte) (*BlockRecipe, error) {
 // (pgno-1)*pageSize, and SQLite's lock-byte page at 1 GiB is all zero.
 //
 // Where it can, it reads the database file directly and asks SQLite only for
-// the pages that have a frame in the WAL (scanFile). Reading every page
-// through sqlite_dbpage costs an allocation the size of the page each, in
-// the driver: 1.5 GB a pass for a 1.5 GB bb.db.
+// the pages the WAL has and the file does not yet (walOnly, scanFile).
+// Reading every page through sqlite_dbpage costs an allocation the size of
+// the page each, in the driver: 1.5 GB a pass for a 1.5 GB bb.db.
 func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte) error) (fileSize, pageSize, usedBlockSize int64, err error) {
-	// Closed last, after the connection: closing any descriptor of a file
-	// drops every lock this process holds on it, SQLite's included.
+	var files held
+	defer files.close() // after the connection is closed
 	var file *os.File
-	defer func() {
-		if file != nil {
-			file.Close()
-		}
-	}()
 	before, _ := os.Stat(dbPath)
 	db, err := openSQLite(dbPath, true)
 	if err != nil {
@@ -252,12 +247,12 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 	// The snapshot is fixed by now (shapeOf read from the database), which
 	// scanFile relies on. With many pages in the WAL, one query per page
 	// is slower than the scan of all of them: after a VACUUM, say.
-	inWAL, ok := walPages(dbPath+"-wal", sh.pageSize)
+	inWAL, ok := walOnly(dbPath, sh.pageSize, &files)
 	if ok = ok && int64(len(inWAL)) <= sh.pageCount/16; ok {
 		// The file SQLite opened, or none: a database can be replaced
 		// by a rename between the two opens.
 		var now fs.FileInfo
-		if file, err = os.Open(dbPath); err == nil {
+		if file, err = files.open(dbPath); err == nil {
 			now, err = file.Stat()
 		}
 		ok = err == nil && os.SameFile(before, now)
@@ -271,6 +266,34 @@ func readDBBlocks(dbPath string, blockSize int64, fn func(idx int, block []byte)
 		return 0, 0, 0, err
 	}
 	return sh.fileSize, sh.pageSize, sh.blockSize, nil
+}
+
+// held is the descriptors a scan opens itself on the files SQLite holds
+// locks on: the database file and the wal-index. They are closed together,
+// after the SQLite connection. Closing any descriptor of a file drops every
+// lock this process holds on that file, and with them gone in the middle of
+// a scan another process is free to restart the log the snapshot reads, or
+// to truncate the wal-index it has mapped. For the same reason no other
+// connection of this process may be open on the database during a scan.
+type held []*os.File
+
+func (h *held) open(path string) (*os.File, error) {
+	f, err := os.Open(path)
+	if err == nil {
+		*h = append(*h, f)
+	}
+	return f, err
+}
+
+// close has a pointer receiver for the sake of `defer files.close()`: with
+// a value, the defer would keep the list as it was then, empty, and the
+// descriptors would be closed by the garbage collector at some later time,
+// under whatever scan was running by then.
+func (h *held) close() {
+	for _, f := range *h {
+		f.Close()
+	}
+	*h = nil
 }
 
 // dbShape is the size of a database as one read transaction sees it.
@@ -346,52 +369,103 @@ func scanPages(tx *sql.Tx, sh dbShape, fn func(idx int, block []byte) error) err
 	return nil
 }
 
-// walPages returns the pages that have a frame in the WAL at walPath, or
-// false when the file cannot be read or made sense of. A WAL that is absent
-// or empty has none.
+// walOnly returns the pages scanFile must not take from the database file:
+// those with a frame in the WAL that no checkpoint has copied into the file
+// yet. It is false when the WAL cannot be made sense of. Call it after the
+// snapshot has begun.
 //
-// It is the set scanFile must not read from the database file. Every frame
-// that carries the header's salts counts, committed or not, so the set can
-// only be too large, and a page in it is read through SQLite, which is
-// always right. Frames of an earlier generation of the log, which carry
-// other salts, were copied into the database file before the log was
-// restarted.
-func walPages(walPath string, pageSize int64) (map[int64]struct{}, bool) {
-	f, err := os.Open(walPath)
-	if errors.Is(err, fs.ErrNotExist) {
-		return nil, true
-	} else if err != nil {
+// The WAL keeps every frame since the log last restarted, copied or not, and
+// on a busy bb.db that is tens of megabytes of pages that are in the file
+// as well. The wal-index says how far the copying has got: nBackfill frames
+// are in the database file. A page whose last frame is at or below that is
+// in the file as the snapshot sees it, and a checkpoint that runs under the
+// snapshot can write another version of a page only from a frame above it,
+// which keeps the page in the set.
+func walOnly(dbPath string, pageSize int64, files *held) (map[int64]uint32, bool) {
+	last, salts, ok := walPages(dbPath+"-wal", pageSize)
+	if !ok {
 		return nil, false
 	}
-	defer f.Close()
+	if done := walBackfilled(dbPath+"-shm", salts, files); done > 0 {
+		for pgno, frame := range last {
+			if frame <= done {
+				delete(last, pgno)
+			}
+		}
+	}
+	return last, true
+}
+
+// walPages returns each page that has a frame in the WAL at walPath with the
+// number of its last frame, and the salts of the log's header. It is false
+// when the file cannot be read or made sense of. A WAL that is absent or
+// empty has no pages.
+//
+// Every frame that carries the header's salts counts, committed or not, so
+// the set can only be too large, and a page in it is read through SQLite,
+// which is always right. Frames of an earlier generation of the log, which
+// carry other salts, were copied into the database file before the log was
+// restarted.
+func walPages(walPath string, pageSize int64) (last map[int64]uint32, salts [8]byte, ok bool) {
+	f, err := os.Open(walPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, salts, true
+	} else if err != nil {
+		return nil, salts, false
+	}
+	defer f.Close() // SQLite takes no locks on the WAL file; see held
 	// A read that fails is not the end of the file: taken for it, the pages
 	// of the frames not read would come from the database file.
 	var hdr [32]byte
 	if n, err := f.ReadAt(hdr[:], 0); err != nil && err != io.EOF {
-		return nil, false
+		return nil, salts, false
 	} else if n == 0 {
-		return nil, true
+		return nil, salts, true
 	} else if n < len(hdr) {
-		return nil, false
+		return nil, salts, false
 	}
 	if magic := binary.BigEndian.Uint32(hdr[0:]); magic != 0x377f0682 && magic != 0x377f0683 {
-		return nil, false
+		return nil, salts, false
 	}
 	if int64(binary.BigEndian.Uint32(hdr[8:])) != pageSize {
-		return nil, false
+		return nil, salts, false
 	}
-	pages := map[int64]struct{}{}
+	copy(salts[:], hdr[16:24])
+	last = map[int64]uint32{}
 	var frame [24]byte
-	for off := int64(len(hdr)); ; off += int64(len(frame)) + pageSize {
-		if n, err := f.ReadAt(frame[:], off); err != nil && err != io.EOF {
-			return nil, false
-		} else if n < len(frame) {
-			return pages, true
+	for n, off := uint32(1), int64(len(hdr)); ; n, off = n+1, off+int64(len(frame))+pageSize {
+		if got, err := f.ReadAt(frame[:], off); err != nil && err != io.EOF {
+			return nil, salts, false
+		} else if got < len(frame) {
+			return last, salts, true
 		}
-		if bytes.Equal(frame[8:16], hdr[16:24]) {
-			pages[int64(binary.BigEndian.Uint32(frame[0:]))] = struct{}{}
+		if bytes.Equal(frame[8:16], salts[:]) {
+			last[int64(binary.BigEndian.Uint32(frame[0:]))] = n
 		}
 	}
+}
+
+// walBackfilled returns nBackfill from the wal-index at shmPath: how many
+// frames of the log with these salts are in the database file. It is 0,
+// which is always safe, when the file is not there, is not this log's
+// index, or cannot be read.
+//
+// The wal-index is in the byte order of the machine that wrote it, this
+// one. Its header is two copies of 48 bytes, with the log's salts, as the
+// WAL file has them, at byte 32; nBackfill is the four bytes after the
+// second copy. SQLite writes it only when a checkpoint has finished
+// copying. The descriptor goes to files and stays open: SQLite's locks are
+// on this file.
+func walBackfilled(shmPath string, salts [8]byte, files *held) uint32 {
+	f, err := files.open(shmPath)
+	if err != nil {
+		return 0
+	}
+	var idx [100]byte
+	if n, _ := f.ReadAt(idx[:], 0); n < len(idx) || !bytes.Equal(idx[32:40], salts[:]) {
+		return 0
+	}
+	return binary.NativeEndian.Uint32(idx[96:])
 }
 
 // scanFile reads the database file itself, one block per read into one
@@ -404,12 +478,14 @@ func walPages(walPath string, pageSize int64) (map[int64]struct{}, bool) {
 // not written while tx is open, and what the file holds for it is what the
 // snapshot sees. A page with such a frame may be written, or not yet; it is
 // in inWAL, because every frame the snapshot includes was in the log before
-// the snapshot began, and inWAL was read after. The log cannot be restarted
+// the snapshot began, and inWAL was read after. (Unless a checkpoint had
+// already finished copying the page's last frame by then: the file has it,
+// and walOnly leaves the page out.) The log cannot be restarted
 // under a snapshot that uses it, and if the snapshot uses none of it,
 // checkpoints are shut out of the file for as long as tx is open. A
 // database in rollback-journal mode has no WAL, and no writer can touch its
 // file under a read transaction.
-func scanFile(tx *sql.Tx, f *os.File, sh dbShape, inWAL map[int64]struct{}, fn func(idx int, block []byte) error) error {
+func scanFile(tx *sql.Tx, f *os.File, sh dbShape, inWAL map[int64]uint32, fn func(idx int, block []byte) error) error {
 	page, err := tx.Prepare(`SELECT data FROM sqlite_dbpage WHERE pgno = ?`)
 	if err != nil {
 		return fmt.Errorf("sqlite_dbpage: %w", err)
@@ -433,12 +509,9 @@ func scanFile(tx *sql.Tx, f *os.File, sh dbShape, inWAL map[int64]struct{}, fn f
 			if pgno == lockPage {
 				clear(at)
 			} else if _, ok := inWAL[pgno]; ok {
-				var data []byte
-				if err := page.QueryRow(pgno).Scan(&data); err != nil {
+				if err := readPage(page, pgno, at); err != nil {
 					return fmt.Errorf("sqlite_dbpage %d: %w", pgno, err)
 				}
-				clear(at)
-				copy(at, data)
 			}
 		}
 		if err := fn(int(b), blk); err != nil {
@@ -446,6 +519,30 @@ func scanFile(tx *sql.Tx, f *os.File, sh dbShape, inWAL map[int64]struct{}, fn f
 		}
 	}
 	return nil
+}
+
+// readPage puts one page, as tx sees it, into at.
+func readPage(page *sql.Stmt, pgno int64, at []byte) error {
+	rows, err := page.Query(pgno)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	if !rows.Next() {
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		return sql.ErrNoRows
+	}
+	// RawBytes: the page goes straight into at, with no copy made for the
+	// caller on the way.
+	var data sql.RawBytes
+	if err := rows.Scan(&data); err != nil {
+		return err
+	}
+	clear(at)
+	copy(at, data)
+	return rows.Close()
 }
 
 // Local raw block-hash cache so restore avoids re-scanning an unchanged local
