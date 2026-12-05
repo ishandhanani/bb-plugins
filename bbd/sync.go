@@ -255,6 +255,10 @@ type Syncer struct {
 	bbItems int
 	present map[string]struct{}
 
+	// tooLarge is the files a pass has warned it leaves out, with the size
+	// each had then.
+	tooLarge map[string]int64
+
 	// devinSeen is what devinItems last answered, and devinKey the state
 	// of sessions.db it answered for.
 	devinKey  string
@@ -640,6 +644,16 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			if errors.Is(err, errTooLarge) {
 				// This one will not go away, and nothing waits for it: the
 				// file stays on this box, where restore leaves it alone.
+				// It is said once for a file and its size, not on every
+				// pass for as long as the file is there.
+				if size, said := s.tooLarge[it.rel]; said && size == it.size {
+					s.log.Debug("skip", "path", it.rel, "err", err)
+					continue
+				}
+				if s.tooLarge == nil {
+					s.tooLarge = map[string]int64{}
+				}
+				s.tooLarge[it.rel] = it.size
 				s.log.Warn("skip", "path", it.rel, "err", err)
 				continue
 			}

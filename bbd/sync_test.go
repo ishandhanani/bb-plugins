@@ -1454,6 +1454,39 @@ func TestOversizedFileStaysOnItsBox(t *testing.T) {
 	}
 }
 
+// A file over the limit is there on every pass and never in the manifest.
+// The pass says so once, and again when the file's size has changed: at one
+// line a pass it was 1,440 warnings a day for each such file.
+func TestOversizedFileIsWarnedAboutOnce(t *testing.T) {
+	defer func(n int64) { maxItemBytes = n }(maxItemBytes)
+	maxItemBytes = 100
+	b, _ := newTestBucket(t)
+	ctx := context.Background()
+	home := t.TempDir()
+	seedBBDB(t, home)
+	huge := filepath.Join(home, ".bb", "huge.bin")
+	mustWrite(t, huge, strings.Repeat("x", 500))
+	var logged bytes.Buffer
+	sy := newSyncer(home, t.TempDir(), b, slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn})))
+	m, etag := &Manifest{Files: map[string]Entry{}}, ""
+	passes := func(n int) int {
+		t.Helper()
+		for range n {
+			if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return strings.Count(logged.String(), "too large to sync")
+	}
+	if n := passes(3); n != 1 {
+		t.Fatalf("three passes warned %d times about one oversized file, want once:\n%s", n, logged.String())
+	}
+	mustWrite(t, huge, strings.Repeat("x", 600))
+	if n := passes(2); n != 2 {
+		t.Fatalf("%d warnings after the file changed size, want one more", n)
+	}
+}
+
 // A plugin's SQLite database is sent as blocks, like bb.db: after a small
 // write a pass uploads the blocks that changed, not the database, and the
 // other box gets a database that opens and has the row.
