@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -543,7 +544,31 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 // --- take / init ----------------------------------------------------------
 
+// lockTake lets one `bbd take` run on a box at a time. A second one would
+// read the lease the first has asked for or been given, and on its way out
+// undo it: clear the request, or hand the released lease back to the owner
+// while the first is still restoring from it.
+func lockTake(state string) (unlock func(), err error) {
+	if err := os.MkdirAll(state, 0o700); err != nil {
+		return nil, err
+	}
+	f, err := os.OpenFile(filepath.Join(state, "take.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		f.Close()
+		return nil, errors.New("another `bbd take` is running on this box")
+	}
+	return func() { f.Close() }, nil
+}
+
 func (d *Daemon) Take(ctx context.Context, force bool) error {
+	unlock, err := lockTake(d.cfg.State)
+	if err != nil {
+		return err
+	}
+	defer unlock() // after the deferred undo below
 	me := d.cfg.Host
 	ver, err := d.cfg.bbVersion()
 	if err != nil {

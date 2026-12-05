@@ -1508,3 +1508,28 @@ func TestTakeRetriesItsLastLeaseRead(t *testing.T) {
 		t.Fatalf("after the take: state %+v, bb-app active %v", loc, bx.cfg.bbActive())
 	}
 }
+
+// Two `bbd take` on one box: the second must leave the lease alone. It used
+// to read the release meant for this box and, failing, give the lease back
+// to the owner under the first one.
+func TestOneTakeAtATimePerBox(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a, bx := newTestBox(t, b, "a"), newTestBox(t, b, "b")
+	initOwner(t, a)
+	ctx := context.Background()
+	unlock, err := lockTake(bx.cfg.State) // the first take, still running
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, _, _ := a.getLease(ctx)
+	if err := bx.Take(ctx, true); err == nil || !strings.Contains(err.Error(), "another") {
+		t.Fatalf("second take: %v, want it refused", err)
+	}
+	if after, _, _ := a.getLease(ctx); after.Owner != before.Owner || after.Epoch != before.Epoch || after.TakeoverBy != "" {
+		t.Fatalf("the refused take changed the lease: %+v", after)
+	}
+	unlock()
+	if err := bx.Take(ctx, true); err != nil {
+		t.Fatal("take after the first one ended:", err)
+	}
+}
