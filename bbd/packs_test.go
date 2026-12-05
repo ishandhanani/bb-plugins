@@ -954,3 +954,16 @@ func TestFileScanMatchesPageScan(t *testing.T) {
 		})
 	}
 }
+
+// A WAL that cannot be read is not an empty one. Taken for empty, every page
+// would come from the database file, without the commits that are still in
+// the log.
+func TestUnreadableWALIsNotEmpty(t *testing.T) {
+	dir := t.TempDir() // opens, and every read of it fails
+	if _, ok := walPages(dir, 4096); ok {
+		t.Fatal("a WAL whose header cannot be read was taken for an empty one")
+	}
+	if _, ok := walPages(filepath.Join(dir, "none"), 4096); !ok {
+		t.Fatal("a database with no WAL file was taken for one whose WAL cannot be read")
+	}
+}

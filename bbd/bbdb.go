@@ -347,8 +347,8 @@ func scanPages(tx *sql.Tx, sh dbShape, fn func(idx int, block []byte) error) err
 }
 
 // walPages returns the pages that have a frame in the WAL at walPath, or
-// false when the file cannot be made sense of. A WAL that is absent or
-// empty has none.
+// false when the file cannot be read or made sense of. A WAL that is absent
+// or empty has none.
 //
 // It is the set scanFile must not read from the database file. Every frame
 // that carries the header's salts counts, committed or not, so the set can
@@ -364,8 +364,12 @@ func walPages(walPath string, pageSize int64) (map[int64]struct{}, bool) {
 		return nil, false
 	}
 	defer f.Close()
+	// A read that fails is not the end of the file: taken for it, the pages
+	// of the frames not read would come from the database file.
 	var hdr [32]byte
-	if n, _ := f.ReadAt(hdr[:], 0); n == 0 {
+	if n, err := f.ReadAt(hdr[:], 0); err != nil && err != io.EOF {
+		return nil, false
+	} else if n == 0 {
 		return nil, true
 	} else if n < len(hdr) {
 		return nil, false
@@ -379,7 +383,9 @@ func walPages(walPath string, pageSize int64) (map[int64]struct{}, bool) {
 	pages := map[int64]struct{}{}
 	var frame [24]byte
 	for off := int64(len(hdr)); ; off += int64(len(frame)) + pageSize {
-		if n, _ := f.ReadAt(frame[:], off); n < len(frame) {
+		if n, err := f.ReadAt(frame[:], off); err != nil && err != io.EOF {
+			return nil, false
+		} else if n < len(frame) {
 			return pages, true
 		}
 		if bytes.Equal(frame[8:16], hdr[16:24]) {
