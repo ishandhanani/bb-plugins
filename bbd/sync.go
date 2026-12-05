@@ -619,10 +619,12 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			// Files vanish under a live bb all the time, and a busy SQLite
 			// can refuse a read. Retry next pass and keep the bucket's copy.
 			if errors.Is(err, errTooLarge) {
-				s.log.Warn("skip", "path", it.rel, "err", err) // this one will not go away
-			} else {
-				s.log.Debug("skip", "path", it.rel, "err", err)
+				// This one will not go away, and nothing waits for it: the
+				// file stays on this box, where restore leaves it alone.
+				s.log.Warn("skip", "path", it.rel, "err", err)
+				continue
 			}
+			s.log.Debug("skip", "path", it.rel, "err", err)
 			s.failed = append(s.failed, it.rel+": "+err.Error())
 			continue
 		}
@@ -836,7 +838,20 @@ func entryHasContent(e Entry) bool {
 // refuses the pack, and with it every other change of the pass, again on
 // each retry. SQLite databases (bb.db, a plugin's *.db) are sent as 64 KB
 // blocks and are not under this limit.
+//
+// A larger file is left out of the pass and stays on the box that has it;
+// see keptHere for the other half.
 var maxItemBytes int64 = 4 << 30
+
+// keptHere says the file at abs is one upload leaves out for its size. It
+// was never in the bucket, so what the manifest says of its path, nothing
+// or an older copy from before it grew, is not about this file: restore
+// neither removes it nor writes over it. Removing it was how a hand-over
+// and the take back lost the file.
+func keptHere(abs string) bool {
+	fi, err := os.Lstat(abs)
+	return err == nil && fi.Mode().IsRegular() && fi.Size() > maxItemBytes
+}
 
 var errTooLarge = errors.New("too large to sync")
 
@@ -1179,6 +1194,10 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		if _, ok := m.Files[it.rel]; ok {
 			continue
 		}
+		if it.kind == kindPlain && it.size > maxItemBytes {
+			s.log.Warn("restore", "path", it.rel, "note", "too large to have been synced; left as it is")
+			continue
+		}
 		// A file that cannot be removed is a restore failure like one that
 		// cannot be written: bb-app would start with it there, and the
 		// next upload would publish it again.
@@ -1208,6 +1227,11 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 		if dir := linkedDir(s.home, p, realDirs); dir != "" {
 			s.log.Error("restore", "path", p, "err", "the directory "+dir+" is a symlink on this box; not writing through it")
 			failed++
+			continue
+		}
+
+		if e.Kind != kindDevin && e.Kind != kindSQLite && keptHere(abs) {
+			s.log.Warn("restore", "path", p, "note", "the file here is too large to have been synced; left as it is")
 			continue
 		}
 

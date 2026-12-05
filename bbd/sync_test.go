@@ -1398,30 +1398,58 @@ func TestTwoWritersNeverShareAPackKey(t *testing.T) {
 	}
 }
 
-// A file past the single-PUT limit is left out and reported; it must not
-// be packed, because the bucket would refuse that pack and every other
-// change of the pass with it.
-func TestOversizedFileIsLeftOutAndReported(t *testing.T) {
+// A file over the limit is left out of every pass and stays on the box that
+// has it. The pass goes through and nothing waits for the file; a take on
+// the other box does not get it; and the take back leaves it where it is.
+// That last step used to delete it, since the manifest does not name it,
+// and to put the bucket's old copy over a file that had outgrown the limit.
+func TestOversizedFileStaysOnItsBox(t *testing.T) {
 	defer func(n int64) { maxItemBytes = n }(maxItemBytes)
 	maxItemBytes = 100
 	b, _ := newTestBucket(t)
-	home := t.TempDir()
-	seedBBDB(t, home)
-	mustWrite(t, filepath.Join(home, ".bb", "small.txt"), "fits")
-	mustWrite(t, filepath.Join(home, ".bb", "huge.bin"), strings.Repeat("x", 500))
-	sy := newSyncer(home, t.TempDir(), b, slog.Default())
+	ctx := context.Background()
+	homeA, homeB := t.TempDir(), t.TempDir()
+	seedBBDB(t, homeA)
+	huge, grown := filepath.Join(homeA, ".bb", "huge.bin"), filepath.Join(homeA, ".bb", "grown.log")
+	mustWrite(t, filepath.Join(homeA, ".bb", "small.txt"), "fits")
+	mustWrite(t, grown, "short")
+	sy := newSyncer(homeA, t.TempDir(), b, slog.Default())
 	m, etag := &Manifest{Files: map[string]Entry{}}, ""
-	if _, err := sy.Upload(context.Background(), m, &etag, 1, func() error { return nil }); err != nil {
-		t.Fatalf("the pass must go through without the file: %v", err)
+	upload := func() {
+		t.Helper()
+		if _, err := sy.Upload(ctx, m, &etag, 1, func() error { return nil }); err != nil {
+			t.Fatalf("the pass must go through without the file: %v", err)
+		}
 	}
+	upload()
+	mustWrite(t, huge, strings.Repeat("x", 500))
+	mustWrite(t, grown, strings.Repeat("y", 400))
+	upload()
 	if _, ok := m.Files[".bb/small.txt"]; !ok {
 		t.Error("the other file was not uploaded")
 	}
 	if _, ok := m.Files[".bb/huge.bin"]; ok {
 		t.Error("the oversized file was packed")
 	}
-	if len(sy.failed) != 1 || !strings.HasPrefix(sy.failed[0], ".bb/huge.bin: too large to sync") {
-		t.Errorf("failed = %v, want the oversized file named", sy.failed)
+	if len(sy.failed) != 0 {
+		t.Errorf("failed = %v: a release would wait for a file that can never be sent", sy.failed)
+	}
+
+	if err := newSyncer(homeB, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(homeB, ".bb", "huge.bin")); err == nil {
+		t.Error("the other box got the oversized file")
+	}
+	// The take back, on a box that remembers nothing of its last tenure.
+	if err := newSyncer(homeA, t.TempDir(), b, slog.Default()).ApplyFiles(ctx, m); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := os.ReadFile(huge); len(got) != 500 {
+		t.Errorf("huge.bin has %d bytes after the take back, want its 500", len(got))
+	}
+	if got, _ := os.ReadFile(grown); len(got) != 400 {
+		t.Errorf("grown.log has %d bytes after the take back, want its 400 and not the bucket's older copy", len(got))
 	}
 }
 
