@@ -128,7 +128,7 @@ func TestWriteFileAtomicConcurrent(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for range 100 {
-				if err := writeFileAtomic(path, []byte(body), 0o600, false); err != nil {
+				if err := writeFileAtomic(path, []byte(body), false); err != nil {
 					errs <- err
 					return
 				}

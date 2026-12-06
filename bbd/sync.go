@@ -327,7 +327,7 @@ func isDevinRel(rel string) bool { return strings.HasPrefix(rel, "@devin/") }
 // saveCache writes the whole cache: cache.json, and devin.json beside it.
 func (s *Syncer) saveCache() {
 	b, _ := json.Marshal(s.cache)
-	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, 0o600, false); err != nil {
+	if err := writeFileAtomic(filepath.Join(s.state, "cache.json"), b, false); err != nil {
 		s.log.Warn("save cache", "err", err)
 	}
 	if err := s.saveDevin(); err != nil {
@@ -361,7 +361,7 @@ func (s *Syncer) devinEntries() map[string]cacheEnt {
 
 func (s *Syncer) writeDevin(devin map[string]cacheEnt) error {
 	b, _ := json.Marshal(devin)
-	return writeFileAtomic(filepath.Join(s.state, "devin.json"), b, 0o600, false)
+	return writeFileAtomic(filepath.Join(s.state, "devin.json"), b, false)
 }
 
 // cacheSaveEvery bounds how often an upload pass writes cache.json for file

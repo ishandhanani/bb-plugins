@@ -163,7 +163,7 @@ func loadLocal(dir string) Local {
 
 func saveLocal(dir string, l Local) error {
 	b, _ := json.Marshal(l)
-	return writeFileAtomic(filepath.Join(dir, "state.json"), b, 0o600, true)
+	return writeFileAtomic(filepath.Join(dir, "state.json"), b, true)
 }
 
 // writeFileAtomic replaces path with b through a temp file and a rename.
@@ -172,7 +172,7 @@ func saveLocal(dir string, l Local) error {
 // rename: without it a power loss soon after can leave the new name with no
 // contents, which for state.json reads as "this box does not hold the lease".
 // Caches skip the sync; an empty one is only a cache miss.
-func writeFileAtomic(path string, b []byte, mode os.FileMode, durable bool) error {
+func writeFileAtomic(path string, b []byte, durable bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -183,7 +183,7 @@ func writeFileAtomic(path string, b []byte, mode os.FileMode, durable bool) erro
 	}
 	_, err = f.Write(b)
 	if err == nil {
-		err = f.Chmod(mode)
+		err = f.Chmod(0o600)
 	}
 	if err == nil && durable {
 		err = f.Sync()
