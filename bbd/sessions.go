@@ -141,7 +141,6 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 
 	// codex: ~/.codex/{sessions,archived_sessions}/**/rollout-*-<id>.jsonl
 	if ids := refs["codex"]; len(ids) > 0 {
-		want := set(ids)
 		for _, sub := range []string{"sessions", "archived_sessions"} {
 			root := filepath.Join(s.home, ".codex", sub)
 			_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
@@ -159,7 +158,7 @@ func (s *Syncer) sessionItems() (items []item, missing []string, err error) {
 				}
 				base := strings.TrimSuffix(n, ".jsonl")
 				for _, id := range ids {
-					if want[id] && strings.HasSuffix(base, "-"+id) {
+					if strings.HasSuffix(base, "-"+id) {
 						found[id] = true
 						items = append(items, markAppendable(s.walkPlain(p, 0, s.unread))...)
 						break // one item per file, whatever else its name ends in
