@@ -492,7 +492,8 @@ func (s *Syncer) walkPlain(root string, hint int, onErr func(rel string, err err
 		it := item{rel: rel, abs: p, size: fi.Size(), mtime: fi.ModTime().UnixNano(), mode: uint32(fi.Mode().Perm())}
 		switch {
 		case fi.Mode()&fs.ModeSymlink != 0:
-			it.kind, it.link = kindLink, mustReadlink(p)
+			it.kind = kindLink
+			it.link, _ = os.Readlink(p)
 			it.fp = "link:" + it.link
 		case !fi.Mode().IsRegular():
 			return nil // sockets, fifos
@@ -509,11 +510,6 @@ func (s *Syncer) walkPlain(root string, hint int, onErr func(rel string, err err
 		return nil
 	})
 	return out
-}
-
-func mustReadlink(p string) string {
-	l, _ := os.Readlink(p)
-	return l
 }
 
 func (s *Syncer) collect() ([]item, []string, error) {
