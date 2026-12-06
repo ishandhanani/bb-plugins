@@ -453,7 +453,11 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		return d.cfg.Poll
 	case actLost, actFinish:
 		if a == actLost {
-			d.log.Error("lease lost; stopping bb and uploads", "lease_owner", ownerOf(l), "lease_epoch", epochOf(l), "our_epoch", loc.Epoch)
+			owner, epoch := "<none>", int64(0)
+			if l != nil {
+				owner, epoch = l.Owner, l.Epoch
+			}
+			d.log.Error("lease lost; stopping bb and uploads", "lease_owner", owner, "lease_epoch", epoch, "our_epoch", loc.Epoch)
 		}
 		if err := d.cfg.stopBB(); err != nil {
 			d.log.Error("stop bb", "err", err)
@@ -540,20 +544,6 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 		d.maintainPacks(ctx)
 	}
 	return d.cfg.Renew
-}
-
-func ownerOf(l *Lease) string {
-	if l == nil {
-		return "<none>"
-	}
-	return l.Owner
-}
-
-func epochOf(l *Lease) int64 {
-	if l == nil {
-		return 0
-	}
-	return l.Epoch
 }
 
 func (d *Daemon) Run(ctx context.Context) {
