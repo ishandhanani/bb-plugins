@@ -181,7 +181,17 @@ func (d *Daemon) fenceNow() {
 }
 
 // ensureBB starts bb-app if it is not running. The caller has just renewed a
-// lease that is this box's and is not being released.
+// lease that is this box's and is not being released, and has seen that the
+// renewal is not yet half of cfg.Stale old.
+//
+// That was before systemctl was asked, twice, and the fence of that renewal
+// is a timer on another goroutine. If it fires in between, it finds bb-app
+// down, or stops it, and is spent; the start then lands with no fence
+// armed, and bb-app runs on until the bucket takes another renewal. So the
+// time is looked at once more when the start has returned, and past it
+// bb-app is stopped here. When this returns, either the timer is still to
+// fire or bb-app is down. The mark is cleared before that look and not
+// after it, so that a fence firing later still leaves its own.
 func (d *Daemon) ensureBB(why string) {
 	if !d.cfg.bbActive() {
 		d.log.Info(why, "epoch", d.lease.Epoch)
@@ -191,6 +201,13 @@ func (d *Daemon) ensureBB(why string) {
 		}
 	}
 	d.fenced.Store(false)
+	if time.Since(d.renewedAt) >= d.cfg.Stale/2 {
+		d.log.Error("the fence fired while bb-app was being started; stopping it again until the lease is renewed")
+		if err := d.cfg.stopBB(); err != nil {
+			d.log.Error("stop bb", "err", err)
+		}
+		d.fenced.Store(true)
+	}
 }
 
 // heartbeat is one renewal while a long step runs. It re-reads the lease and

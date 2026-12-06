@@ -21,8 +21,9 @@ import (
 // newTestBox is one fake box on the shared bucket: its own HOME and state
 // dir, a seeded bb.db, and a stub systemctl that remembers in bb.state
 // whether "bb-app" runs and reports the bb-app version in bbapp/package.json.
-// An executable on-stop in the home runs at the end of every stop, and every
-// start adds a line to bb.starts there.
+// An executable on-stop in the home runs at the end of every stop, one named
+// on-is-active before is-active answers, and every start adds a line to
+// bb.starts there.
 func newTestBox(t *testing.T, b *Bucket, host string) *Daemon {
 	t.Helper()
 	home := t.TempDir()
@@ -35,7 +36,7 @@ case "$1" in
   cat) printf '[Service]\nExecStart=/usr/bin/node %[1]s/bbapp/dist/bb-app.js\n' ;;
   start) echo active >%[1]s/bb.state; echo start >>%[1]s/bb.starts ;;
   stop) echo inactive >%[1]s/bb.state; [ ! -x %[1]s/on-stop ] || %[1]s/on-stop ;;
-  is-active) [ "$(cat %[1]s/bb.state 2>/dev/null)" = active ] ;;
+  is-active) [ ! -x %[1]s/on-is-active ] || %[1]s/on-is-active; [ "$(cat %[1]s/bb.state 2>/dev/null)" = active ] ;;
 esac
 `, home))
 	if err := os.Chmod(stub, 0o755); err != nil {
@@ -1683,5 +1684,50 @@ func TestRenewalInsideAReleaseStartsNothing(t *testing.T) {
 	// may not reach the bucket.
 	if a.fence != nil {
 		t.Fatal("the fence is still armed on a box that has released the lease")
+	}
+}
+
+// The tick sees that its renewal is fresh and then asks systemctl whether
+// bb-app runs and to start it. The fence of that renewal is a timer, and
+// when systemctl is slow it fires in between: it finds bb-app down and is
+// spent. The start then landed with nothing left to stop it, and with the
+// bucket out of reach from there on bb-app ran past BBD_STALE, when the
+// other box may take the lease.
+func TestFenceThatFiresBeforeTheStartLands(t *testing.T) {
+	_, ms := newTestBucket(t)
+	b, dr := newDoor(t, ms)
+	a := newTestBox(t, b, "a")
+	a.cfg.Stale = 600 * time.Millisecond
+	initOwner(t, a)
+	ctx := context.Background()
+
+	// is-active takes 450 ms the first time it is asked: longer than the
+	// 300 ms the fence leaves.
+	slow := filepath.Join(a.cfg.Home, "on-is-active")
+	mustWrite(t, slow, fmt.Sprintf("#!/bin/sh\n[ -e %[1]s/slow.done ] || { touch %[1]s/slow.done; sleep 0.45; }\n", a.cfg.Home))
+	if err := os.Chmod(slow, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The bucket takes this tick's renewal and none after it.
+	cut := func(r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, leaseKey) {
+			dr.down.Store(true)
+		}
+	}
+	dr.after.Store(&cut)
+	a.tick(ctx)
+	if a.cfg.bbActive() {
+		t.Fatal("bb-app was started after its fence had fired, and nothing is left to stop it")
+	}
+	time.Sleep(a.cfg.Stale)
+	if a.cfg.bbActive() {
+		t.Fatal("bb-app runs past BBD_STALE on a box that cannot renew")
+	}
+	// The bucket comes back: the next renewal starts bb-app.
+	dr.after.Store(nil)
+	dr.down.Store(false)
+	a.tick(ctx)
+	if !a.cfg.bbActive() {
+		t.Fatal("bb-app stayed stopped after the lease was renewed again")
 	}
 }
