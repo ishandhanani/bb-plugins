@@ -908,12 +908,11 @@ func entryHasContent(e Entry) bool {
 // see keptHere for the other half.
 var maxItemBytes int64 = 4 << 30
 
-// keptHere says the file fi is of, if there is one, is one upload leaves
-// out for its size. It
-// was never in the bucket, so what the manifest says of its path, nothing
-// or an older copy from before it grew, is not about this file: restore
-// neither removes it nor writes over it. Removing it was how a hand-over
-// and the take back lost the file.
+// keptHere says fi, the file at an entry's path (nil when nothing is there),
+// is one upload leaves out for its size. It was never in the bucket, so what
+// the manifest says of its path, nothing or an older copy from before it
+// grew, is not about this file: restore neither removes it nor writes over
+// it. Removing it was how a hand-over and the take back lost the file.
 func keptHere(fi fs.FileInfo) bool {
 	return fi != nil && fi.Mode().IsRegular() && fi.Size() > maxItemBytes
 }
