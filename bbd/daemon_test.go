@@ -498,6 +498,32 @@ func TestStandbyStopsBBApp(t *testing.T) {
 	}
 }
 
+// Run leaves bb-app alone when it ends, and takes its fence along: a timer
+// that fired after Run had returned would stop bb-app.
+func TestRunDisarmsTheFenceWhenItEnds(t *testing.T) {
+	b, _ := newTestBucket(t)
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); a.Run(ctx) }()
+	// The first owner tick renews the lease, which arms the fence, and
+	// then starts bb-app.
+	for deadline := time.Now().Add(5 * time.Second); !a.cfg.bbActive(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the owner did not start bb-app")
+		}
+	}
+	cancel()
+	<-done
+	if a.fence != nil {
+		t.Fatal("the fence is still armed after Run returned")
+	}
+	if !a.cfg.bbActive() {
+		t.Fatal("bbd took bb-app down on its way out")
+	}
+}
+
 // Whether the owner is dead is decided without comparing the two boxes'
 // clocks: renewed_at is the owner's wall clock, and when the taker's ran
 // ahead of it every lease looked silent, while one that ran behind never saw

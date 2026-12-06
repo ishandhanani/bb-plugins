@@ -549,6 +549,9 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 }
 
 func (d *Daemon) Run(ctx context.Context) {
+	// bbd leaves bb-app as it is on its way out, and a fence that fired
+	// after that would not.
+	defer d.disarmFence()
 	d.log.Info("bbd running", "host", d.cfg.Host, "home", d.cfg.Home)
 	// A bbd that was killed mid-pass leaves its pack temp files behind,
 	// and a pack temp can be gigabytes. Nothing else of ours is
