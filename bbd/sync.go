@@ -694,7 +694,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	// What the manifest has and this box no longer does. Items are unique by
 	// path, so when every remote entry was met above there is nothing to
 	// look for, and the set of local paths is not built.
-	var deleted int
+	// gone is the paths this pass takes out of the manifest. Their cache
+	// entries go when the manifest is written, not before: until then the
+	// bucket still has the entries they belong to.
+	var gone []string
 	if met < total {
 		if s.present == nil {
 			s.present = make(map[string]struct{}, len(items))
@@ -710,14 +713,10 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 			}
 			touch(p)
 			delete(remote.Files, p)
-			if _, ok := s.cache[p]; ok {
-				delete(s.cache, p)
-				s.cacheDirty = true
-				s.devinDirty = s.devinDirty || isDevinRel(p)
-			}
-			deleted++
+			gone = append(gone, p)
 		}
 	}
+	deleted := len(gone)
 	if !bbChanged && changedFiles == 0 && deleted == 0 {
 		// Everything read this pass matches what the bucket already has.
 		s.commitStaged()
@@ -768,6 +767,13 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 	published = true
 	if bbChanged {
 		s.bbRecipe, s.bbFP, s.bbFast = bbNext.recipe, bbNext.fp, bbNext.fast
+	}
+	for _, p := range gone {
+		if _, ok := s.cache[p]; ok {
+			delete(s.cache, p)
+			s.cacheDirty = true
+			s.devinDirty = s.devinDirty || isDevinRel(p)
+		}
 	}
 	s.commitStaged()
 	s.pending = unsettled // the chains noted above are held now

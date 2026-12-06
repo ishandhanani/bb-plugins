@@ -256,6 +256,8 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 			w := seedBBDB(t, homeA)
 			file := filepath.Join(homeA, ".bb", "f.txt")
 			mustWrite(t, file, "v1")
+			gone := filepath.Join(homeA, ".bb", "gone.txt")
+			mustWrite(t, gone, "deleted before pass 2")
 
 			syA := newSyncer(homeA, t.TempDir(), b, slog.Default())
 			m, etag := &Manifest{Files: map[string]Entry{}}, ""
@@ -268,6 +270,9 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 				t.Fatal(err)
 			}
 			mustWrite(t, file, "v2 is longer")
+			if err := os.Remove(gone); err != nil {
+				t.Fatal(err)
+			}
 			ms.onPut = func(key string) (int, bool) {
 				if tc.pack && strings.HasPrefix(key, "bbd/packs/") {
 					return http.StatusForbidden, false
@@ -284,6 +289,14 @@ func TestUploadFailedPutPublishesNothing(t *testing.T) {
 			ms.onPut = nil
 			if got := m.Files[".bb/f.txt"]; !reflect.DeepEqual(got, before) {
 				t.Fatalf("the file table kept an entry of the failed pass: %+v", got)
+			}
+			// A deletion is not published either: the table has the entry
+			// again, and the cache still has what it knows of it.
+			if _, ok := m.Files[".bb/gone.txt"]; !ok {
+				t.Fatal("the file table lost an entry whose deletion was not published")
+			}
+			if _, ok := syA.cache[".bb/gone.txt"]; !ok {
+				t.Fatal("the cache lost an entry whose deletion was not published")
 			}
 
 			// Pass 3 dirties other blocks; the pass-2 block is now clean.
