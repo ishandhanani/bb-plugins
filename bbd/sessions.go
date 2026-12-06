@@ -198,8 +198,6 @@ func set(xs []string) map[string]bool {
 	return m
 }
 
-// --- Devin ---------------------------------------------------------------
-//
 // Devin keeps every session in one SQLite file, so whole-file sync would
 // clobber the other box's own sessions. We move rows instead as a chain of
 // JSON-lines segments: an initial "full" snapshot followed by small "delta"

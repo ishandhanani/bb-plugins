@@ -92,8 +92,6 @@ func (d *Daemon) putLease(ctx context.Context, l *Lease, etag string, create boo
 	return d.b.Put(ctx, leaseKey, bytes.NewReader(j), int64(len(j)), etag, create)
 }
 
-// --- owner duties --------------------------------------------------------
-
 // ownVersion is the bb-app version this box runs. The owner writes it into
 // the lease so `take` compares against what migrated bb.db last, not against
 // what ran when the tenure began. It is re-read once per UploadEvery (always
@@ -574,8 +572,6 @@ func (d *Daemon) Run(ctx context.Context) {
 		}
 	}
 }
-
-// --- take / init ----------------------------------------------------------
 
 // lockTake lets one `bbd take` run on a box at a time. A second one would
 // read the lease the first has asked for or been given, and on its way out

@@ -380,8 +380,6 @@ func (s *Syncer) flushCache() {
 	}
 }
 
-// --- what is in ~/.bb ----------------------------------------------------
-
 // bbSkip says which parts of ~/.bb never sync via plain file mirroring:
 // bb.db (synced as 64 KB blocks), per-box runtime state, and SQLite sidecars.
 func bbSkip(rel string) bool {
@@ -522,8 +520,6 @@ func (s *Syncer) collect() ([]item, []string, error) {
 	return append(items, sess...), missing, nil
 }
 
-// --- reading items -------------------------------------------------------
-
 func hashFile(path string) (string, int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -537,8 +533,6 @@ func hashFile(path string) (string, int64, error) {
 	}
 	return hex.EncodeToString(h.Sum(nil)), n, nil
 }
-
-// --- the upload pass -----------------------------------------------------
 
 // sessionKeep keeps remote session copies whose id we could not find here.
 func sessionKeep(missing []string) func(string) bool {
@@ -1120,8 +1114,6 @@ func prefixSegMatch(segs []BlobRef, applied []string) int {
 	}
 	return len(applied)
 }
-
-// --- restore -------------------------------------------------------------
 
 // errPartialRestore is ApplyFiles's error when everything was fetched but
 // some items could not be put in place. Each one is logged. Any other error
