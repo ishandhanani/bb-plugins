@@ -150,7 +150,7 @@ func main() {
 	d := newDaemon(cfg, newBucket(cfg, cr), log)
 	switch cmd {
 	case "run":
-		err = d.Run(ctx)
+		d.Run(ctx)
 	case "take":
 		err = d.Take(ctx, force)
 	case "status":

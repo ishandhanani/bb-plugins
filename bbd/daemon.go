@@ -556,7 +556,7 @@ func epochOf(l *Lease) int64 {
 	return l.Epoch
 }
 
-func (d *Daemon) Run(ctx context.Context) error {
+func (d *Daemon) Run(ctx context.Context) {
 	d.log.Info("bbd running", "host", d.cfg.Host, "home", d.cfg.Home)
 	// A bbd that was killed mid-pass leaves its pack temp files behind,
 	// and a pack temp can be gigabytes. Nothing else of ours is
@@ -575,7 +575,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 				d.log.Info("shutting down")
 				d.sy.flushCache()
 				// Leave bb alone: restarting bbd must not take bb down.
-				return nil
+				return
 			case <-time.After(step):
 			}
 			if statFP(statePath) != before {

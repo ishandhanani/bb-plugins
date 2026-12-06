@@ -436,9 +436,7 @@ func TestRunClearsLeftoverTempFiles(t *testing.T) {
 	mustWrite(t, left, "left by a killed pass")
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := a.Run(ctx); err != nil {
-		t.Fatal(err)
-	}
+	a.Run(ctx)
 	if _, err := os.Stat(left); !os.IsNotExist(err) {
 		t.Fatalf("%s survived a restart (%v)", left, err)
 	}
