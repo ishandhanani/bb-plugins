@@ -1731,3 +1731,116 @@ func TestFenceThatFiresBeforeTheStartLands(t *testing.T) {
 		t.Fatal("bb-app stayed stopped after the lease was renewed again")
 	}
 }
+
+// A renewal beside a long step starts bb-app again only when the fence has
+// stopped it, when that renewal is still fresh, and when the fence's stop
+// has returned. Each of the three could be taken out of heartbeat or
+// fenceNow with every other test passing.
+func TestHeartbeatStartsOnlyWhatTheFenceStopped(t *testing.T) {
+	ctx := context.Background()
+	owner := func(t *testing.T) (*Daemon, *door, func() int) {
+		_, ms := newTestBucket(t)
+		b, dr := newDoor(t, ms)
+		a := newTestBox(t, b, "a")
+		a.cfg.Stale = 600 * time.Millisecond
+		initOwner(t, a)
+		a.tick(ctx)
+		if !a.cfg.bbActive() {
+			t.Fatal("the owner did not start bb-app")
+		}
+		return a, dr, func() int {
+			f, _ := os.ReadFile(filepath.Join(a.cfg.Home, "bb.starts"))
+			return strings.Count(string(f), "\n")
+		}
+	}
+
+	// The answer to the renewal comes after the fence of that renewal
+	// should have fired. bb-app is not started on it, not even to be
+	// stopped again by ensureBB.
+	t.Run("the renewal was answered too late", func(t *testing.T) {
+		a, dr, starts := owner(t)
+		if err := a.cfg.stopBB(); err != nil {
+			t.Fatal(err)
+		}
+		a.fenced.Store(true) // as the fence leaves it
+		late := func(r *http.Request) {
+			if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, leaseKey) {
+				time.Sleep(a.cfg.Stale/2 + a.cfg.Stale/6)
+			}
+		}
+		dr.after.Store(&late)
+		before := starts()
+		if err := a.heartbeat(ctx); err != nil {
+			t.Fatal(err)
+		}
+		dr.after.Store(nil)
+		if a.cfg.bbActive() || starts() != before {
+			t.Fatalf("bb-app was started %d times on a renewal that was answered after its fence", starts()-before)
+		}
+	})
+
+	// bb-app is down and the fence did not do it: someone stopped it by
+	// hand during a pass. The renewals beside the pass do not ask systemctl
+	// about it; the next tick starts it, as it always has.
+	t.Run("bb-app is down for another reason", func(t *testing.T) {
+		a, _, starts := owner(t)
+		if err := a.cfg.stopBB(); err != nil {
+			t.Fatal(err)
+		}
+		before := starts()
+		if err := a.heartbeat(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if a.cfg.bbActive() || starts() != before {
+			t.Fatal("a renewal beside a step started a bb-app the fence had not stopped")
+		}
+		a.tick(ctx)
+		if !a.cfg.bbActive() {
+			t.Fatal("the tick did not start bb-app")
+		}
+	})
+
+	// The fence's stop takes a while, and bb-app is up until it ends. A
+	// renewal the bucket takes meanwhile finds bb-app running and has
+	// nothing to start. The mark has to be there after the stop, for the
+	// renewal after it: set before the stop, the first renewal cleared it.
+	t.Run("the fence's stop is still running", func(t *testing.T) {
+		a, dr, _ := owner(t)
+		home := a.cfg.Home
+		hook := filepath.Join(home, "on-stop")
+		mustWrite(t, hook, fmt.Sprintf("#!/bin/sh\necho active >%[1]s/bb.state\ntouch %[1]s/stopping\nsleep 0.4\necho inactive >%[1]s/bb.state\ntouch %[1]s/stopped\n", home))
+		if err := os.Chmod(hook, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		waitFor := func(name string) {
+			t.Helper()
+			for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+				if _, err := os.Stat(filepath.Join(home, name)); err == nil {
+					return
+				}
+				if time.Now().After(deadline) {
+					t.Fatalf("%s never appeared", name)
+				}
+			}
+		}
+		dr.down.Store(true)
+		stepEnd, stepDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stepDone)
+			a.keepLease(ctx, func(context.Context) error { <-stepEnd; return nil })
+		}()
+		waitFor("stopping") // the fence has fired
+		dr.down.Store(false)
+		waitFor("stopped")
+		os.Remove(hook)
+		for deadline := time.Now().Add(3 * time.Second); !a.cfg.bbActive() && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		back := a.cfg.bbActive()
+		close(stepEnd)
+		<-stepDone
+		if !back {
+			t.Fatal("bb-app stayed stopped after the fence's stop, though the lease was being renewed again")
+		}
+	})
+}
