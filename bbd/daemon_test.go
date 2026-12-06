@@ -1103,7 +1103,7 @@ func TestNoPruneAfterFailedCompaction(t *testing.T) {
 	}
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
-	for p := range collectLivePacks(stored, nil) {
+	for p := range collectLivePacks(stored) {
 		if _, ok := ms.objs["bbd/"+p]; !ok {
 			t.Errorf("%s is named by the bucket's manifest and was pruned", p)
 		}

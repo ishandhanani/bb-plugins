@@ -744,7 +744,7 @@ func (s *Syncer) Upload(ctx context.Context, remote *Manifest, etag *string, epo
 		FileChunks: fileChunks,
 		Files:      remote.Files,
 	}
-	live := collectLivePacks(m, nil)
+	live := collectLivePacks(m)
 	m.PackSizes = make(map[string]int64, len(remote.PackSizes)+1)
 	for p, sz := range remote.PackSizes {
 		if live[p] {

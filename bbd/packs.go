@@ -469,16 +469,15 @@ func fetchFrames(ctx context.Context, b *Bucket, refs []BlobRef, workers int, on
 	return firstErr
 }
 
-// directLivePacks returns the sorted pack keys referenced by m's bb.db and
-// files/sessions.
-func directLivePacks(m *Manifest) []string {
-	if m == nil {
-		return nil
-	}
-	seen := map[string]bool{}
+// collectLivePacks returns every pack key m references: through bb.db, the
+// file-table chunks, and the files and sessions. A pack that only an earlier
+// manifest named is not among them: manifest.json is replaced in place, so
+// nothing can read such a pack again.
+func collectLivePacks(m *Manifest) map[string]bool {
+	live := map[string]bool{}
 	add := func(p string) {
 		if p != "" {
-			seen[p] = true
+			live[p] = true
 		}
 	}
 	if m.BBDB != nil {
@@ -498,30 +497,6 @@ func directLivePacks(m *Manifest) []string {
 		}
 		for _, seg := range e.Segments {
 			add(seg.Pack)
-		}
-	}
-	out := make([]string, 0, len(seen))
-	for p := range seen {
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out
-}
-
-// collectLivePacks returns every pack key referenced by m. A pack that only
-// an earlier manifest named is not among them: manifest.json is replaced in
-// place, so nothing can read such a pack again.
-func collectLivePacks(m *Manifest, extra []string) map[string]bool {
-	live := map[string]bool{}
-	if m == nil {
-		return live
-	}
-	for _, p := range directLivePacks(m) {
-		live[p] = true
-	}
-	for _, p := range extra {
-		if p != "" {
-			live[p] = true
 		}
 	}
 	return live
@@ -571,7 +546,7 @@ func prunePacks(ctx context.Context, b *Bucket, m *Manifest, epoch int64, minAge
 	if err != nil {
 		return 0, err
 	}
-	live := collectLivePacks(m, nil)
+	live := collectLivePacks(m)
 	cutoff := time.Now().Add(-minAge)
 	deleted := 0
 	for _, o := range objs {
@@ -811,7 +786,7 @@ func (s *Syncer) compactPacks(ctx context.Context, m *Manifest, etag *string, ep
 	next.PackSeq = seq
 	next.UploadedAt = time.Now().UTC()
 	next.PackSizes = make(map[string]int64, len(m.PackSizes)+1)
-	live := collectLivePacks(&next, nil)
+	live := collectLivePacks(&next)
 	for p, sz := range m.PackSizes {
 		if live[p] {
 			next.PackSizes[p] = sz
