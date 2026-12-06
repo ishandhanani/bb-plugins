@@ -959,10 +959,6 @@ func (s *Syncer) packItem(it item, old Entry, hasOld bool, ce cacheEnt, pw *Pack
 // of its own. A block the bucket already has costs its hash and nothing
 // more, so a pass uploads the blocks a write touched. The blocks are the
 // entry's segments, in file order.
-//
-// It replaces an online backup into a temp file that was then compressed
-// and uploaded whole: for a 16 MB database with one row changed, a 16 MB
-// disk write and 10 MB of upload on every pass in which the plugin wrote.
 func (s *Syncer) packSQLite(it item, old Entry, hasOld bool, pw *PackWriter) (Entry, bool, error) {
 	var segs []BlobRef
 	pw.Hold() // the scan runs inside a read transaction; see syncBBDB
@@ -1487,8 +1483,8 @@ func (s *Syncer) ApplyFiles(ctx context.Context, m *Manifest) error {
 }
 
 // restoreSQLite puts a plugin's database in place from the blocks its entry
-// names. Held whole until its last block had arrived, a database took its
-// size in memory, and one changed row fetched all of it again.
+// names, the way bb.db is restored (restoreBlocks): only the blocks that
+// differ from the file here are fetched, and each is written as it arrives.
 func (s *Syncer) restoreSQLite(ctx context.Context, pl restorePlan) error {
 	e := pl.e
 	if err := os.MkdirAll(filepath.Dir(pl.abs), 0o755); err != nil {
