@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -40,6 +41,12 @@ type Daemon struct {
 	// armFence.
 	renewedAt time.Time
 	fence     *time.Timer
+	// fenced says the fence has stopped bb-app and nothing has started it
+	// again yet; see ensureBB.
+	fenced atomic.Bool
+	// releasing is set for as long as release runs. It stopped bb-app as
+	// its first step, and the renewals beside its steps start nothing.
+	releasing bool
 
 	manifest *Manifest
 	metag    string
@@ -132,8 +139,9 @@ func (d *Daemon) renew(ctx context.Context) error {
 // renewal for cfg.Stale. An owner that is cut off from the bucket cannot
 // learn of it, and bb-app would run on both boxes. So it must be down here
 // before that, and the second half of cfg.Stale is for the stop to finish.
-// The tick that renews the lease again starts bb-app again; if the lease was
-// taken meanwhile, that tick finds it lost.
+// The renewal the bucket takes again starts bb-app again, from a tick or
+// beside a long step (ensureBB); if the lease was taken meanwhile, the read
+// before that renewal finds it lost.
 //
 // It is a timer and not a check where a lease read or renewal fails: a read
 // that hangs returns after leaseTimeout and the next one comes cfg.Renew
@@ -169,6 +177,22 @@ func (d *Daemon) fenceNow() {
 	if err := d.cfg.stopBB(); err != nil {
 		d.log.Error("stop bb", "err", err)
 	}
+	// After the stop, so that a renewal which comes in while bb-app is
+	// still going down does not find it running and leave it at that.
+	d.fenced.Store(true)
+}
+
+// ensureBB starts bb-app if it is not running. The caller has just renewed a
+// lease that is this box's and is not being released.
+func (d *Daemon) ensureBB(why string) {
+	if !d.cfg.bbActive() {
+		d.log.Info(why, "epoch", d.lease.Epoch)
+		if err := d.cfg.startBB(); err != nil {
+			d.log.Error("start bb", "err", err)
+			return
+		}
+	}
+	d.fenced.Store(false)
 }
 
 // heartbeat is one renewal while a long step runs. It re-reads the lease and
@@ -181,12 +205,27 @@ func (d *Daemon) heartbeat(ctx context.Context) error {
 	if err != nil {
 		return nil // a blip; keep going (the fence timer is counting)
 	}
-	if a := decide(l, d.cfg.Host, loadLocal(d.cfg.State)); a != actOwn && a != actRelease {
+	a := decide(l, d.cfg.Host, loadLocal(d.cfg.State))
+	if a != actOwn && a != actRelease {
 		return fmt.Errorf("%w (%s)", errStop, a)
 	}
 	d.lease, d.etag = l, etag
-	if err := d.renew(ctx); err != nil && !errors.Is(err, errPrecondition) && ctx.Err() == nil {
-		d.log.Warn("renew", "err", err)
+	if err := d.renew(ctx); err != nil {
+		if !errors.Is(err, errPrecondition) && ctx.Err() == nil {
+			d.log.Warn("renew", "err", err)
+		}
+		return nil
+	}
+	// The fence fired while this step ran, and the bucket has taken a
+	// renewal again. bb-app comes back now: the step can be a first pass
+	// of gigabytes, and the next tick is at its end. The conditions are
+	// the tick's: nobody has asked for the lease, and the renewal was not
+	// answered too late to count. And the step is not one of a release.
+	// The lease as just read does not say that: the box that asked can
+	// withdraw during the final pass and ask again before it ends, and the
+	// release then goes through, with bb-app started in between.
+	if a == actOwn && !d.releasing && d.fenced.Load() && time.Since(d.renewedAt) < d.cfg.Stale/2 {
+		d.ensureBB("lease renewed; starting bb-app again")
 	}
 	return nil
 }
@@ -312,6 +351,10 @@ func (d *Daemon) maintainPacks(ctx context.Context) {
 func (d *Daemon) release(ctx context.Context) error {
 	to := d.lease.TakeoverBy
 	d.log.Info("takeover requested", "by", to)
+	// Set before the first renewal beside a step of ours, and cleared when
+	// the last one has ended; see heartbeat.
+	d.releasing = true
+	defer func() { d.releasing = false }()
 	// Stopping bb-app can take as long as the unit's stop timeout.
 	if err := d.keepLease(ctx, func(context.Context) error { return d.cfg.stopBB() }); err != nil {
 		return err
@@ -481,12 +524,7 @@ func (d *Daemon) tick(ctx context.Context) time.Duration {
 	}
 	// Only under a lease just renewed: the fence may have stopped bb-app,
 	// and the lease may have been taken since.
-	if !d.cfg.bbActive() {
-		d.log.Info("owner; starting bb-app", "epoch", l.Epoch)
-		if err := d.cfg.startBB(); err != nil {
-			d.log.Error("start bb", "err", err)
-		}
-	}
+	d.ensureBB("owner; starting bb-app")
 	if time.Since(d.lastPass) >= d.cfg.UploadEvery {
 		if err := d.uploadPass(ctx); err != nil {
 			d.log.Warn("upload pass", "err", err)

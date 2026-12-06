@@ -1350,6 +1350,48 @@ func TestOwnerStopsBBWhileItCannotRenew(t *testing.T) {
 		dr.before.Store(nil)
 		close(release)
 		<-done
+		if !a.cfg.bbActive() {
+			t.Fatal("bb-app stayed stopped after the read came back and the lease was renewed")
+		}
+
+		// The fence fires inside one long step, and the bucket comes back
+		// before the step ends. bb-app comes back with the next renewal
+		// the bucket takes and does not wait for the step, which can be a
+		// first pass of gigabytes.
+		dr.down.Store(true)
+		stepEnd, stepDone := make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(stepDone)
+			a.keepLease(ctx, func(context.Context) error { <-stepEnd; return nil })
+		}()
+		time.Sleep(half + half/3)
+		if a.cfg.bbActive() {
+			t.Fatal("bb-app still runs inside a step that went half of BBD_STALE without a renewal")
+		}
+		dr.down.Store(false)
+		for deadline := time.Now().Add(3 * time.Second); !a.cfg.bbActive() && time.Now().Before(deadline); {
+			time.Sleep(10 * time.Millisecond)
+		}
+		back := a.cfg.bbActive()
+		close(stepEnd)
+		<-stepDone
+		if !back {
+			t.Fatal("bb-app stayed stopped until the step ended, though the lease had been renewed again")
+		}
+
+		// Not while the lease is being released: the release stops bb-app
+		// itself, and the renewals beside its final pass leave it stopped.
+		if err := a.cfg.stopBB(); err != nil {
+			t.Fatal(err)
+		}
+		a.fenced.Store(true)
+		mutateLease(t, a, func(l *Lease) { l.TakeoverBy = "b" })
+		if err := a.heartbeat(ctx); err != nil {
+			t.Fatal(err)
+		}
+		if a.cfg.bbActive() {
+			t.Fatal("a renewal started bb-app while the lease was being released")
+		}
 	})
 
 	// bbd was down for longer than half of BBD_STALE, or take's restores
@@ -1562,5 +1604,55 @@ func TestWithdrawReportsWhatItCouldNotUndo(t *testing.T) {
 	}
 	if l, _, _ := a.getLease(context.Background()); l.State != stateHeld || l.ReturnedBy != "b" {
 		t.Fatalf("lease after the undo: %+v", l)
+	}
+}
+
+// The renewals beside a long step start bb-app again when the fence has
+// stopped it. Not inside a release: it stopped bb-app as its first step. The
+// lease alone does not tell a release apart, because the box that asked can
+// withdraw during the final pass and ask again before that pass ends. The
+// release then goes through, and bb-app had been started in between: it ran
+// on the old owner under a lease released to the other box.
+func TestRenewalInsideAReleaseStartsNothing(t *testing.T) {
+	b, ms := newTestBucket(t)
+	ctx := context.Background()
+	a := newTestBox(t, b, "a")
+	initOwner(t, a)
+	a.tick(ctx)
+	// The fence fired while the owner was cut off: bb-app is down, and
+	// marked as stopped by the fence.
+	if err := a.cfg.stopBB(); err != nil {
+		t.Fatal(err)
+	}
+	a.fenced.Store(true)
+
+	mustWrite(t, filepath.Join(a.cfg.Home, ".bb", "late.txt"), "for the final pass to send")
+	ask := func(by string) { mutateLease(t, a, func(l *Lease) { l.TakeoverBy = by }) }
+	ask("b")
+	once := false
+	ms.onPut = func(key string) (int, bool) {
+		if strings.HasPrefix(key, "bbd/packs/") && !once {
+			once = true
+			ask("")                      // b gives up while the final pass is sending
+			time.Sleep(10 * a.cfg.Renew) // several renewals read a lease nobody asks for
+			ask("b")                     // and asks again before the pass ends
+			time.Sleep(10 * a.cfg.Renew)
+		}
+		return 0, true
+	}
+	a.tick(ctx) // the release
+	ms.onPut = nil
+	if !once {
+		t.Fatal("the final pass sent no pack; the request was never withdrawn inside it")
+	}
+	l, _, err := a.getLease(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if l.State != stateReleased || l.ReleasedTo != "b" {
+		t.Fatalf("lease is %s to %q, want it released to b", l.State, l.ReleasedTo)
+	}
+	if a.cfg.bbActive() {
+		t.Fatal("bb-app runs on the old owner, and the lease is released to the other box")
 	}
 }
