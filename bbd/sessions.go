@@ -258,8 +258,14 @@ type devinTable struct {
 
 // tracked says t's rows are compared by content from one segment to the
 // next: tool-call state and the other small tables Devin rewrites in place.
+// The primary key has to say which session a row is of: a delta names a row
+// that is gone by that key alone, and the box that imports it deletes only
+// rows of the session the segment is for. A table keyed by something else
+// is not tracked. It has no watermark either, and a segment can be a delta
+// only when every table has one: while the database has such a table, every
+// session is sent in full each time, with or without rows in that table.
 func (t devinTable) tracked() bool {
-	return !t.rowidPK && t.name != "sessions" && len(t.pk) > 0
+	return !t.rowidPK && t.name != "sessions" && slices.Contains(t.pk, t.key)
 }
 
 // devinRowKey names a row of a tracked table by its primary key values, and

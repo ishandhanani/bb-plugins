@@ -648,6 +648,69 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 	}
 }
 
+// A delta names a row that is gone by its primary key, and the importing box
+// checks the session in that key. A table whose key does not carry the
+// session cannot be sent that way: the delta's deletion was refused on the
+// other box. Such a table is not compared row by row; with it in the
+// database, sessions go out in full.
+func TestDevinTableKeyedWithoutItsSession(t *testing.T) {
+	mk := func() *Syncer {
+		home := t.TempDir()
+		p := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		db, err := openSQLite(p, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		for _, q := range []string{
+			`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`,
+			`CREATE TABLE notes (call_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, j TEXT)`,
+		} {
+			if _, err := db.Exec(q); err != nil {
+				t.Fatal(q, err)
+			}
+		}
+		return &Syncer{home: home, log: slog.Default()}
+	}
+	exec := func(s *Syncer, q string) {
+		t.Helper()
+		db, _ := openSQLite(s.devinDB(), false)
+		defer db.Close()
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	a, b := mk(), mk()
+	exec(a, `INSERT INTO sessions VALUES ('s1','v1',1)`)
+	exec(a, `INSERT INTO notes VALUES ('c1','s1','one'), ('c2','s1','two')`)
+	var first bytes.Buffer
+	wm, _, err := a.exportDevinDelta("s1", nil, &first)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{first.Bytes()}); err != nil {
+		t.Fatal(err)
+	}
+
+	exec(a, `DELETE FROM notes WHERE call_id = 'c2'`)
+	exec(a, `UPDATE sessions SET last_activity_at = 2 WHERE id = 's1'`)
+	var second bytes.Buffer
+	_, mode, err := a.exportDevinDelta("s1", wm, &second)
+	if err != nil || mode != "full" {
+		t.Fatalf("segment after a row of notes went: mode=%s err=%v, want a full one", mode, err)
+	}
+	if _, err := b.importDevinSegments("s1", [][]byte{second.Bytes()}); err != nil {
+		t.Fatal("import of the segment after a row of notes went:", err)
+	}
+	db, _ := openSQLite(b.devinDB(), true)
+	defer db.Close()
+	var left string
+	if err := db.QueryRow(`SELECT group_concat(call_id) FROM notes WHERE session_id = 's1'`).Scan(&left); err != nil || left != "c1" {
+		t.Fatalf("notes on the other box: %q (%v), want c1 alone", left, err)
+	}
+}
+
 // Prune deletes the packs the manifest does not name, whichever tenure wrote
 // them: manifest.json is replaced in place, so a pack that only an earlier
 // manifest named can never be read again. It leaves the packs of a later
