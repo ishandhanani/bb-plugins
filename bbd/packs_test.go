@@ -478,8 +478,7 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 	if err != nil || mode != "full" {
 		t.Fatalf("full export: mode=%s err=%v", mode, err)
 	}
-	wmB, err := b.importDevinSegments("s1", [][]byte{fullBuf.Bytes()})
-	if err != nil {
+	if _, err := b.importDevinSegments("s1", [][]byte{fullBuf.Bytes()}); err != nil {
 		t.Fatal(err)
 	}
 	origRowID := queryInt(b, `SELECT row_id FROM message_nodes WHERE session_id='s1' AND node_id=1`)
@@ -542,7 +541,7 @@ func TestDevinIncrementalDeltaAndDeletionFallback(t *testing.T) {
 	if strings.Contains(d3.String(), "kept as it is") || !strings.Contains(d3.String(), "redone") || !strings.Contains(d3.String(), `"d":{`) {
 		t.Fatalf("delta must hold the rewritten row and the deletion only: %s", d3.String())
 	}
-	wmB, err = b.importDevinSegments("s1", [][]byte{d3.Bytes()})
+	wmB, err := b.importDevinSegments("s1", [][]byte{d3.Bytes()})
 	if err != nil {
 		t.Fatal(err)
 	}
