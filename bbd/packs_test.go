@@ -711,6 +711,47 @@ func TestDevinTableKeyedWithoutItsSession(t *testing.T) {
 	}
 }
 
+// Such a table makes every export a full one, which nothing else in the log
+// explains: the pass that first sees it says so once, by name, and says
+// nothing of the tables it can send as deltas.
+func TestDevinTableKeyedWithoutItsSessionIsWarnedAboutOnce(t *testing.T) {
+	home := t.TempDir()
+	p := filepath.Join(home, ".local/share/devin/cli/sessions.db")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	db, err := openSQLite(p, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`CREATE TABLE sessions (id TEXT PRIMARY KEY, title TEXT, last_activity_at INTEGER)`,
+		`CREATE TABLE message_nodes (id INTEGER PRIMARY KEY, session_id TEXT NOT NULL, j TEXT)`,
+		`CREATE TABLE tool_calls (session_id TEXT NOT NULL, call_id TEXT NOT NULL, j TEXT, PRIMARY KEY (session_id, call_id))`,
+		`CREATE TABLE notes (call_id TEXT PRIMARY KEY, session_id TEXT NOT NULL, j TEXT)`,
+		`INSERT INTO sessions VALUES ('s1','v1',1)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(q, err)
+		}
+	}
+	var logged bytes.Buffer
+	s := &Syncer{home: home, log: slog.New(slog.NewTextHandler(&logged, &slog.HandlerOptions{Level: slog.LevelWarn}))}
+	// The probe keeps its last answer while neither the database nor the
+	// list of sessions has changed, so each of these is a list it has not
+	// seen and reads the tables again.
+	for _, ids := range [][]string{{"s1"}, {"s1", "s2"}, {"s1", "s3"}} {
+		if items, err := s.devinItems(ids, map[string]bool{}); err != nil || len(items) != 1 {
+			t.Fatalf("probe of %v: %d items, err %v", ids, len(items), err)
+		}
+	}
+	if n := strings.Count(logged.String(), "table=notes"); n != 1 {
+		t.Fatalf("three probes warned %d times about notes, want once:\n%s", n, logged.String())
+	}
+	if n := strings.Count(logged.String(), "level=WARN"); n != 1 {
+		t.Fatalf("%d warnings, want the one about notes:\n%s", n, logged.String())
+	}
+}
+
 // Prune deletes the packs the manifest does not name, whichever tenure wrote
 // them: manifest.json is replaced in place, so a pack that only an earlier
 // manifest named can never be read again. It leaves the packs of a later

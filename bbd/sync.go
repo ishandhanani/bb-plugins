@@ -270,6 +270,10 @@ type Syncer struct {
 	devinKey  string
 	devinSeen []item
 
+	// devinFull is the Devin tables a pass has warned it cannot send as
+	// deltas (devinTable.tracked).
+	devinFull map[string]bool
+
 	// packSeq is the highest pack sequence this process has handed out;
 	// see packNamer. packTag is this syncer's part of every pack key it
 	// writes; see taggedPackKey.

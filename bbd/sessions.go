@@ -436,6 +436,19 @@ func (s *Syncer) devinItems(ids []string, found map[string]bool) ([]item, error)
 	if err != nil {
 		return nil, err
 	}
+	for _, t := range tabs {
+		// Said once for a table: it costs a full segment of every session
+		// each time one changes, and nothing else in the log says why the
+		// uploads grew.
+		if t.rowidPK || t.name == "sessions" || t.tracked() || s.devinFull[t.name] {
+			continue
+		}
+		if s.devinFull == nil {
+			s.devinFull = map[string]bool{}
+		}
+		s.devinFull[t.name] = true
+		s.log.Warn("a devin table has no primary key that names its session: every devin session is sent in full while the database has it", "table", t.name)
+	}
 	var items []item
 	for _, id := range ids {
 		var n int
