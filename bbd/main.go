@@ -61,7 +61,7 @@ func loadConfig() *Config {
 	home = env("BBD_HOME", home)
 	host, _ := os.Hostname()
 	host, _, _ = strings.Cut(host, ".")
-	c := &Config{
+	return &Config{
 		Home:            home,
 		Host:            env("BBD_HOST", host),
 		State:           env("BBD_STATE_DIR", filepath.Join(home, ".local", "state", "bbd")),
@@ -82,7 +82,6 @@ func loadConfig() *Config {
 		TakeWait:        envDur("BBD_TAKE_WAIT", 2*time.Minute),
 		Stale:           envDur("BBD_STALE", 2*time.Minute),
 	}
-	return c
 }
 
 const usage = `usage: bbd <command>
