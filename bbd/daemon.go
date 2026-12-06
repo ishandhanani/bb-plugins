@@ -391,6 +391,10 @@ func (d *Daemon) release(ctx context.Context) error {
 		return err
 	}
 	d.owned = false
+	// The fence is for an owner. The next tick would disarm it, but only
+	// if it can read the lease; left armed, it fires on a box that has
+	// released, under a bb-app that a take here may have started since.
+	d.disarmFence()
 	d.manifest = nil
 	d.log.Info("released", "to", to, "epoch", nl.Epoch)
 	return nil

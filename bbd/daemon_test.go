@@ -1653,4 +1653,9 @@ func TestRenewalInsideAReleaseStartsNothing(t *testing.T) {
 	if a.cfg.bbActive() {
 		t.Fatal("bb-app runs on the old owner, and the lease is released to the other box")
 	}
+	// The fence went with the lease: it is not left to a later tick, which
+	// may not reach the bucket.
+	if a.fence != nil {
+		t.Fatal("the fence is still armed on a box that has released the lease")
+	}
 }
