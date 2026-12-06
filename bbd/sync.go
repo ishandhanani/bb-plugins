@@ -490,8 +490,17 @@ func (s *Syncer) walkPlain(root string, hint int, onErr func(rel string, err err
 		it := item{rel: rel, abs: p, size: fi.Size(), mtime: fi.ModTime().UnixNano(), mode: uint32(fi.Mode().Perm())}
 		switch {
 		case fi.Mode()&fs.ModeSymlink != 0:
-			it.kind = kindLink
-			it.link, _ = os.Readlink(p)
+			// A link that is gone or unreadable by now is an item that
+			// could not be read. With its error dropped it went up as a
+			// link to "", which no take can make.
+			link, err := os.Readlink(p)
+			if err != nil {
+				if onErr != nil {
+					onErr(rel, err)
+				}
+				return nil
+			}
+			it.kind, it.link = kindLink, link
 			it.fp = "link:" + it.link
 		case !fi.Mode().IsRegular():
 			return nil // sockets, fifos
