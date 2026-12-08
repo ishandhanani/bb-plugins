@@ -1,8 +1,7 @@
 {
   "personal": {
     "review": [
-      "deep-code-review",
-      "general-review"
+      "deep-code-review"
     ],
     "perf": [],
     "fix": [
