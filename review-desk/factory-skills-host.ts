@@ -97,8 +97,11 @@ export async function factorySkills(input: FactorySkillsInput): Promise<FactoryS
   const root = path.join(base, sha.slice(0, 12));
   const tree = (await git(input.repoPath, ["ls-tree", "-r", "--name-only", sha])).stdout.split("\n").filter((l) => l !== "");
   const agentsFiles = tree.filter((f) => f === "AGENTS.md" || f.endsWith("/AGENTS.md"));
-  const skillsDir = [".agents/skills", ".claude/skills"].find((d) => tree.some((f) => f.startsWith(`${d}/`)));
-  if (!existsSync(path.join(root, ".ready"))) {
+  // A repository may keep its skills in `skills/` and link `.agents/skills` to it; git lists a link as one file, so only a folder holding a SKILL.md counts.
+  const skillsDir = [".agents/skills", ".claude/skills", "skills"].find((d) => tree.some((f) => f.startsWith(`${d}/`) && f.endsWith("/SKILL.md")));
+  // An export made before its skills folder was found lacks that folder; extract it again.
+  const ready = () => existsSync(path.join(root, ".ready")) && (skillsDir === undefined || existsSync(path.join(root, skillsDir)));
+  if (!ready()) {
     // Two jobs may want the same new commit at once: each extracts into its own folder, and the first to finish becomes the export.
     mkdirSync(base, { recursive: true });
     const scratch = `${root}.tmp-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
@@ -108,7 +111,7 @@ export async function factorySkills(input: FactorySkillsInput): Promise<FactoryS
       await execFileAsync("bash", ["-c", 'set -o pipefail; git -C "$1" archive "$2" -- "${@:4}" | tar -x -C "$3"', "bash", input.repoPath, sha, scratch, ...paths], { maxBuffer: 64 * 1024 * 1024 });
     }
     writeFileSync(path.join(scratch, ".ready"), `${remote}/${branch} ${sha}\n`);
-    if (existsSync(path.join(root, ".ready"))) rmSync(scratch, { recursive: true, force: true });
+    if (ready()) rmSync(scratch, { recursive: true, force: true });
     else {
       rmSync(root, { recursive: true, force: true });
       try {
