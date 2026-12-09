@@ -644,7 +644,7 @@ function fixSubgraphNodes(opts: { prefix: string; background: boolean; column: B
           if (out.kind === "deslop" && needsFullLook({ ...ctx.pr, headSha: out.headAfter })) {
             mutations.push(m.setFlag("wantFull", true));
           }
-          if (out.kind !== "deslop" && isSettled(ctx.state, ctx.config)) {
+          if (out.kind !== "deslop" && (isSettled(ctx.state, ctx.config) || out.trigger === "threads")) {
             const runs = (ctx.state.counters[SETTLE_RUNS] ?? 0) + 1;
             return {
               to: "convergence_gate",
