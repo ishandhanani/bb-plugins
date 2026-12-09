@@ -219,10 +219,10 @@ describe("author_loop workflow", () => {
   it("pushes a checked fix without another AI round once review settled, and answers bots past the round cap", () => {
     const t = 2_500_000;
     const cfg = { ...CONFIG, botSettleMs: 0 };
-    const pushed = (kind: FixPublishOutput["kind"]): FixPublishOutput => ({ run: 7, kind, trigger: "threads", headBefore: "head_1111111", headAfter: "head_fix0001", moved: true, summary: "fixed", asks: 0, itemLines: [] });
+    const pushed = (kind: FixPublishOutput["kind"], trigger = "threads"): FixPublishOutput => ({ run: 7, kind, trigger, headBefore: "head_1111111", headAfter: "head_fix0001", moved: true, summary: "fixed", asks: 0, itemLines: [] });
     const prAfter = makePr({ headSha: "head_fix0001", postedRounds: 6, hasDeslopRun: true, fullRoundCount: 1, lastFullRoundHead: "head_fix0001", lastRound: { round: 6, headSha: "head_1111111", status: "posted", kind: "delta", highValue: 1 } });
-    const publishAt = (loops: number, wasReady: boolean, settleRuns = 0) => {
-      const s = createRunState(WORKFLOWS, "author_loop", prAfter, cfg, t, { entry: "fix_publish", params: { run: 7, kind: "fix", trigger: "threads" } });
+    const publishAt = (loops: number, wasReady: boolean, settleRuns = 0, trigger = "threads") => {
+      const s = createRunState(WORKFLOWS, "author_loop", prAfter, cfg, t, { entry: "fix_publish", params: { run: 7, kind: "fix", trigger } });
       s.state.counters.review_loop = loops;
       s.state.counters.settle_runs = settleRuns;
       s.state.flags.wasReady = wasReady;
@@ -244,12 +244,20 @@ describe("author_loop workflow", () => {
     assert.ok(!started(r2).includes("review"));
     assert.equal(r2.state.currentNode, "babysit");
 
-    // Before it settles, a fix still gets its round; a deslop always does.
-    const early = publishAt(2, false);
-    const r3 = dispatch(WORKFLOWS, early.state, { type: "node_completed", nodeRunId: early.run.id, output: pushed("fix") }, prAfter, cfg, t + 100);
+    // Post-convergence NIT/bot thread fix skips another AI round even when review_loop < maxRounds (e.g. after a fresh full round reset it).
+    const postFullNit = publishAt(1, false, 0, "threads");
+    const rNit = dispatch(WORKFLOWS, postFullNit.state, { type: "node_completed", nodeRunId: postFullNit.run.id, output: pushed("fix", "threads") }, prAfter, cfg, t + 100);
+    assert.ok(!started(rNit).includes("review"), `no AI round after post-convergence thread fix, started ${started(rNit)}`);
+    assert.equal(rNit.state.reviewedHead, "head_fix0001");
+    assert.equal(rNit.state.counters.settle_runs, 1);
+    assert.equal(rNit.state.currentNode, "babysit");
+
+    // Before it settles, a round fix still gets its round; a deslop always does.
+    const early = publishAt(2, false, 0, "round:2");
+    const r3 = dispatch(WORKFLOWS, early.state, { type: "node_completed", nodeRunId: early.run.id, output: pushed("fix", "round:2") }, prAfter, cfg, t + 100);
     assert.ok(started(r3).includes("review"));
-    const deslop = publishAt(6, false);
-    const r4 = dispatch(WORKFLOWS, deslop.state, { type: "node_completed", nodeRunId: deslop.run.id, output: pushed("deslop") }, prAfter, cfg, t + 100);
+    const deslop = publishAt(6, false, 0, "converged");
+    const r4 = dispatch(WORKFLOWS, deslop.state, { type: "node_completed", nodeRunId: deslop.run.id, output: pushed("deslop", "converged") }, prAfter, cfg, t + 100);
     assert.ok(started(r4).includes("review"));
 
     // Past the round cap, open bot threads go to the agent, not to you; a bot that answers every fix push stops it.
