@@ -783,7 +783,8 @@ function ciBabysitNodes(): Record<string, NodeDef> {
           detail = `${pr.baseRef} was already merged into this head once and CI still needs it: ${detail}`;
         }
 
-        const busy = (hasAnyFixRunning(state) || state.taken !== null) && (outcome === "merge_base" || outcome === "fix");
+        const fgRunning = Object.values(state.active).some((r) => !r.background);
+        const busy = (hasAnyFixRunning(state) || fgRunning || state.taken !== null) && (outcome === "merge_base" || outcome === "fix");
         const refs = fixedBy.map((n) => `#${n}`).join(", ");
         const note =
           outcome === "blocked"
@@ -1141,8 +1142,8 @@ export const authorLoopWorkflow: WorkflowDef = {
         return { to: "review_gate", force: ctx.params.force === true };
       }
     }
-    // 5. CI babysitting whenever in babysit, approved, or needs_you (when allowed to act).
-    if (pr.githubStage === "babysit" || state.currentNode === "babysit" || (state.currentNode === "needs_you" && pr.canAct)) {
+    // 5. CI babysitting whenever in babysit, approved, or needs_you (when allowed to act), and no foreground loop job is running.
+    if (!fgRunning && (pr.githubStage === "babysit" || state.currentNode === "babysit" || (state.currentNode === "needs_you" && pr.canAct))) {
       return ciTickDecision(ctx);
     }
     return null;

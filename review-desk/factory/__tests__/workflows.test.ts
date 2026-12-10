@@ -1517,4 +1517,40 @@ describe("in-loop conflict sync gate (author_loop)", () => {
     const t0 = createRunState(WORKFLOWS, "review_loop", teammate, NOW, t);
     assert.equal(started(t0.effects)[0].nodeId, "review");
   });
+
+  it("does not race background ci_sync against a foreground review/perf on an approved PR", () => {
+    const t = 8_500_000;
+    const approved = makePr({ githubStage: "babysit", conflicting: false });
+    const s0 = createRunState(WORKFLOWS, "author_loop", approved, NOW, t);
+    const rev = started(s0.effects)[0];
+    assert.equal(rev.nodeId, "review");
+
+    // PR becomes conflicting while perf is running: tick must not spawn background ci_sync.
+    const conflicting = { ...approved, conflicting: true };
+    const sPerf = dispatch(
+      WORKFLOWS,
+      s0.state,
+      { type: "node_completed", nodeRunId: rev.id, output: { round: 1, kind: "full", headSha: approved.headSha, baseSha: approved.baseSha, high: 3, newHigh: 3, perfNeeded: true, perfWhy: "hot path" } },
+      conflicting,
+      NOW,
+      t + 1000,
+    );
+    const perfRun = started(sPerf.effects)[0];
+    assert.equal(perfRun.nodeId, "perf");
+
+    const tick = dispatch(WORKFLOWS, sPerf.state, { type: "tick" }, conflicting, NOW, t + 2000);
+    assert.deepEqual(started(tick.effects), []);
+
+    // When perf finishes, after_review -> sync_gate cleanly runs foreground loop_sync (not needs_you).
+    const sAfter = dispatch(
+      WORKFLOWS,
+      tick.state,
+      { type: "node_completed", nodeRunId: perfRun.id, output: { round: 1, kind: "full", headSha: approved.headSha, totalHigh: 3, newHigh: 3 } },
+      conflicting,
+      NOW,
+      t + 3000,
+    );
+    assert.equal(started(sAfter.effects)[0]?.nodeId, "loop_sync");
+    assert.notEqual(sAfter.state.currentNode, "needs_you");
+  });
 });
