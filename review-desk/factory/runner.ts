@@ -1020,7 +1020,14 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
 
   // -- Takeover & Learn -------------------------------------------------------
 
-  async function takeOver(row: ReviewRow, by: "you" | "worktree", note: string): Promise<string> {
+  function isOwnThread(reviewId: string, threadId?: string): boolean {
+    return threadId !== undefined && threadId !== "" && q.threadByThreadId.get(threadId)?.review_id === reviewId;
+  }
+
+  async function takeOver(row: ReviewRow, by: "you" | "worktree", note: string, callerThreadId?: string): Promise<string> {
+    if (isOwnThread(row.id, callerThreadId)) {
+      return `Ignored: this thread is a Review Desk factory agent for ${prLabel(row)}; carry on without holding the PR.`;
+    }
     const prev = store.getState(row.id);
     if (prev === null) throw new Error(`${prLabel(row)} is not in the factory`);
     const already = prev.taken !== null;
@@ -1048,7 +1055,10 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       .join(" ");
   }
 
-  async function handBack(row: ReviewRow, why: string): Promise<string> {
+  async function handBack(row: ReviewRow, why: string, callerThreadId?: string): Promise<string> {
+    if (isOwnThread(row.id, callerThreadId)) {
+      return `Ignored: this thread is a Review Desk factory agent for ${prLabel(row)}; do not release the PR from inside a factory job.`;
+    }
     const prev = store.getState(row.id);
     if (prev === null || prev.taken === null) return `the factory already has ${prLabel(row)}`;
     const wt = await takeover.worktreeNow(row);
