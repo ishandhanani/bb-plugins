@@ -114,6 +114,7 @@ function setupFactory(rows: ReviewRow[], opts: { answers?: Record<string, unknow
     githubStage: () => "unreviewed",
     summarizeCard: () => ({ stage: "unreviewed", checks: { total: 0, passed: 0, failed: 0, pending: 0 }, failingChecks: [], factory: null }),
     publish: () => undefined,
+    syncReview: async () => undefined,
     primaryHostId: async () => "host_1",
     slackReply: async (_reviewId: string, message: { text: string }) => void pings.push(message.text),
     slackMe: () => null,
@@ -378,5 +379,45 @@ describe("the check executor", () => {
     await check.onAbort!(ctx, "a later stop");
     assert.equal(store.q.fixRun.get(row.id, 1)!.error, ERROR);
     db.close();
+  });
+});
+
+describe("factory hold and release", () => {
+  it("ignores hold and release invoked from one of the PR's own factory threads", async () => {
+    mock.timers.enable({ apis: ["setTimeout"] });
+    const row = { ...makeRow("rev_self_hold", "proj_1"), author: "me" };
+    const { db, factory } = setupFactory([row]);
+    try {
+      mock.timers.tick(0);
+      await settled(() => factory.isMine(row));
+      factory.start(row, true);
+      await settled(() => factory.getState(row.id)?.currentNode === "needs_you");
+
+      factory.store.q.upsertThread.run(row.id, "fixer", "thr_fixer_own", "provider_1", null, null, 0);
+
+      // The PR's own fixer thread running `bb review-desk hold` must not take over or stop the PR.
+      const ignoredHold = await factory.hold(row, "you", "you took it over", "thr_fixer_own");
+      assert.match(ignoredHold, /^Ignored: this thread is a Review Desk factory agent/);
+      assert.equal(factory.getState(row.id)?.taken, null);
+
+      // An external thread (user session) still holds normally.
+      const held = await factory.hold(row, "you", "you took it over", "thr_user_session");
+      assert.match(held, /The factory is off/);
+      assert.equal(factory.getState(row.id)?.taken?.by, "you");
+
+      // The PR's own fixer thread cannot release a user's hold either.
+      const ignoredRelease = await factory.release(row, "you handed it back", "thr_fixer_own");
+      assert.match(ignoredRelease, /^Ignored: this thread is a Review Desk factory agent/);
+      assert.equal(factory.getState(row.id)?.taken?.by, "you");
+
+      // The external thread can release it.
+      const released = await factory.release(row, "you handed it back", "thr_user_session");
+      assert.match(released, /The factory has/);
+      assert.equal(factory.getState(row.id)?.taken, null);
+    } finally {
+      factory.dispose();
+      mock.timers.reset();
+      db.close();
+    }
   });
 });

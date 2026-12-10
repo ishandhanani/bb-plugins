@@ -3794,7 +3794,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "simple", summary: "Queue Simple English rewrites of all the comments, redo them all, or request one comment by key", usage: "bb review-desk simple <reviewId> [--redo | --key <t:...|c:...|r:...>] [--json]" },
       { name: "slack", summary: "Post the PR to the Slack bridge's channel (the PR page's Post to Slack button), stop posting it, or show whether it is posted", usage: "bb review-desk slack <reviewId> [on|off|show] [--json]" },
     ],
-    async run(argv) {
+    async run(argv, ctx) {
       const json = argv.includes("--json");
       const redo = argv.includes("--redo");
       const rewrite = argv.includes("--rewrite");
@@ -3862,7 +3862,7 @@ export default async function plugin(bb: BbPluginApi) {
             if (matches.length === 0 && !ref.startsWith("/") && (ref.startsWith(".") || ref.includes("/")) && pr === null) return { exitCode: 1, stderr: `give an absolute path (for example "$(pwd)"), a PR number, or owner/repo#N; got ${ref}` };
             if (matches.length !== 1) return { exitCode: 1, stderr: matches.length === 0 ? `no open PR in the factory matches ${ref}` : `${ref} matches ${matches.length} PRs: ${matches.map((r) => prLabel(r)).join(", ")}` };
             const row = matches[0];
-            const note = command === "hold" ? await factory.hold(row, "you", "you took it over") : await factory.release(row, "you handed it back");
+            const note = command === "hold" ? await factory.hold(row, "you", "you took it over", ctx.threadId) : await factory.release(row, "you handed it back", ctx.threadId);
             return ok({ note, card: summarize(requireReview(row.id)) }, note);
           }
           case "move": {
@@ -3890,7 +3890,7 @@ export default async function plugin(bb: BbPluginApi) {
               return ok({ url }, `Posted the report of deslop run ${last.run}: ${url}`);
             }
             if (action === "hold" || action === "release") {
-              const note = action === "hold" ? await factory.hold(row, "you", "you took it over") : await factory.release(row, "you handed it back");
+              const note = action === "hold" ? await factory.hold(row, "you", "you took it over", ctx.threadId) : await factory.release(row, "you handed it back", ctx.threadId);
               return ok({ note, card: summarize(requireReview(row.id)) }, note);
             }
             if (action === "learn") {
