@@ -3788,7 +3788,7 @@ export default async function plugin(bb: BbPluginApi) {
       { name: "refresh", summary: "Sync every open PR with GitHub", usage: "bb review-desk refresh [--json]" },
       { name: "hold", summary: "Take a PR over: the factory stops and stays off it until you release it. Run it before you (or an agent of yours) start work on a PR's branch", usage: "bb review-desk hold <reviewId | owner/repo#N | PR URL | PR number | an absolute path inside the PR's worktree> [--json]" },
       { name: "release", summary: "Hand a PR back to the factory: it carries on from the head you left", usage: "bb review-desk release <reviewId | owner/repo#N | PR URL | PR number | an absolute path inside the PR's worktree> [--json]" },
-      { name: "factory", summary: "PR factory: start the next AI review round, take a PR out, show its rounds and findings, print the review prompt for a head (prompt), or match a merged PR's human comments against the AI findings (learn)", usage: "bb review-desk factory <start|stop|show|hold|release|ping|resolve|fix|deslop|report|learn|prompt> <reviewId> [--head <sha>] [--base <sha>] [--replay] [--skills-sha <sha>] [--description <file>] [--variant bare] [--omit procedures,personal,repo,agents,topic] [--force] [--json]" },
+      { name: "factory", summary: "PR factory: start the next AI review round, take a PR out, show its rounds and findings, print the review prompt for a head (prompt), or match a merged PR's human comments against the AI findings (learn)", usage: "bb review-desk factory <start|stop|show|hold|release|ping|resolve|fix|deslop|report|learn|prompt> <reviewId> [--head <sha>] [--base <sha>] [--replay] [--skills-sha <sha>] [--description <file>] [--variant bare] [--omit procedures,personal,repo,agents,topic,rule:<id>] [--force] [--json]" },
       { name: "ask", summary: "Send a message to the PR analyst", usage: "bb review-desk ask <reviewId> <text...> [--provider <id>]" },
       { name: "map", summary: "Write or print the PR's diffmap spec", usage: "bb review-desk map <reviewId> [--rewrite] [--json]" },
       { name: "simple", summary: "Queue Simple English rewrites of all the comments, redo them all, or request one comment by key", usage: "bb review-desk simple <reviewId> [--redo | --key <t:...|c:...|r:...>] [--json]" },
@@ -3901,7 +3901,16 @@ export default async function plugin(bb: BbPluginApi) {
               const head = flag("head") ?? row.head_sha;
               const base = flag("base") ?? row.base_sha;
               const variant = flag("variant") === "bare" ? "bare" : "full";
-              const omit = (flag("omit") ?? "").split(",").map((x) => x.trim()).filter((x) => x !== "");
+              const omitted = (flag("omit") ?? "").split(",").map((x) => x.trim()).filter((x) => x !== "");
+              const omit = omitted.filter((x) => !x.startsWith("rule:"));
+              // --omit rule:<id> leaves out one rule of prompts/rules.json, found by its anchor.
+              const omitRules: string[] = [];
+              for (const id of omitted.filter((x) => x.startsWith("rule:")).map((x) => x.slice(5))) {
+                const rules = JSON.parse(readFileSync(join(factoryFiles.dir, "prompts", "rules.json"), "utf8")) as { id: string; file: string; anchor: string }[];
+                const rule = rules.find((r) => r.id === id);
+                if (rule === undefined || rule.file !== "prompts/review.md") return { exitCode: 1, stderr: `no review rule "${id}" in prompts/rules.json` };
+                omitRules.push(rule.anchor);
+              }
               const files = await host.call("git_files", { worktree: row.worktree, baseSha: base, headSha: head }, hostOptions(row));
               const resolved = await factory.stageSkills(row, "review", files.files.map((f) => f.path), `${row.id}:prompt`, flag("skills-sha") ?? null);
               factory.telemetry.deleteSkills(`${row.id}:prompt`);
@@ -3919,9 +3928,9 @@ export default async function plugin(bb: BbPluginApi) {
               const prompt = reviewPrompt(factoryFiles, {
                 owner: row.owner, repo: row.repo, number: row.number, title: row.title, author: row.author, baseRef: row.base_ref, baseSha: base, headSha: head,
                 round: 1, kind: "full", prev: null, prior: [], threads: [], changedPaths: files.files.map((f) => f.path), skills: block, empirical: false,
-                variant, omit, ...(args.includes("--replay") || describe !== undefined ? { replay: { description } } : {}),
+                variant, omit, omitRules, ...(args.includes("--replay") || describe !== undefined ? { replay: { description } } : {}),
               });
-              return ok({ prompt, intro: reviewerIntro(row), version: factoryFiles.versions.review, variant, omit, skillsSha: resolved.found.sha, skills: kept.map((f) => ({ name: f.name, source: f.source, path: f.path, digest: f.digest })) }, prompt);
+              return ok({ prompt, intro: reviewerIntro(row), version: factoryFiles.versions.review, variant, omit: omitted, skillsSha: resolved.found.sha, skills: kept.map((f) => ({ name: f.name, source: f.source, path: f.path, digest: f.digest })) }, prompt);
             }
             if (action === "fix" || action === "deslop") {
               await factory.startManualFix(row, action);

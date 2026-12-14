@@ -247,6 +247,8 @@ export interface ReviewContext {
   replay?: { description: string | null };
   /** Parts left out, to measure what each one earns: "procedures" (the things to do outside the diff). */
   omit?: string[];
+  /** Single rules left out, each named by the first words of its line in the prompt (the anchor in prompts/rules.json). */
+  omitRules?: string[];
   /** bare: the smallest prompt that still names the task and the output, the baseline every other part is measured against. */
   variant?: "full" | "bare";
 }
@@ -267,6 +269,21 @@ export function reviewPrompt(files: FactoryFiles, c: ReviewContext): string {
   const vars = { round: c.round, baseSha: c.baseSha, headSha: c.headSha, baseRef: c.baseRef, prevBase: c.prev?.baseSha ?? "", prevHead: c.prev?.headSha ?? "", prior: priorLines(c.prior) };
   const scope = render(files, c.prev === null ? "review@scope-first" : c.kind === "delta" ? "review@scope-delta" : "review@scope-full", vars);
   if (c.variant === "bare") return render(files, "review@bare", { header, skills: c.skills, scope, output: REVIEW_OUTPUT });
+  return withoutRules(c.omitRules ?? [], renderReview(files, c, header, scope));
+}
+
+/** Drops each line that starts with one of the anchors. Throws when an anchor matches no line, so an ablation never silently measures the full prompt. */
+export function withoutRules(anchors: string[], prompt: string): string {
+  let lines = prompt.split("\n");
+  for (const anchor of anchors) {
+    const kept = lines.filter((line) => !line.trimStart().startsWith(anchor));
+    if (kept.length === lines.length) throw new Error(`no line of the review prompt starts with "${anchor}"`);
+    lines = kept;
+  }
+  return lines.join("\n");
+}
+
+function renderReview(files: FactoryFiles, c: ReviewContext, header: string, scope: string): string {
   return render(files, "review", {
     header,
     skills: c.skills,
