@@ -1,14 +1,14 @@
 {
   "personal": {
     "review": [
-      "deep-code-review"
+      "code-review"
     ],
     "perf": [],
     "fix": [
       "gh-comment-ledger"
     ],
     "check": [
-      "deep-code-review"
+      "code-review"
     ],
     "babysit": [
       "pr-babysitter"
