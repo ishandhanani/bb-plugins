@@ -74,15 +74,27 @@ export function createLearnRunner(opts: {
       deps.bb.log.warn(`comment commits of ${prLabel(row)}: ${deps.errorMessage(cause)}`);
     }
 
-    const shown = new Map<string, Promise<string | null>>();
-    const fileAt = (sha: string, path: string): Promise<string | null> => {
+    const commits = new Map<string, Promise<boolean>>();
+    const hasCommit = (sha: string): Promise<boolean> => {
+      let hit = commits.get(sha);
+      if (hit === undefined) {
+        hit = deps.host.call("git_commit", { worktree: row.worktree, sha }, hostOpts(row)).then(() => true, () => false);
+        commits.set(sha, hit);
+      }
+      return hit;
+    };
+    // A file at a commit: its text, or absent when the commit is here and has no such file (a comment on a deleted
+    // file, left side). Neither when it cannot be read: a binary file, or a commit this worktree does not have.
+    type Shown = { text: string | null; absent: boolean };
+    const shown = new Map<string, Promise<Shown>>();
+    const fileAt = (sha: string, path: string): Promise<Shown> => {
       const key = `${sha}:${path}`;
       let hit = shown.get(key);
       if (hit === undefined) {
         hit = deps.host
           .call("git_show", { worktree: row.worktree, sha, path }, hostOpts(row))
-          .then((r: { content: string | null }) => r.content)
-          .catch(() => null);
+          .then(async (r: { content: string | null; binary: boolean }) => ({ text: r.content, absent: r.content === null && !r.binary && (await hasCommit(sha)) }))
+          .catch(() => ({ text: null, absent: false }));
         shown.set(key, hit);
       }
       return hit;
@@ -96,10 +108,11 @@ export function createLearnRunner(opts: {
       if (before.length === 0) return { commit, timing: "before_review" };
       if (commit === null || before.some((r) => r.head_sha === commit)) return { commit, timing: "reviewed" };
       if (path !== null) {
-        const text = await fileAt(commit, path);
-        if (text !== null) {
+        const commented = await fileAt(commit, path);
+        if (commented.text !== null || commented.absent) {
           for (const head of new Set(before.map((r) => r.head_sha).reverse())) {
-            if ((await fileAt(head, path)) === text) return { commit, timing: "reviewed", timingBy: "content" };
+            const reviewed = await fileAt(head, path);
+            if (commented.absent ? reviewed.absent : reviewed.text === commented.text) return { commit, timing: "reviewed", timingBy: "content" };
           }
         }
       }
@@ -197,7 +210,7 @@ export function createLearnRunner(opts: {
       review_id: row.id,
       thread_id: null,
       status: "running",
-      result_json: JSON.stringify({ humans: humans.map((h) => ({ url: h.url, timing: h.timing })), findings }),
+      result_json: JSON.stringify({ humans: humans.map((h) => ({ url: h.url, timing: h.timing, timingBy: h.timingBy, commit: h.commit })), findings }),
       error: null,
       started_at: now,
       finished_at: null,
@@ -242,9 +255,12 @@ export function createLearnRunner(opts: {
     try {
       if (error !== null || text === null) throw new Error(error ?? "the learn thread returned nothing");
       const reply = parseLearnReply(text);
-      const captured = deps.parseJson<{ humans?: { url: string; timing: string }[]; findings?: FindingOutcome[] }>(job.result_json, {});
-      const timingOf = new Map((captured.humans ?? []).map((h) => [h.url, h.timing]));
-      const items = reply.items.map((i) => ({ ...i, timing: timingOf.get(i.url) ?? "unknown" }));
+      const captured = deps.parseJson<{ humans?: { url: string; timing: string; timingBy?: string; commit?: string | null }[]; findings?: FindingOutcome[] }>(job.result_json, {});
+      const humanOf = new Map((captured.humans ?? []).map((h) => [h.url, h]));
+      const items = reply.items.map((i) => {
+        const human = humanOf.get(i.url);
+        return { ...i, timing: human?.timing ?? "unknown", ...(human?.timingBy ? { timingBy: human.timingBy } : {}), commit: human?.commit ?? null };
+      });
       const tally = (rows: typeof items) => ({
         total: rows.length,
         found: rows.filter((i) => i.match === "found").length,

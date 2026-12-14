@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import { parseCheckReply } from "../../factory-spec.ts";
-import { ANALYST_CI_RULE, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, recheckPrompt, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
+import { ANALYST_CI_RULE, withoutRules, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, recheckPrompt, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
 
 const DIR = fileURLToPath(new URL("../..", import.meta.url));
 const FILES = loadFactoryFiles(DIR);
@@ -281,5 +281,30 @@ describe("the recheck", () => {
   it("reads repeat from a REJECT, and false when it is missing", () => {
     const reply = parseCheckReply('```ai-check\n{"summary":"s","verdicts":[{"commit":"a","verdict":"REJECT","reason":"r","repeat":true},{"commit":"b","verdict":"reject","reason":"r"}]}\n```');
     assert.deepEqual(reply.verdicts.map((v) => [v.verdict, v.repeat]), [["REJECT", true], ["REJECT", false]]);
+  });
+});
+
+describe("the rules factory-learn added", () => {
+  const rules = JSON.parse(readFileSync(join(DIR, "prompts", "rules.json"), "utf8")) as { id: string; file: string; anchor: string }[];
+
+  it("each still starts a line of its prompt file, so it can be found and left out", () => {
+    for (const rule of rules) {
+      const lines = readFileSync(join(DIR, rule.file), "utf8").split("\n");
+      assert.ok(lines.some((line) => line.trimStart().startsWith(rule.anchor)), `${rule.id}: no line of ${rule.file} starts with "${rule.anchor}"`);
+    }
+  });
+
+  it("leaving one out removes its line and nothing else", () => {
+    const prompt = FILES.parts.get("review@procedures") ?? "";
+    const rule = rules.find((r) => r.id === "review-follow-a-move");
+    assert.ok(rule !== undefined);
+    const without = withoutRules([rule.anchor], prompt);
+    assert.equal(without.split("\n").length, prompt.split("\n").length - 1);
+    assert.ok(!without.includes("Follow a move"));
+    assert.ok(without.includes("A claim that says every, all, always, or only"));
+  });
+
+  it("refuses an anchor that matches no line", () => {
+    assert.throws(() => withoutRules(["No such rule"], "one\ntwo"), /no line of the review prompt starts with/);
   });
 });

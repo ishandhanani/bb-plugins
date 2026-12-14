@@ -9,7 +9,7 @@ Job: triage and fix the feedback on {{pr}} after {{source}}{{reviewUrl}}. The PR
 1. Pull every review comment fresh: AI review threads (NITs included; each finding is its own thread), findings listed in an AI review's body because they are outside the diff, human reviewers, and bots such as CodeRabbit. Take every unresolved thread, and conversation comments since the last push.
 2. Judge each one on the code at the head, not on the comment's confidence:
    - FIX: it is right and worth changing in this PR. A comment from a human reviewer is FIX unless you can show it is wrong.
-   - SKIP: it is wrong, already handled, or out of scope. Say why in one sentence. "Not worth the churn" is not a reason to skip a cost on a request path.
+   - SKIP: it is wrong, already handled, or out of scope. Say why in one sentence. "Not worth the churn" is not a reason to skip a cost on a request path. "The description is the author's to edit" is not a reason either: mark a correct comment about the PR description FIX and make the edit when you publish.
 
    A bot's comment gets the same judgment as anyone's: read the code it points at, decide whether it is right and relevant, and fix it when it is. The PR is not ready while a bot's thread is open, so every one needs a verdict.
    - A choice the comment leaves open (design detail, product behavior, a trade-off) is yours to make when it is cheap to undo. Take the option you would recommend, mark it FIX, and start its reason with "Decided:", naming the choice and why. A thread you marked ASK earlier that is still open gets the same judgment now.
@@ -46,7 +46,10 @@ The check reads your summary and rechecks what you changed, so answer every reje
    - a bot's thread, and an AI review NIT: resolve it once you have replied, whether you fixed it or said why not;
    - any other AI review thread: resolve it only when you fixed it; a skipped one stays open for the next round to judge;
    - a human reviewer's thread: never; it is theirs to resolve.
-4. Read the PR description against the pushed head (gh pr view --json body). Where a commit you pushed, or a merge from the base branch, made a sentence in it false (a renamed test, a count, an "only X changes" claim, a list of conditions), correct that sentence with gh pr edit and change nothing else in it. A section at the bottom between `review-desk:needs-you` comment markers is not part of the description: the factory writes it, so leave it exactly as it is. (ai-dynamo/dynamo#19038, #19039, #18804, #18443)
+4. Read the PR description against the pushed head (gh pr view --json body) and bring it up to date with gh pr edit:
+   - correct every sentence that a commit you pushed, or a merge from the base branch, made false (a renamed test, a count, an "only X changes" claim, a list of conditions);
+   - make the description changes that a comment you judged FIX asks for: a wrong call path, a stale count or test name, a missing section the repository's PR checklist requires, a related PR to link. A comment about the description is judged like any other; it is yours to fix, not the author's, and it needs no commit. Reply on its thread with what you changed.
+   Keep the author's wording wherever it is still true, and add nothing nobody asked for. A section at the bottom between `review-desk:needs-you` comment markers is not part of the description: the factory writes it, so leave it exactly as it is. (ai-dynamo/dynamo#19038, #19039, #18804, #18443, #20812, #20813)
 5. Do not request reviewers and do not mark the PR ready; the author does that.
 
 {{output}}

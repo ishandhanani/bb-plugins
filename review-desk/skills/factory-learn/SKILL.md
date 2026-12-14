@@ -18,17 +18,19 @@ Low recall against humans is normal for every tool that publishes it (15 to 40 p
 
 ## Inputs
 
-- Telemetry: `~/.review-desk/telemetry/events.jsonl`, one JSON object per line. Read it with a script; never print the whole file.
-  - `type: "recall"`, one per merged PR: `total`, `found`, `demoted`, `missed` over every human comment; `reviewedFirst` with the same four counts over comments whose `timing` is `reviewed`; `addressed` (`posted`, `addressed`, `declined`, `ignored`, `unjudged`, and `byLabel`, `bySource` (review or perf), `byModel`); `items`, each human comment with `url`, `author`, `category`, `match`, `finding`, `cause`, `home`, `rule`, `timing`.
+- Telemetry: `~/.review-desk/telemetry/events.jsonl`, one JSON object per line. Read it with a script; never print the whole file. Every record's `at` is epoch milliseconds (a number); records written since 2026-12-14 also carry `time`, the same instant as ISO text. `state.json` holds ISO text, so compare through `scripts/replay.py events`, which converts both, and not as strings.
+  - `type: "recall"`, one per merged PR: `total`, `found`, `demoted`, `missed` over every human comment; `reviewedFirst` with the same four counts over comments whose `timing` is `reviewed`; `addressed` (`posted`, `addressed`, `declined`, `ignored`, `unjudged`, and `byLabel`, `bySource` (review or perf), `byModel`); `items`, each human comment with `url`, `author`, `category`, `match`, `finding`, `cause`, `home`, `rule`, `timing`, `timingBy` (`content` when the commit was not reviewed but the commented file was unchanged since one that was, or was absent at both), `commit`.
   - `type: "pr_closed"`: the raw material: `prBody`, `humans` (with `path`, `line`, `body`, `createdAt`, `commit`, `timing`), `findings` (with `source`, `model`, `status`), `rounds` (head and model of each), `fixRuns`.
   - `type: "job"`: every factory job: `stage`, `prompt.version`, `skills`, `model`, `result` (a review round's `result.prBody` is the PR description as that round saw it).
 - State: `~/.review-desk/learn/state.json` holds `lastRunAt`. Read records with `at` later than it; on a first run take the last 14 days.
+- Harness: `scripts/replay.py` and `scripts/guard.sh` beside this file. Use them for every replay and every score; do not write a new runner or scorer in the dated directory. When one is wrong, say so in the report and propose the fix as a patch.
 - Replay set: `~/.review-desk/learn/replay-set.json`. Noise floor and baselines: `~/.review-desk/learn/baselines.json`.
 - Rules: `~/bb-plugins/review-desk/prompts/rules.json`, every rule this procedure added to a prompt, with its status.
 - What can change: the stage prompts (`~/bb-plugins/review-desk/prompts/*.md`), the skills map (`factory-skills.json`), the author's own skills (`~/.claude/skills/`), and, by a pull request the author opens, a repository's `AGENTS.md` files and skills.
 
 ## Steps
 
+0. **Is there anything to do.** Run `scripts/replay.py events`. When there is no new `recall` record, the last run was less than five days ago, and no rule in `rules.json` has a `reviewBy` of today or earlier: stop. Write no report and no directory, leave `state.json` as it is, and end your turn with one line that says so and names the last report. An idle week with an older last run still spends the replay budget (step 4).
 1. **The week's numbers.** From the new `recall` records, per PR and in total: recall on a reviewed head (`reviewedFirst`), the comments that were not on a reviewed head (count only, with the cause), and the addressed rate, by label, by source, and by model. Say the sample size beside every rate. With no new records, write that and go to step 4.
 2. **Check the misses.** For every `reviewedFirst` item that is not `found`, read the comment in `pr_closed` and confirm the cause the matcher gave (for `factory_introduced`, find the commit in `fixRuns`). Correct a wrong one and say so. Cluster the `rule` sentences of the `rule_missing`, `needs_context`, and `mechanical` ones; a cluster needs two comments, or one that repeats a rule from an earlier report.
 3. **Grow the replay set** (see The replay set).
@@ -45,6 +47,7 @@ One entry is a frozen head of a merged PR with what is known to be wrong there.
 - `confirmed`: the AI findings raised in production at or before that head that were later `addressed`. People do not notice everything; a finding the author acted on is also ground truth.
 - `clean: true` when a person reviewed that head after an AI round and asked for nothing; the right answer there is no finding above a NIT.
 - `split`: `held` for every third entry by order of addition, `tune` for the rest. Proposals are written from `tune` heads only and judged on `held` heads.
+- `traits`: what the head can test, so a rule is judged on heads it points at: `move` (the diff moves, deletes, or merges a file, a constant, or a helper), `universal-claim` (a doc or description at the head says every, all, always, or only), `perf` (a human comment there is about cost on a request path), `test` (a human comment there is about a test that cannot fail), `description` (a human comment there is about the PR description). Set them when you add an entry, from the diff and the human comments. An entry without the field has not been looked at: fill in the ones you replay this week.
 
 Adding: for each newly merged PR, one entry per head that has a `reviewed` or `unreviewed_head` human comment, plus one clean entry when there is one. Keep at most 50; drop the oldest `tune` entries first, and never the four oldest (they are the anchors that make weeks comparable).
 
@@ -52,8 +55,10 @@ Adding: for each newly merged PR, one entry per head that has a `reviewed` or `u
 
 A replay runs the factory's round-1 review on a frozen head and scores it. It posts nothing.
 
+Steps 1, 2, and 4 are `scripts/replay.py setup` and `scripts/replay.py run`; steps 5 and 6 are `blind` and `metrics`. What they do:
+
 1. Worktree: in the entry's `repoPath`, `git fetch <remote> refs/pull/<number>/head`, then `git worktree add --detach /tmp/factory-replay/<number>-<short sha> <head>`. Remove it afterwards. Never check out a branch in the main checkout.
-2. Prompt: `bb review-desk factory prompt <reviewId> --head <head> --base <base> --skills-sha <base> --description <file> --replay --json`. `--skills-sha <base>` reads the repository's skills as they were at the merge base, so a replay never sees rules the PR itself added. `--replay` tells the reviewer to stay off GitHub, where the answers are. Variants: `--variant bare` (only the task, the repository's skills, and the output format) and `--omit procedures|personal|repo|agents|topic`. When the PR is no longer on the board, build the same text from `prompts/review.md` by hand and say so.
+2. Prompt: `bb review-desk factory prompt <reviewId> --head <head> --base <base> --skills-sha <base> --description <file> --replay --json`. `--skills-sha <base>` reads the repository's skills as they were at the merge base, so a replay never sees rules the PR itself added. `--replay` tells the reviewer not to read the pull request on GitHub, where the answers are; the guard refuses `gh pr view`, `gh api`, builds, and the network. Listing other pull requests (`gh pr list --search <path>`) is allowed, because the review prompt asks for it and the replayed PR is merged. The list is today's, not the one at that head: a comment about a PR that has since closed cannot be matched, so say so beside that head's score. Variants: `--variant bare` (only the task, the repository's skills, and the output format), `--omit procedures|personal|repo|agents|topic`, and `--omit rule:<id>`, which leaves out the one line of the review prompt that starts with that rule's `anchor` in `rules.json`. When the PR is no longer on the board, build the same text from `prompts/review.md` by hand and say so.
 3. For a proposal: copy the prompt or skill file, apply the patch to the copy, and use that copy for the variant. Change nothing else.
 4. Run each variant as a fresh read-only subagent with the prompt as its whole task, in the worktree, on the model the factory's reviewer uses (`model` of recent `ai_review` job records); record the model you actually used.
 5. Score each run with two numbers and a count:
@@ -62,6 +67,7 @@ A replay runs the factory's round-1 review on a frozen head and scores it. It po
    - extras: findings above a NIT that match neither. On a `clean` head every finding above a NIT is an extra.
    Do not call an extra wrong. When two variants differ by more than three extras on a head, judge up to five of them against the code (real and worth raising, or not) and report the share.
 6. **Three runs per variant per head.** Report the mean and the lowest and highest. One run decides nothing.
+7. **Score blind.** `scripts/replay.py blind` writes every run under a shuffled name into `blind/`, with the targets and no variant names. Give that directory, and nothing else, to a fresh subagent that writes `blind/matches`; then `scripts/replay.py metrics` unblinds it. Do not score runs yourself, and do not tell the scorer which variant is which. When a variant is compared with runs stored in an earlier week, put both in one bundle (`--with <that directory>`) and score them again together: scores from two scorers are not comparable.
 
 ## Budget
 
@@ -69,7 +75,7 @@ At most 45 replay runs in one weekly run. A review takes 5 to 10 minutes; run th
 
 1. **Noise floor** (once per prompt version and model, 12 runs): the full prompt, three runs, on four heads. The spread between identical runs is the noise floor; store it in `baselines.json` with the prompt version, the model, and the heads. No difference smaller than it counts.
 2. **Bare baseline** (12 runs): `--variant bare` on the same four heads. This is what the model does with almost no help. Every part of the prompt has to beat it.
-3. **Rules due** and **new proposals** (up to 18 runs): each on two `held` heads its cluster points at plus one control, three runs each. Reuse the stored full-prompt runs as the comparison.
+3. **Rules due** and **new proposals** (up to 18 runs): each on two `held` heads its cluster points at (by `traits`) plus one control, three runs each. A rule due is measured by leaving it out alone (`--omit rule:<id>`) against the full prompt; a block that holds several rules says nothing about any one of them. Reuse the stored full-prompt runs as the comparison, scored again in the same bundle.
 4. **One ablation** with what is left: remove one part (`--omit procedures`, then `personal`, then `agents`, one per week, in turn) on the four noise-floor heads.
 
 When a new model is in use (the `model` of recent `ai_review` jobs changed), spend the whole budget on steps 1, 2, and 4 for it, and compare with the stored numbers of the old model. A new model is not assumed better, and a part that the old model needed is not assumed needed.
