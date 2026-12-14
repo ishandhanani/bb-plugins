@@ -243,7 +243,7 @@ describe("repo-scoped personal skills in factory-skills.json", () => {
       root: "/tmp/repo",
       personal: [
         { name: "gh-comment-ledger", path: "/home/ubuntu/.claude/skills/gh-comment-ledger/SKILL.md", digest: "d1" },
-        { name: "deep-code-review", path: "/home/ubuntu/.claude/skills/deep-code-review/SKILL.md", digest: "d2" },
+        { name: "code-review", path: "/home/ubuntu/.claude/skills/code-review/SKILL.md", digest: "d2" },
         { name: "dynamo-modal-build", path: "/home/ubuntu/.claude/skills/dynamo-modal-build/SKILL.md", digest: "d3" },
       ],
       repo: [],
@@ -254,12 +254,15 @@ describe("repo-scoped personal skills in factory-skills.json", () => {
     const fork = repoSkills(FILES.skills, "ishandhanani", "dynamo");
     const sglang = repoSkills(FILES.skills, "sgl-project", "sglang");
 
+    assert.deepEqual(skillFiles(FILES.skills, sglang, "review", found, []).map((f) => [f.name, f.source]), [
+      ["code-review", "personal"],
+    ]);
     assert.deepEqual(skillFiles(FILES.skills, dynamo, "fix", found, []).map((f) => [f.name, f.source]), [
       ["gh-comment-ledger", "personal"],
       ["dynamo-modal-build", "personal"],
     ]);
     assert.deepEqual(skillFiles(FILES.skills, fork, "check", found, []).map((f) => [f.name, f.source]), [
-      ["deep-code-review", "personal"],
+      ["code-review", "personal"],
       ["dynamo-modal-build", "personal"],
     ]);
     assert.deepEqual(skillFiles(FILES.skills, sglang, "fix", found, []).map((f) => f.name), ["gh-comment-ledger"]);
