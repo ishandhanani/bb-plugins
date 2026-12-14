@@ -46,7 +46,9 @@ export function createTelemetry(opts: {
   function emit(record: Record<string, unknown>): void {
     try {
       mkdirSync(join(homedir(), ".review-desk", "telemetry"), { recursive: true });
-      appendFileSync(TELEMETRY_FILE, `${JSON.stringify({ ...record, at: Date.now() })}\n`);
+      const now = Date.now();
+      // at: epoch milliseconds, what every reader compares. time: the same instant as text, for people and for state.json.
+      appendFileSync(TELEMETRY_FILE, `${JSON.stringify({ ...record, at: now, time: new Date(now).toISOString() })}\n`);
     } catch (cause) {
       opts.bb.log.warn(`telemetry: ${opts.errorMessage(cause)}`);
     }
