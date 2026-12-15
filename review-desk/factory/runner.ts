@@ -27,6 +27,7 @@ import {
   type PrSnapshot,
   type WorkflowDef,
 } from "./graph.ts";
+import { ghHostOf } from "../host-contract.ts";
 import { createLearnRunner } from "./learn.ts";
 import { createNodeExecutors } from "./nodes/index.ts";
 import { createFactoryStore } from "./store.ts";
@@ -67,10 +68,11 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
   let myLogin: string | null = null;
 
   async function viewerLogin(row: ReviewRow): Promise<string> {
-    const known = viewers.get(row.host_id);
+    const key = `${row.host_id}|${ghHostOf(row.url)}`;
+    const known = viewers.get(key);
     if (known !== undefined) return known;
-    const { login } = (await deps.host.call("gh_viewer", {}, hostOpts(row))) as { login: string };
-    viewers.set(row.host_id, login);
+    const { login } = (await deps.host.call("gh_viewer", { host: ghHostOf(row.url) }, hostOpts(row))) as { login: string };
+    viewers.set(key, login);
     return login;
   }
 
@@ -100,7 +102,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
   async function ensureBranchWorktree(row: ReviewRow): Promise<BranchTarget> {
     const known = branchTargets.get(row.id);
     if (known !== undefined) return known;
-    const pr = (await deps.host.call("gh_pr", { owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
+    const pr = (await deps.host.call("gh_pr", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
       headOwner: string | null;
       headRepo: string | null;
     };
@@ -218,7 +220,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     try {
       const hostId = await deps.primaryHostId();
       const { login } = (await deps.host.call("gh_viewer", {}, { hostId })) as { login: string };
-      viewers.set(hostId, login);
+      viewers.set(`${hostId}|github.com`, login);
       myLogin = login;
       for (const row of deps.allReviews()) deps.publish(row.id, "board");
       void anchorSweep();
@@ -352,9 +354,9 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
       try {
         if (first.databaseId !== null) {
           const body = `${f.status === "fixed" ? "Fixed" : "No longer applies"} as of ${atSha.slice(0, 10)} (AI review)${note === "" ? "." : `: ${note}`}`;
-          await deps.host.call("gh_reply", { owner: row.owner, repo: row.repo, number: row.number, commentId: first.databaseId, body }, hostOpts(row));
+          await deps.host.call("gh_reply", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number, commentId: first.databaseId, body }, hostOpts(row));
         }
-        await deps.host.call("gh_resolve", { threadId: thread.id, resolve: true }, hostOpts(row));
+        await deps.host.call("gh_resolve", { host: ghHostOf(row.url), threadId: thread.id, resolve: true }, hostOpts(row));
         resolved++;
       } catch (cause) {
         deps.bb.log.warn(`resolving ${f.path}:${f.line} on ${prLabel(row)}: ${deps.errorMessage(cause)}`);
@@ -367,7 +369,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
   async function postBabysitComment(row: ReviewRow, headline: string, detail: string, lines: string[] = []): Promise<void> {
     void deps.slackReply(row.id, babysitReply(headline, [detail, ...lines].filter((l) => l !== "").join("\n")), "babysit");
     try {
-      await deps.host.call("gh_comment", { owner: row.owner, repo: row.repo, number: row.number, body: babysitComment({ headline, detail, lines }) }, hostOpts(row));
+      await deps.host.call("gh_comment", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number, body: babysitComment({ headline, detail, lines }) }, hostOpts(row));
     } catch (cause) {
       deps.bb.log.warn(`babysit comment on ${prLabel(row)}: ${deps.errorMessage(cause)}`);
     }
@@ -377,7 +379,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     const r = q.fixRun.get(row.id, run);
     if (r === undefined || r.kind !== "deslop" || r.status !== "done") throw new Error(`deslop run ${run} is not done`);
     const body = deslopReportBody({ run, summary: r.summary ?? "", items: deps.parseJson<FixRunView["items"]>(r.items_json, []), headBefore: r.head_before, headAfter: r.head_after });
-    const posted = (await deps.host.call("gh_submit_review", { owner: row.owner, repo: row.repo, number: row.number, commitId: row.head_sha, event: "COMMENT", body, comments: [] }, hostOpts(row))) as { url: string | null };
+    const posted = (await deps.host.call("gh_submit_review", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number, commitId: row.head_sha, event: "COMMENT", body, comments: [] }, hostOpts(row))) as { url: string | null };
     return posted.url;
   }
 
@@ -385,7 +387,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     const [owner, repo] = repoSkills(deps.factoryFiles.skills, row.owner, row.repo).source.split("/");
     for (const number of numbers.slice(0, 5)) {
       try {
-        const pr = (await deps.host.call("gh_pr", { owner: owner || row.owner, repo: repo || row.repo, number }, hostOpts(row))) as { state: string };
+        const pr = (await deps.host.call("gh_pr", { host: ghHostOf(row.url), owner: owner || row.owner, repo: repo || row.repo, number }, hostOpts(row))) as { state: string };
         if (pr.state === "MERGED") return number;
       } catch (cause) {
         deps.bb.log.warn(`watching ${row.owner}/${row.repo}#${number} for ${prLabel(row)}: ${deps.errorMessage(cause)}`);
@@ -744,7 +746,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     if (needConv) {
       try {
         const login = await viewerLogin(row);
-        const conversation = (await deps.host.call("gh_conversation", { owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
+        const conversation = (await deps.host.call("gh_conversation", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
           reviews: { author: string; state: string; body: string; submittedAt: string | null }[];
         };
         deps.setConversationCache(row.id, JSON.stringify(conversation), Date.now());
@@ -1160,7 +1162,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
     const have = wrote !== undefined && Date.now() - wrote.at < 20 * 60_000 ? wrote.block : needsYouIn((row.body ?? "").replace(/\r\n/g, "\n"));
     if (have === want) return;
     needsYouWritten.set(reviewId, { block: want, at: Date.now() });
-    const done = (await deps.host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: want }, hostOpts(row))) as { changed: boolean };
+    const done = (await deps.host.call("gh_pr_needs_you", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number, block: want }, hostOpts(row))) as { changed: boolean };
     if (done.changed) deps.bb.log.info(`${prLabel(row)}: the waiting-on-the-author section ${want === null ? "was removed" : "was updated"}`);
   }
 
@@ -1177,7 +1179,7 @@ export function createFactory(db: Database.Database, deps: FactoryHostDeps, work
 
   async function dropNeedsYou(row: ReviewRow): Promise<void> {
     if (!isMine(row) || needsYouIn((row.body ?? "").replace(/\r\n/g, "\n")) === null) return;
-    await deps.host.call("gh_pr_needs_you", { owner: row.owner, repo: row.repo, number: row.number, block: null }, hostOpts(row));
+    await deps.host.call("gh_pr_needs_you", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number, block: null }, hostOpts(row));
   }
 
   if (!needsYouOn) {
