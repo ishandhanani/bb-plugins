@@ -2,6 +2,7 @@
 // and records recall + addressed rate to telemetry.
 import { FACTORY_MARKER, FACTORY_THREAD, LEARN_FENCE, hasReply, parseLearnReply } from "../factory-spec.ts";
 import { learnPrompt } from "../factory-prompts.ts";
+import { ghHostOf } from "../host-contract.ts";
 import { withNeedsYou } from "../needs-you.ts";
 import type { FactoryStore } from "./store.ts";
 import type { FactoryTelemetry } from "./telemetry.ts";
@@ -56,7 +57,7 @@ export function createLearnRunner(opts: {
     if (known !== undefined && !force) return `already ${known.status}`;
     const login = await opts.viewerLogin(row);
     const threads = await deps.refreshThreads(row).catch(() => deps.cachedThreads(row));
-    const conversation = (await deps.host.call("gh_conversation", { owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
+    const conversation = (await deps.host.call("gh_conversation", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
       reviews: { url: string | null; author: string; state: string; body: string; submittedAt: string | null }[];
       comments: { url: string | null; author: string; body: string; createdAt: string | null }[];
     };
@@ -66,7 +67,7 @@ export function createLearnRunner(opts: {
 
     const commitOf = new Map<string, string>();
     try {
-      const res = (await deps.host.call("gh_comment_commits", { owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
+      const res = (await deps.host.call("gh_comment_commits", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOpts(row))) as {
         commits: { url: string; commitId: string }[];
       };
       for (const c of res.commits) commitOf.set(c.url, c.commitId);

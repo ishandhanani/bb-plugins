@@ -31,6 +31,7 @@ import {
   type ChangedFile,
   type GhPr,
   type GhThread,
+  ghHostOf,
 } from "./host-contract";
 
 // ---------------------------------------------------------------------------
@@ -990,10 +991,10 @@ function anchorHash(text: string): string {
   return (h >>> 0).toString(16);
 }
 
-/** owner/repo#N, owner/repo/pull/N, or a full GitHub URL. */
-function parsePrRef(ref: string): { owner: string; repo: string; number: number } | null {
-  const url = ref.match(/github\.com\/([^/\s]+)\/([^/\s#]+)\/pull\/(\d+)/i);
-  if (url) return { owner: url[1], repo: url[2].replace(/\.git$/, ""), number: Number(url[3]) };
+/** owner/repo#N, owner/repo/pull/N, or a full PR URL on github.com or a GitHub Enterprise Server host. */
+function parsePrRef(ref: string): { host?: string; owner: string; repo: string; number: number } | null {
+  const url = ref.match(/([a-z0-9.-]+\.[a-z]{2,}(?::\d+)?)\/([^/\s]+)\/([^/\s#]+)\/pull\/(\d+)/i);
+  if (url) return { host: url[1], owner: url[2], repo: url[3].replace(/\.git$/, ""), number: Number(url[4]) };
   const short = ref.match(/^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+)(?:#|\/pull\/|\s+)(\d+)$/);
   if (short) return { owner: short[1], repo: short[2].replace(/\.git$/, ""), number: Number(short[3]) };
   return null;
@@ -1182,11 +1183,11 @@ export default async function plugin(bb: BbPluginApi) {
     return null;
   }
 
-  async function locateRepo(owner: string, repo: string): Promise<{ repoPath: string; hostId: string; projectId: string | null }> {
+  async function locateRepo(owner: string, repo: string, ghHost?: string): Promise<{ repoPath: string; hostId: string; projectId: string | null }> {
     const found = await findProjectRepo(owner, repo);
     if (found !== null) return found;
     const hostId = await primaryHostId();
-    const cloned = await host.call("repo_clone", { owner, repo, dest: "" }, { hostId });
+    const cloned = await host.call("repo_clone", { host: ghHost, owner, repo, dest: "" }, { hostId });
     return { repoPath: cloned.repoPath, hostId, projectId: null };
   }
 
@@ -1247,7 +1248,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (opts.babysit && card.stage !== null && card.factory?.babysitOnly !== true) moveCard(existing.id, "babysit");
       return toReview(requireReview(existing.id));
     }
-    const located = await locateRepo(parsed.owner, parsed.repo);
+    const located = await locateRepo(parsed.owner, parsed.repo, parsed.host);
     const pr = await host.call("gh_pr", parsed, { hostId: located.hostId });
     const key = `${parsed.owner}__${parsed.repo}__${parsed.number}`;
     const prepared = await host.call(
@@ -1291,7 +1292,7 @@ export default async function plugin(bb: BbPluginApi) {
   async function syncReview(reviewId: string, lookup?: ProjectLookup): Promise<{ review: Review; headChanged: boolean }> {
     const rehomed = await rehome(requireReview(reviewId), lookup);
     const row = requireReview(reviewId);
-    const pr = await host.call("gh_pr", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
+    const pr = await host.call("gh_pr", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
     const headChanged = pr.headRefOid !== row.head_sha;
     const key = `${row.owner}__${row.repo}__${row.number}`;
     const prepared = await host.call(
@@ -1348,7 +1349,7 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function refreshThreads(row: ReviewRow): Promise<GhThread[]> {
-    const result = await host.call("gh_threads", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
+    const result = await host.call("gh_threads", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
     q.setThreadsCache.run(row.id, JSON.stringify(result.threads), Date.now());
     publish(row.id, "threads");
     scheduleSimple(row);
@@ -1485,7 +1486,7 @@ export default async function plugin(bb: BbPluginApi) {
       await syncReview(row.id, lookup);
       return;
     }
-    const pr = await host.call("gh_pr", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
+    const pr = await host.call("gh_pr", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
     if (pr.headRefOid !== row.head_sha) {
       await syncReview(row.id, lookup);
       return;
@@ -3485,6 +3486,7 @@ export default async function plugin(bb: BbPluginApi) {
     const result = await host.call(
       "gh_submit_review",
       {
+        host: ghHostOf(row.url),
         owner: row.owner,
         repo: row.repo,
         number: row.number,
@@ -3598,7 +3600,7 @@ export default async function plugin(bb: BbPluginApi) {
       if (cache !== undefined && !refresh) {
         return { ...parseJson<{ comments: []; reviews: [] }>(cache.json, { comments: [], reviews: [] }), fetchedAt: cache.fetched_at };
       }
-      const result = await host.call("gh_conversation", { owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
+      const result = await host.call("gh_conversation", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number }, hostOptions(row));
       q.setConversationCache.run(row.id, JSON.stringify(result), Date.now());
       scheduleSimple(row);
       return { ...result, fetchedAt: Date.now() };
@@ -3635,13 +3637,13 @@ export default async function plugin(bb: BbPluginApi) {
     review_submit: ({ reviewId, event, body }) => submitReview(reviewId, event, body),
     thread_reply: async ({ reviewId, commentId, body }) => {
       const row = requireReview(reviewId);
-      await host.call("gh_reply", { owner: row.owner, repo: row.repo, number: row.number, commentId, body }, hostOptions(row));
+      await host.call("gh_reply", { host: ghHostOf(row.url), owner: row.owner, repo: row.repo, number: row.number, commentId, body }, hostOptions(row));
       await refreshThreads(row);
       return { ok: true as const };
     },
     thread_resolve: async ({ reviewId, threadId, resolve }) => {
       const row = requireReview(reviewId);
-      await host.call("gh_resolve", { threadId, resolve }, hostOptions(row));
+      await host.call("gh_resolve", { host: ghHostOf(row.url), threadId, resolve }, hostOptions(row));
       await refreshThreads(row);
       return { ok: true as const };
     },

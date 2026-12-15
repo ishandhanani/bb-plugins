@@ -14,6 +14,11 @@ export const changedFileSchema = z.object({
 });
 export type ChangedFile = z.infer<typeof changedFileSchema>;
 
+export const ghHostOf = (prUrl: string) => new URL(prUrl).host;
+
+/** GitHub host for gh; omitted means gh's default. */
+const ghHost = z.string().optional();
+
 export const ghUserSchema = z.object({ login: z.string() }).nullable();
 
 export const ghPrSchema = z.object({
@@ -113,7 +118,7 @@ export const hostContract = defineRpcContract({
     output: z.object({ removed: z.boolean(), reason: z.string().nullable() }),
   },
   repo_clone: {
-    input: z.object({ owner: z.string(), repo: z.string(), dest: z.string() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), dest: z.string() }),
     output: z.object({ repoPath: z.string() }),
   },
   git_files: {
@@ -134,24 +139,25 @@ export const hostContract = defineRpcContract({
     output: z.object({ sha: z.string(), parents: z.array(z.string()), author: z.string(), date: z.string(), title: z.string(), body: z.string() }),
   },
   gh_pr: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number() }),
     output: ghPrSchema,
   },
   /** The login gh is authenticated as: the account reviews are posted under. */
   gh_viewer: {
-    input: z.object({}),
+    input: z.object({ host: ghHost }),
     output: z.object({ login: z.string() }),
   },
   gh_threads: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number() }),
     output: z.object({ threads: z.array(ghThreadSchema) }),
   },
   gh_conversation: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number() }),
     output: z.object({ comments: z.array(ghIssueCommentSchema), reviews: z.array(ghReviewSchema) }),
   },
   gh_submit_review: {
     input: z.object({
+      host: ghHost,
       owner: z.string(),
       repo: z.string(),
       number: z.number(),
@@ -173,20 +179,20 @@ export const hostContract = defineRpcContract({
   },
   /** Put the waiting-on-the-author block at the bottom of the PR's description, replace the one there, or (block null) remove it. Reads the description fresh and writes only when it would change. */
   gh_pr_needs_you: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number(), block: z.string().nullable() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number(), block: z.string().nullable() }),
     output: z.object({ changed: z.boolean() }),
   },
   /** A conversation comment on the PR (an issue comment). */
   gh_comment: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number(), body: z.string() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number(), body: z.string() }),
     output: z.object({ url: z.string().nullable() }),
   },
   gh_reply: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number(), commentId: z.number(), body: z.string() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number(), commentId: z.number(), body: z.string() }),
     output: z.object({ ok: z.literal(true) }),
   },
   gh_resolve: {
-    input: z.object({ threadId: z.string(), resolve: z.boolean() }),
+    input: z.object({ host: ghHost, threadId: z.string(), resolve: z.boolean() }),
     output: z.object({ ok: z.literal(true) }),
   },
   /**
@@ -229,7 +235,7 @@ export const hostContract = defineRpcContract({
   },
   /** The commit each inline review comment and each review was made on, by its URL: what tells whether a reviewer was looking at a head the AI had reviewed. */
   gh_comment_commits: {
-    input: z.object({ owner: z.string(), repo: z.string(), number: z.number() }),
+    input: z.object({ host: ghHost, owner: z.string(), repo: z.string(), number: z.number() }),
     output: z.object({ commits: z.array(z.object({ url: z.string(), commitId: z.string() })) }),
   },
   /** The commits in a range, oldest first, as the author's agent left them locally. */
