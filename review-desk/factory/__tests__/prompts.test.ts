@@ -285,23 +285,21 @@ describe("the recheck", () => {
 });
 
 describe("the rules factory-learn added", () => {
-  const rules = JSON.parse(readFileSync(join(DIR, "prompts", "rules.json"), "utf8")) as { id: string; file: string; anchor: string }[];
+  const rules = JSON.parse(readFileSync(join(DIR, "prompts", "rules.json"), "utf8")) as { id: string; file: string; anchor: string; status: string }[];
 
-  it("each still starts a line of its prompt file, so it can be found and left out", () => {
-    for (const rule of rules) {
+  it("each one not retired still starts a line of its prompt file, so it can be found and left out", () => {
+    for (const rule of rules.filter((r) => r.status !== "retired")) {
       const lines = readFileSync(join(DIR, rule.file), "utf8").split("\n");
       assert.ok(lines.some((line) => line.trimStart().startsWith(rule.anchor)), `${rule.id}: no line of ${rule.file} starts with "${rule.anchor}"`);
     }
   });
 
   it("leaving one out removes its line and nothing else", () => {
-    const prompt = FILES.parts.get("review@procedures") ?? "";
-    const rule = rules.find((r) => r.id === "review-follow-a-move");
-    assert.ok(rule !== undefined);
-    const without = withoutRules([rule.anchor], prompt);
+    const prompt = "- Do these things:\n  1. Check the claims.\n     A claim that says every\n  2. Follow a move. Search the repository.";
+    const without = withoutRules(["2. Follow a move."], prompt);
     assert.equal(without.split("\n").length, prompt.split("\n").length - 1);
     assert.ok(!without.includes("Follow a move"));
-    assert.ok(without.includes("A claim that says every, all, always, or only"));
+    assert.ok(without.includes("A claim that says every"));
   });
 
   it("refuses an anchor that matches no line", () => {

@@ -49,10 +49,7 @@ Tasks:
 - Skills that build the project, launch servers, or run GPU or load tests: apply their criteria by reading the code; do not run heavy workloads in a review turn. When a finding can only be settled by running something, say what in its body.
 
 <!-- @procedures -->
-- A diff does not show everything. Do these two things on every round:
-  1. Check the claims. Docs, doc comments, AGENTS.md, test names, and the PR description must describe the code at this head. A new test must fail without the change it covers; when you cannot tell from reading, say so in the finding.
-     A claim that says every, all, always, or only, or that promises a callback, a wake, or a re-ask on an event, covers more than the diff: list the callers or the paths that deliver it, open each one, and report the claim when one behaves differently, including with optional features off. (ai-dynamo/dynamo#18443, #19038, #18804)
-  2. Follow a move. When the diff moves, deletes, or merges a file, a constant, or a helper: search the whole repository, not only the touched crate, for other copies and for the old path in code owners, AGENTS.md, and docs, and say which remain; list the open pull requests that touch the old path (gh pr list --search <path>) and say where their changes must land. (ai-dynamo/dynamo#19038, #19039, #19251)
+- A diff does not show everything. On every round, check the claims. Docs, doc comments, AGENTS.md, test names, and the PR description must describe the code at this head. A new test must fail without the change it covers; when you cannot tell from reading, say so in the finding.
 
 <!-- @bare -->
 {{header}}
