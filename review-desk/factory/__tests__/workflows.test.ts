@@ -252,6 +252,14 @@ describe("author_loop workflow", () => {
     assert.equal(rNit.state.counters.settle_runs, 1);
     assert.equal(rNit.state.currentNode, "babysit");
 
+    // A fix made for a person's review gets one delta round, also when the loop is settled.
+    for (const [loops, wasReady] of [[6, false], [0, true]] as const) {
+      const forPerson = publishAt(loops, wasReady, 0, "human");
+      const rPerson = dispatch(WORKFLOWS, forPerson.state, { type: "node_completed", nodeRunId: forPerson.run.id, output: pushed("fix", "human") }, prAfter, cfg, t + 100);
+      assert.ok(started(rPerson).includes("review"), `a round after a fix for a person (loops ${loops}, wasReady ${wasReady}), started ${started(rPerson)}`);
+      assert.equal(rPerson.state.counters.settle_runs ?? 0, 0);
+    }
+
     // Before it settles, a round fix still gets its round; a deslop always does.
     const early = publishAt(2, false, 0, "round:2");
     const r3 = dispatch(WORKFLOWS, early.state, { type: "node_completed", nodeRunId: early.run.id, output: pushed("fix", "round:2") }, prAfter, cfg, t + 100);
@@ -345,6 +353,24 @@ describe("author_loop workflow", () => {
     assert.deepEqual([started(ci.effects)[0].nodeId, ci.state.currentNode, ci.state.needsYou], ["ci_babysit", "needs_you", why]);
   });
 
+  it("hands what the last round of the loop found to the author's agent, and nothing when it found nothing new", () => {
+    const t = 4_500_000;
+    const cfg = { ...CONFIG, maxRounds: 2, botSettleMs: 0 };
+    const pr = makePr({ postedRounds: 2, fullRoundCount: 1, lastFullRoundHead: "head_0000000", hasDeslopRun: true, prevPostedHigh: 3, lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "delta", highValue: 2 } });
+    const run = (newHigh: number) => {
+      const s = createRunState(WORKFLOWS, "author_loop", pr, cfg, t, { entry: "review_idle" });
+      s.state.counters.review_loop = 1;
+      const edge = WORKFLOWS.author_loop.nodes.after_review;
+      assert.equal(edge.kind, "decision");
+      return edge.kind === "decision" ? edge.decide({ state: s.state, pr, config: cfg, now: t, params: { round: 2, kind: "delta", headSha: pr.headSha, high: 2, newHigh } }) : null;
+    };
+    const found = run(1);
+    assert.ok(found !== null && "to" in found && found.to === "sync_gate", "a new finding in the last round goes to the author's agent");
+    assert.deepEqual((found as { params?: { returnParams?: unknown } }).params?.returnParams, { kind: "fix", trigger: "round:2" });
+    const nothing = run(0);
+    assert.ok(nothing !== null && "to" in nothing && nothing.to === "convergence_gate", "nothing new at the cap: the loop ends");
+  });
+
   it("enters Babysit at the end of the loop with no reason on the card, whether CI passes or fails", () => {
     const t = 4_600_000;
     const done = makePr({ postedRounds: 2, fullRoundCount: 2, lastFullRoundHead: "head_1111111", hasDeslopRun: true, lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "full", highValue: 0 } });
@@ -412,6 +438,24 @@ describe("author_loop workflow", () => {
     assert.equal(s2.state.ci.outcome, "needs_human");
     assert.ok(s2.effects.some((e) => e.type === "ci_ping"));
     assert.equal(s2.effects.filter((e) => e.type === "start_node").length, 0);
+  });
+
+  it("looks again at a blocked PR after six hours, and at one handed to you after a day", () => {
+    const t = 6_000_000;
+    const HOUR = 3_600_000;
+    const pr = makePr({ failingChecks: [{ name: "ci/test", url: null }], canAct: false });
+    const after = (outcome: "blocked" | "needs_human", hours: number) => {
+      const s0 = createRunState(WORKFLOWS, "author_loop", pr, CONFIG, t, { entry: "babysit" });
+      const sitRun = s0.effects.find((e) => e.type === "start_node")!.nodeRun;
+      const out: BabysitNodeOutput = { outcome, cause: "ci not approved", detail: "a maintainer must approve CI", jobs: [], expected: [], fixedBy: [], mergedFixPr: null };
+      const s1 = dispatch(WORKFLOWS, s0.state, { type: "node_completed", nodeRunId: sitRun.id, output: out }, pr, CONFIG, t + 200);
+      assert.equal(s1.state.ci.outcome, outcome);
+      return started(dispatch(WORKFLOWS, s1.state, { type: "tick" }, pr, CONFIG, t + 200 + hours * HOUR).effects).map((r) => r.nodeId);
+    };
+    assert.deepEqual(after("needs_human", 7), [], "same head, same failing checks: no pass after seven hours");
+    assert.deepEqual(after("needs_human", 25), ["ci_babysit"]);
+    assert.deepEqual(after("blocked", 5), []);
+    assert.deepEqual(after("blocked", 7), ["ci_babysit"]);
   });
 
   it("handles card moves (unreviewed removes pipeline; ai_review resets cap and forces review)", () => {

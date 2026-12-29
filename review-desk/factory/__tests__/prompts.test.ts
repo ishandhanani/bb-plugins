@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { parseCheckReply } from "../../factory-spec.ts";
+import { parseCheckReply, postedInRound } from "../../factory-spec.ts";
 import { ANALYST_CI_RULE, withoutRules, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, recheckPrompt, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
 
 const DIR = fileURLToPath(new URL("../..", import.meta.url));
@@ -243,7 +243,6 @@ describe("repo-scoped personal skills in factory-skills.json", () => {
       root: "/tmp/repo",
       personal: [
         { name: "gh-comment-ledger", path: "/home/ubuntu/.claude/skills/gh-comment-ledger/SKILL.md", digest: "d1" },
-        { name: "code-review", path: "/home/ubuntu/.claude/skills/code-review/SKILL.md", digest: "d2" },
         { name: "dynamo-modal-build", path: "/home/ubuntu/.claude/skills/dynamo-modal-build/SKILL.md", digest: "d3" },
       ],
       repo: [],
@@ -254,18 +253,23 @@ describe("repo-scoped personal skills in factory-skills.json", () => {
     const fork = repoSkills(FILES.skills, "ishandhanani", "dynamo");
     const sglang = repoSkills(FILES.skills, "sgl-project", "sglang");
 
-    assert.deepEqual(skillFiles(FILES.skills, sglang, "review", found, []).map((f) => [f.name, f.source]), [
-      ["code-review", "personal"],
-    ]);
+    assert.deepEqual(skillFiles(FILES.skills, sglang, "review", found, []).map((f) => [f.name, f.source]), []);
     assert.deepEqual(skillFiles(FILES.skills, dynamo, "fix", found, []).map((f) => [f.name, f.source]), [
       ["gh-comment-ledger", "personal"],
       ["dynamo-modal-build", "personal"],
     ]);
     assert.deepEqual(skillFiles(FILES.skills, fork, "check", found, []).map((f) => [f.name, f.source]), [
-      ["code-review", "personal"],
       ["dynamo-modal-build", "personal"],
     ]);
     assert.deepEqual(skillFiles(FILES.skills, sglang, "fix", found, []).map((f) => f.name), ["gh-comment-ledger"]);
+  });
+});
+
+describe("what a round posts", () => {
+  it("keeps every finding of a whole-PR round and drops the nits of a targeted one", () => {
+    const findings = [{ severity: "BUG" }, { severity: "NIT" }, { severity: "nit" }, { severity: "TEST" }];
+    assert.deepEqual(postedInRound("full", findings), findings);
+    assert.deepEqual(postedInRound("delta", findings).map((f) => f.severity), ["BUG", "TEST"]);
   });
 });
 
@@ -285,23 +289,21 @@ describe("the recheck", () => {
 });
 
 describe("the rules factory-learn added", () => {
-  const rules = JSON.parse(readFileSync(join(DIR, "prompts", "rules.json"), "utf8")) as { id: string; file: string; anchor: string }[];
+  const rules = JSON.parse(readFileSync(join(DIR, "prompts", "rules.json"), "utf8")) as { id: string; file: string; anchor: string; status: string }[];
 
-  it("each still starts a line of its prompt file, so it can be found and left out", () => {
-    for (const rule of rules) {
+  it("each one not retired still starts a line of its prompt file, so it can be found and left out", () => {
+    for (const rule of rules.filter((r) => r.status !== "retired")) {
       const lines = readFileSync(join(DIR, rule.file), "utf8").split("\n");
       assert.ok(lines.some((line) => line.trimStart().startsWith(rule.anchor)), `${rule.id}: no line of ${rule.file} starts with "${rule.anchor}"`);
     }
   });
 
   it("leaving one out removes its line and nothing else", () => {
-    const prompt = FILES.parts.get("review@procedures") ?? "";
-    const rule = rules.find((r) => r.id === "review-follow-a-move");
-    assert.ok(rule !== undefined);
-    const without = withoutRules([rule.anchor], prompt);
+    const prompt = "- Do these things:\n  1. Check the claims.\n     A claim that says every\n  2. Follow a move. Search the repository.";
+    const without = withoutRules(["2. Follow a move."], prompt);
     assert.equal(without.split("\n").length, prompt.split("\n").length - 1);
     assert.ok(!without.includes("Follow a move"));
-    assert.ok(without.includes("A claim that says every, all, always, or only"));
+    assert.ok(without.includes("A claim that says every"));
   });
 
   it("refuses an anchor that matches no line", () => {

@@ -14,7 +14,9 @@ export function createBabysitExecutor(deps: FactoryHostDeps, store: FactoryStore
   const { q } = store;
   const s = deps.settings;
 
-  const babysitSpec = (ctx: NodeExecContext): SlotSpec => ({
+  // The first pass at a head starts a new thread: one thread kept for the life of a PR grew to 970k tokens, read again
+  // uncached on every pass. Later passes at the same head keep the thread, so "nothing moved" stays cheap to say.
+  const babysitSpec = (ctx: NodeExecContext, fresh = false): SlotSpec => ({
     slot: "babysitter",
     title: "CI babysit",
     intro: babysitIntro,
@@ -25,6 +27,7 @@ export function createBabysitExecutor(deps: FactoryHostDeps, store: FactoryStore
     model: s.babysitModel,
     ...reasoning(s.babysitReasoning),
     replaceOnIntroChange: false,
+    ...(fresh ? { freshThread: true } : {}),
   });
 
   return {
@@ -51,7 +54,7 @@ export function createBabysitExecutor(deps: FactoryHostDeps, store: FactoryStore
         mine: ctx.isMine(ctx.row),
         skills: skills.block,
       });
-      const spec = babysitSpec(ctx);
+      const spec = babysitSpec(ctx, pass === 1);
       telemetry.notePrompt(jobId, prompt, spec.intro(ctx.row));
       await ctx.sendSlot(spec, prompt);
     },

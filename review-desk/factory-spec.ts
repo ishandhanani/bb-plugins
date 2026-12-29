@@ -36,6 +36,14 @@ export function isHighValue(label: string): boolean {
   return normalizeLabel(label) !== "NIT";
 }
 
+/**
+ * What a round posts. NITs are raised once, in a whole-PR round: a targeted round that reads the fixes drops them, so a
+ * fix is not followed by a new batch of nits, another fix, and another round.
+ */
+export function postedInRound<T extends { severity: string }>(kind: string | null, findings: T[]): T[] {
+  return kind === "full" ? findings : findings.filter((f) => isHighValue(f.severity));
+}
+
 export interface PriorFinding { id: string; round: number; severity: string; path: string; line: number; title: string; body: string }
 
 /** Where a thread's commands run: it starts in a folder shared by every PR of the repository, so it works in its own worktree. */

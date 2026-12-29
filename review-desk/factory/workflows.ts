@@ -111,6 +111,8 @@ export function isBabysitOnly(state: Pick<FactoryRunState, "workflowId">): boole
 const BOT_RUNS = "bot_runs";
 const LOOP_SYNCS = "loop_sync";
 const MAX_LOOP_SYNCS = 2;
+const BLOCKED_RECHECK_MS = 6 * 3_600_000;
+const NEEDS_HUMAN_RECHECK_MS = 24 * 3_600_000;
 /** Counter: fixes pushed without an AI round since the last round started; bounds a bot that answers every push. */
 const SETTLE_RUNS = "settle_runs";
 
@@ -354,7 +356,10 @@ function ciTickDecision(ctx: EvalContext): EdgeResult | null {
 
   const key = `${pr.conflicting ? "conflict|" : ""}${failing.map((c) => c.name).sort().join("|")}#${failing.length}`;
   const waited = outcome === "waiting" && pr.pendingChecks === 0;
-  const recheck = (outcome === "blocked" || outcome === "needs_human") && now - state.ci.passedAt >= 6 * 3_600_000;
+  // A base branch can be fixed by someone else, so a blocked PR is looked at again every six hours. What was handed to you
+  // is looked at again once a day: a new head or a change in the failing checks already starts a pass.
+  const recheckAfter = outcome === "blocked" ? BLOCKED_RECHECK_MS : outcome === "needs_human" ? NEEDS_HUMAN_RECHECK_MS : null;
+  const recheck = recheckAfter !== null && now - state.ci.passedAt >= recheckAfter;
   if (!fresh && key === state.ci.key && !waited && !recheck) return null;
 
   if (passes >= config.maxBabysitPasses) {
@@ -644,7 +649,11 @@ function fixSubgraphNodes(opts: { prefix: string; background: boolean; column: B
           if (out.kind === "deslop" && needsFullLook({ ...ctx.pr, headSha: out.headAfter })) {
             mutations.push(m.setFlag("wantFull", true));
           }
-          if (out.kind !== "deslop" && (isSettled(ctx.state, ctx.config) || out.trigger === "threads")) {
+          // A fix made for a person's review is read once more before that person reads it again: one delta round, also
+          // when the loop is settled. What the round finds past the cap is posted and left open; a fix for it (trigger
+          // round:N) is settled and gets no further round, so this adds at most one round per review by a person.
+          const forPerson = out.trigger === "human";
+          if (out.kind !== "deslop" && !forPerson && (isSettled(ctx.state, ctx.config) || out.trigger === "threads")) {
             const runs = (ctx.state.counters[SETTLE_RUNS] ?? 0) + 1;
             return {
               to: "convergence_gate",
@@ -1019,7 +1028,9 @@ export const authorLoopWorkflow: WorkflowDef = {
 
         const progress = newHigh > 0 || (high > 0 && (ctx.pr.prevPostedHigh === null || high < ctx.pr.prevPostedHigh));
         const capped = loops >= ctx.config.maxRounds;
-        if (!capped && (progress || ctx.pr.openHumanThreads > 0)) {
+        // The last round of the loop still hands what it found to the author's agent: that fix is settled, so its push
+        // is checked and gets no further round.
+        if ((!capped && (progress || ctx.pr.openHumanThreads > 0)) || (capped && newHigh > 0)) {
           return { to: "sync_gate", mutations, params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: `round:${round}` } } };
         }
         const why = capped
