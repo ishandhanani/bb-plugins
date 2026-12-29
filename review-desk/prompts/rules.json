@@ -4,10 +4,10 @@
     "file": "prompts/perf.md",
     "anchor": "Look for these three by name",
     "added": "2026-11-25",
-    "status": "candidate",
+    "status": "retired",
     "reviewBy": "2026-12-23",
     "source": "learn 2026-11-25, proposal 03",
-    "evidence": "replay on ai-dynamo/dynamo#18443 perf comments: 5 of 8 to 8 of 8, control head unchanged; one run per variant"
+    "evidence": "retired 2026-12-21: no gain in grounded recall in replay (2026-12-07: 2 of 4 both ways on X, 0.67 against 1.0 of 1 on held Y); the findings it adds are fixed in production at the rate of other perf findings (8 of 12 since 2026-11-25, against 13 of 19 other perf findings this week)"
   },
   {
     "id": "review-follow-a-move",
@@ -34,9 +34,19 @@
     "file": "prompts/fix.md",
     "anchor": "4. Read the PR description against the pushed head",
     "added": "2026-11-25",
-    "status": "candidate",
-    "reviewBy": "2026-12-23",
+    "status": "kept",
+    "reviewBy": "2027-01-18",
     "source": "learn 2026-11-25, proposal 04",
-    "evidence": "not replayed (fix stage); 4 reviewer comments across 4 PRs"
+    "evidence": "kept 2026-12-21 on thin evidence: rewritten 2026-12-14 (7193e88); since then 3 of 14 fix jobs edited the description and none left it to the author, and 0 of 16 reviewer comments on 3 merged PRs were about the description (2 on #20531 the week before); review again 2027-01-18"
+  },
+  {
+    "id": "fix-sweep-the-whole-diff",
+    "file": "prompts/fix.md",
+    "anchor": "When a fix changes a term or a claim",
+    "added": "2026-12-21",
+    "status": "candidate",
+    "reviewBy": "2027-01-18",
+    "source": "learn 2026-12-21, proposal 02",
+    "evidence": "not replayed (fix stage); 2 reviewer comments on reviewed heads caused by fix-run commits (ai-dynamo/dynamo#20813 r4916980794 from 1022a01ec5, #20812 r4919720729 from 2b17bf84f2)"
   }
 ]

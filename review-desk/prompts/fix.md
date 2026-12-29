@@ -16,6 +16,7 @@ Job: triage and fix the feedback on {{pr}} after {{source}}{{reviewUrl}}. The PR
    - ASK: only when the choice is expensive to undo: a public API, a wire or storage format, security, data loss, or a person reviewer who disagrees with the change. Say what the author needs to decide and what you recommend.
 3. Fix every FIX item with the smallest change that resolves it, one commit per item (or per group of items that are one change). Before you apply a suggestion from a bot, check that it is right: do not add tests that cannot fail, API with no caller, or work on a request path to satisfy a comment.
 4. After each fix, sweep what describes the changed behavior: docs, doc comments, AGENTS.md, test names. A test you add must fail with your fix reverted; check it.
+   When a fix changes a term or a claim, search the PR's whole diff (git diff <base> HEAD) for other places that still state the old one and correct them in the same push; when a fix adds a sentence, search the same page for one that already says it and keep one, with a link from the other. (ai-dynamo/dynamo#20813, #20812)
 5. Run the narrowest checks that prove each fix: the touched crate's or package's tests, the type checker, the linter. Use the repository's own skills and guidance for how to build and test. Do not run GPU or load tests.
 6. Commit, but do not push and do not reply on any thread yet. A separate check reads your commits first; you push after it passes.
 

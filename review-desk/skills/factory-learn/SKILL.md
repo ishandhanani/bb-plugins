@@ -44,12 +44,12 @@ One entry is a frozen head of a merged PR with what is known to be wrong there.
 
 - `pr`, `head`, `base` (the merge base with the default branch), `repoPath`, `description` (the PR description as a round saw it at that head, from the nearest `job` record; null when none was recorded).
 - `humans`: the human comments made on that commit.
-- `confirmed`: the AI findings raised in production at or before that head that were later `addressed`. People do not notice everything; a finding the author acted on is also ground truth.
+- `confirmed`: the AI findings raised in production at or before that head that were `addressed` by a commit after it. A finding fixed before that head is not in the code any more and cannot be found again, so leave it out (compare the fix run's `headAfter` with the head). People do not notice everything; a finding the author acted on is also ground truth.
 - `clean: true` when a person reviewed that head after an AI round and asked for nothing; the right answer there is no finding above a NIT.
 - `split`: `held` for every third entry by order of addition, `tune` for the rest. Proposals are written from `tune` heads only and judged on `held` heads.
 - `traits`: what the head can test, so a rule is judged on heads it points at: `move` (the diff moves, deletes, or merges a file, a constant, or a helper), `universal-claim` (a doc or description at the head says every, all, always, or only), `perf` (a human comment there is about cost on a request path), `test` (a human comment there is about a test that cannot fail), `description` (a human comment there is about the PR description). Set them when you add an entry, from the diff and the human comments. An entry without the field has not been looked at: fill in the ones you replay this week.
 
-Adding: for each newly merged PR, one entry per head that has a `reviewed` or `unreviewed_head` human comment, plus one clean entry when there is one. Keep at most 50; drop the oldest `tune` entries first, and never the four oldest (they are the anchors that make weeks comparable).
+Adding: for each newly merged PR, one entry per head that has a `reviewed` or `unreviewed_head` human comment, plus one clean entry when there is one. Keep at most 50; drop the oldest `tune` entries first, and never the four oldest or a head named in the current noise floor of `baselines.json` (they are the anchors that make weeks comparable).
 
 ## Replay
 
