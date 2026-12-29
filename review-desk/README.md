@@ -129,7 +129,7 @@ bb review-desk slack <reviewId> [on|off|show]
 | Group | Settings |
 | --- | --- |
 | **General & UI** | `defaultProvider`, `hideSeatThreads`, `autoMap`, `helperModel`, `simpleEnglishMode` (`lazy`/`eager`/`off`), `simpleEnglishProvider`, `simpleEnglishModel`, `simpleEnglishSkill`, `boardRefresh` (`*/15 * * * *`), `threadSection`, `worktreesDir` |
-| **Review Loop** | `autoAiReview`, `startDelaySeconds` (10), `aiReviewProvider`, `aiReviewModel`, `factoryReasoning` (`xhigh`), `finalPassProvider`, `finalPassModel`, `finalPassReasoning`, `aiReviewMaxRounds` (6), `aiReviewConcurrency` (2), `aiReviewSettleMinutes` (10), `aiReviewSkills`, `aiReviewEmpirical`, `perfReview`, `reviewBots`, `botSettleMinutes` (10) |
+| **Review Loop** | `autoAiReview`, `startDelaySeconds` (10), `aiReviewProvider`, `aiReviewModel`, `factoryReasoning` (`xhigh`), `finalPassProvider`, `finalPassModel`, `finalPassReasoning`, `aiReviewMaxRounds` (2), `aiReviewConcurrency` (2), `aiReviewSettleMinutes` (10), `aiReviewSkills`, `aiReviewEmpirical`, `perfReview`, `reviewBots`, `botSettleMinutes` (10) |
 | **Author's Agent & Takeover** | `authorPipeline`, `fixerProvider`, `fixerModel`, `checkCommits`, `checkModel`, `deslopStage`, `deslopModel`, `takeoverIdleMinutes` (5), `needsYouInDescription` |
 | **CI Babysitter** | `babysitProvider`, `babysitModel`, `babysitReasoning` (`high`), `babysitMaxPasses` (10) |
 | **Slack & Webhooks** | `slackBotToken`, `slackAppToken`, `slackChannel`, `slackUserId`, `slackSteerers`, `slackPeerBots`, `slackModel`, `slackProject`, `slackApiBase`, `slackWebhookUrl`, `slackMention`, `eventWebhookUrl`, `eventWebhookSecret` |

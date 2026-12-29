@@ -1028,7 +1028,9 @@ export const authorLoopWorkflow: WorkflowDef = {
 
         const progress = newHigh > 0 || (high > 0 && (ctx.pr.prevPostedHigh === null || high < ctx.pr.prevPostedHigh));
         const capped = loops >= ctx.config.maxRounds;
-        if (!capped && (progress || ctx.pr.openHumanThreads > 0)) {
+        // The last round of the loop still hands what it found to the author's agent: that fix is settled, so its push
+        // is checked and gets no further round.
+        if ((!capped && (progress || ctx.pr.openHumanThreads > 0)) || (capped && newHigh > 0)) {
           return { to: "sync_gate", mutations, params: { returnTo: "fix_work", returnParams: { kind: "fix", trigger: `round:${round}` } } };
         }
         const why = capped

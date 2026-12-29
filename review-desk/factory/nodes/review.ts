@@ -3,6 +3,7 @@ import {
   AI_LABELS,
   AI_REVIEW_FENCE,
   isHighValue,
+  postedInRound,
   parseAiReply,
   reviewBody,
   reviewerIntro,
@@ -169,7 +170,7 @@ export function createReviewExecutors(deps: FactoryHostDeps, store: FactoryStore
         const { files } = (await deps.host.call("git_files", { worktree: ctx.row.worktree, baseSha: r.base_sha, headSha: r.head_sha }, hostOpts(ctx.row))) as {
           files: ChangedFile[];
         };
-        const findings = toPosted(files, reply.findings);
+        const findings = postedInRound(r.kind, toPosted(files, reply.findings));
         const counts = Object.fromEntries(AI_LABELS.map((l) => [l, 0])) as Record<AiLabel, number>;
         for (const f of findings) counts[f.severity as AiLabel]++;
         const newHigh = findings.filter((f) => isHighValue(f.severity)).length;
@@ -327,7 +328,7 @@ export function createReviewExecutors(deps: FactoryHostDeps, store: FactoryStore
         const { files } = (await deps.host.call("git_files", { worktree: ctx.row.worktree, baseSha: r.base_sha, headSha: r.head_sha }, hostOpts(ctx.row))) as {
           files: ChangedFile[];
         };
-        const findings = toPosted(files, reply.findings);
+        const findings = postedInRound(r.kind, toPosted(files, reply.findings));
         const counts = Object.fromEntries(AI_LABELS.map((l) => [l, 0])) as Record<AiLabel, number>;
         for (const f of findings) counts[f.severity as AiLabel]++;
         const next =

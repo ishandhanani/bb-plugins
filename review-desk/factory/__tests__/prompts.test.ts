@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
-import { parseCheckReply } from "../../factory-spec.ts";
+import { parseCheckReply, postedInRound } from "../../factory-spec.ts";
 import { ANALYST_CI_RULE, withoutRules, analystIntro, analystRefresh, analystRulesDigest, analystSlackInput, babysitPrompt, ciGuide, loadFactoryFiles, recheckPrompt, repoSkills, skillFiles, type AnalystContext, type BabysitContext, type ResolvedSkills } from "../../factory-prompts.ts";
 
 const DIR = fileURLToPath(new URL("../..", import.meta.url));
@@ -262,6 +262,14 @@ describe("repo-scoped personal skills in factory-skills.json", () => {
       ["dynamo-modal-build", "personal"],
     ]);
     assert.deepEqual(skillFiles(FILES.skills, sglang, "fix", found, []).map((f) => f.name), ["gh-comment-ledger"]);
+  });
+});
+
+describe("what a round posts", () => {
+  it("keeps every finding of a whole-PR round and drops the nits of a targeted one", () => {
+    const findings = [{ severity: "BUG" }, { severity: "NIT" }, { severity: "nit" }, { severity: "TEST" }];
+    assert.deepEqual(postedInRound("full", findings), findings);
+    assert.deepEqual(postedInRound("delta", findings).map((f) => f.severity), ["BUG", "TEST"]);
   });
 });
 

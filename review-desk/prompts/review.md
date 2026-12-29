@@ -12,7 +12,7 @@ Read every file in this list before you read the diff. They are the review rules
 
 ## How to review
 
-- Report every finding the code supports. Do not drop a finding because it is small, hard to measure, or a matter of taste: give it the label NIT. Nothing is filtered after you; every finding is posted to the pull request.
+- Report every finding the code supports. Do not drop a finding because it is small, hard to measure, or a matter of taste: give it the label NIT. In a whole-PR round nothing is filtered after you; every finding is posted to the pull request.
 - Where the skills above set a higher bar for what is worth reporting, ignore that bar and keep their checks. Use the labels below for how much a finding matters.
 {{procedures}}
 {{empirical}}
@@ -40,7 +40,7 @@ Open findings from earlier rounds:
 
 Tasks:
 1. For every open finding above, NITs included, decide fixed, open, or obsolete (the code is gone, or the author's reply in a thread shows it is not a problem; say why in note). Check the code at the new head, not the author's claim. Each one you mark fixed or obsolete gets a reply with your note and its thread is closed, so the note should say what changed in one sentence.
-2. Review what changed since the previous round, with the whole PR as context: bugs the fixes introduce, regressions, and new code. New commits are often fixes for review comments: check that each one fixes what was asked, adds no work on a request path, adds nothing unused, and leaves no doc or test describing the old behavior. Do not raise again what is listed above, and do not raise new findings on code the new commits did not touch unless they make it wrong.
+2. Review what changed since the previous round, with the whole PR as context: bugs the fixes introduce, regressions, and new code. New commits are often fixes for review comments: check that each one fixes what was asked, adds no work on a request path, adds nothing unused, and leaves no doc or test describing the old behavior. Do not raise again what is listed above, and do not raise new findings on code the new commits did not touch unless they make it wrong. Raise no NIT in this round: nits are raised once, in a whole-PR round, and a NIT here is dropped.
 
 <!-- @empirical-on -->
 - A skill that reviews empirically (builds, launches servers, runs GPU or load tests) may be run when the change warrants it.

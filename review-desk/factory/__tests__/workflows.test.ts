@@ -353,6 +353,24 @@ describe("author_loop workflow", () => {
     assert.deepEqual([started(ci.effects)[0].nodeId, ci.state.currentNode, ci.state.needsYou], ["ci_babysit", "needs_you", why]);
   });
 
+  it("hands what the last round of the loop found to the author's agent, and nothing when it found nothing new", () => {
+    const t = 4_500_000;
+    const cfg = { ...CONFIG, maxRounds: 2, botSettleMs: 0 };
+    const pr = makePr({ postedRounds: 2, fullRoundCount: 1, lastFullRoundHead: "head_0000000", hasDeslopRun: true, prevPostedHigh: 3, lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "delta", highValue: 2 } });
+    const run = (newHigh: number) => {
+      const s = createRunState(WORKFLOWS, "author_loop", pr, cfg, t, { entry: "review_idle" });
+      s.state.counters.review_loop = 1;
+      const edge = WORKFLOWS.author_loop.nodes.after_review;
+      assert.equal(edge.kind, "decision");
+      return edge.kind === "decision" ? edge.decide({ state: s.state, pr, config: cfg, now: t, params: { round: 2, kind: "delta", headSha: pr.headSha, high: 2, newHigh } }) : null;
+    };
+    const found = run(1);
+    assert.ok(found !== null && "to" in found && found.to === "sync_gate", "a new finding in the last round goes to the author's agent");
+    assert.deepEqual((found as { params?: { returnParams?: unknown } }).params?.returnParams, { kind: "fix", trigger: "round:2" });
+    const nothing = run(0);
+    assert.ok(nothing !== null && "to" in nothing && nothing.to === "convergence_gate", "nothing new at the cap: the loop ends");
+  });
+
   it("enters Babysit at the end of the loop with no reason on the card, whether CI passes or fails", () => {
     const t = 4_600_000;
     const done = makePr({ postedRounds: 2, fullRoundCount: 2, lastFullRoundHead: "head_1111111", hasDeslopRun: true, lastRound: { round: 2, headSha: "head_1111111", status: "posted", kind: "full", highValue: 0 } });
